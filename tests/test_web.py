@@ -21,7 +21,7 @@ def web(world):
     sell(F, world["cust"], "ELH-T1", 5, 20)
     sell(F, world["cust"], "ELH-T1", 2, 20, invoice=False)
     F.save_partner_record("customer", world["cust"][0], world["cust"][1], credit=(100, 10, "warn"))
-    user = F.authenticate(F.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
+    user = F.authenticate(F.main_admin_user(), os.environ["FOODZONE_ADMIN_PASSWORD"])
     return F, user
 
 

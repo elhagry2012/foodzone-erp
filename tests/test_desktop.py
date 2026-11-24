@@ -9,7 +9,7 @@ tk = pytest.importorskip("tkinter")
 
 @pytest.fixture
 def app(world, monkeypatch):
-    from elhagry_desktop import app as A
+    from foodzone_desktop import app as A
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -20,7 +20,7 @@ def app(world, monkeypatch):
     for name in ("showinfo", "showwarning", "showerror"):
         monkeypatch.setattr(A.messagebox, name, lambda *a, **k: None)
     monkeypatch.setattr(A.messagebox, "askyesno", lambda *a, **k: True)
-    erp = A.ElhagryERP(root)
+    erp = A.FoodZoneERP(root)
     yield erp, errors, world
     try:
         erp.shutdown()
@@ -111,7 +111,7 @@ def test_dashboard_sources_and_hw_pl_compare_windows(app):
 def test_voucher_attachments_window_and_security_form(app, tmp_path, monkeypatch):
     erp, errors, w = app
     F = w["F"]
-    from elhagry_core import engine as E
+    from foodzone_core import engine as E
     monkeypatch.setattr(E, "ATTACH_DIR", str(tmp_path / "att"))
     vid = F.save_voucher("قبض", "2026-01-11", "صندوق نقدية الرياض", F.CAT_PARTNER, w["cust"], 50)
     F.add_attachment("voucher", vid, "r.pdf", b"%PDF")
@@ -132,7 +132,7 @@ def test_voucher_attachments_window_and_security_form(app, tmp_path, monkeypatch
 def test_forgot_password_dialog_and_admin_requests_panel(app):
     erp, errors, w = app
     F = w["F"]
-    from elhagry_desktop import app as A
+    from foodzone_desktop import app as A
     F.save_user_account(None, "clerk.x", "موظف", "Clerk-1234", "Clerk-1234", False, True, ["dashboard"])
     login = A.LoginWindow.__new__(A.LoginWindow)        # نموذج الدخول بدون فتح نافذة رئيسية جديدة
     login.win = tk.Toplevel(erp.root)

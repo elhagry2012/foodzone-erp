@@ -30,11 +30,11 @@ def test_plaintext_admin_settings_are_hashed_without_changing_password(erp):
     with F.db() as conn:
         conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('admin_password', '4455')")
         conn.execute("DELETE FROM app_settings WHERE key='reset_password'")
-    os.environ.pop("ELHAGRY_RESET_PASSWORD")
+    os.environ.pop("FOODZONE_RESET_PASSWORD")
     try:
         F.init_db()                                           # ترحيل قاعدة قائمة
     finally:
-        os.environ["ELHAGRY_RESET_PASSWORD"] = "2026"
+        os.environ["FOODZONE_RESET_PASSWORD"] = "2026"
     with F.db() as conn:
         vals = dict(conn.execute("SELECT key, value FROM app_settings WHERE key LIKE '%password%'").fetchall())
     assert vals["admin_password"].startswith("pbkdf2_sha256$") and "4455" not in vals["admin_password"]
@@ -51,35 +51,35 @@ def test_plaintext_admin_settings_are_hashed_without_changing_password(erp):
 def test_existing_admin_password_kept_and_changeable(erp):
     F = erp
     main = F.main_admin_user()
-    assert main == os.environ["ELHAGRY_ADMIN_USER"]
+    assert main == os.environ["FOODZONE_ADMIN_USER"]
     with F.db() as conn:
         uid = conn.execute("SELECT user_id FROM users WHERE username=?", (main,)).fetchone()[0]
     F.save_user_account(uid, main, "مدير", "NewPass-123", "NewPass-123", True, True, [])   # المدير يغيّر كلمته
     F.init_db()                                                # التشغيل التالي لا يعيد فرض أي كلمة مرور
     assert F.authenticate(main, "NewPass-123")["is_admin"]
     with pytest.raises(F.UserError):
-        F.authenticate(main, os.environ["ELHAGRY_ADMIN_PASSWORD"])
+        F.authenticate(main, os.environ["FOODZONE_ADMIN_PASSWORD"])
     with pytest.raises(F.UserError, match="المدير الرئيسي"):
         F.delete_user_account(uid)
     with pytest.raises(F.UserError, match="المدير الرئيسي"):
         F.save_user_account(uid, "other.name", "مدير", "", "", True, True, [])
-    os.environ["ELHAGRY_ADMIN_RESET"] = "1"                    # استعادة الدخول من البيئة
+    os.environ["FOODZONE_ADMIN_RESET"] = "1"                    # استعادة الدخول من البيئة
     try:
         F.init_db()
     finally:
-        os.environ.pop("ELHAGRY_ADMIN_RESET")
-    assert F.authenticate(main, os.environ["ELHAGRY_ADMIN_PASSWORD"])
+        os.environ.pop("FOODZONE_ADMIN_RESET")
+    assert F.authenticate(main, os.environ["FOODZONE_ADMIN_PASSWORD"])
 
 
 def test_fresh_database_without_env_gets_random_password_file(erp, tmp_path, monkeypatch):
     F = erp
-    from elhagry_core import engine as E
+    from foodzone_core import engine as E
     monkeypatch.setattr(E, "DB_FILE", str(tmp_path / "fresh.db"))
     monkeypatch.setattr(E, "DATA_DIR", str(tmp_path))
-    monkeypatch.delenv("ELHAGRY_ADMIN_USER")
-    monkeypatch.delenv("ELHAGRY_ADMIN_PASSWORD")
-    monkeypatch.delenv("ELHAGRY_RESET_PASSWORD")
-    monkeypatch.delenv("ELHAGRY_MODIFY_PASSWORD")
+    monkeypatch.delenv("FOODZONE_ADMIN_USER")
+    monkeypatch.delenv("FOODZONE_ADMIN_PASSWORD")
+    monkeypatch.delenv("FOODZONE_RESET_PASSWORD")
+    monkeypatch.delenv("FOODZONE_MODIFY_PASSWORD")
     F.init_db()
     path = tmp_path / E.INITIAL_PASSWORD_FILE
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -91,25 +91,25 @@ def test_fresh_database_without_env_gets_random_password_file(erp, tmp_path, mon
 
 
 def test_load_env_file(tmp_path, monkeypatch):
-    from elhagry_core import engine as E
+    from foodzone_core import engine as E
     env = tmp_path / ".env"
-    env.write_text("# تعليق\nELHAGRY_T1=abc\nexport ELHAGRY_T2 = 'x y'\nELHAGRY_T3=\"q\"\nbad line\n", encoding="utf-8")
-    monkeypatch.delenv("ELHAGRY_NO_DOTENV")
-    monkeypatch.setenv("ELHAGRY_T3", "kept")                 # متغير البيئة الموجود له الأولوية
-    for k in ("ELHAGRY_T1", "ELHAGRY_T2"):
+    env.write_text("# تعليق\nFOODZONE_T1=abc\nexport FOODZONE_T2 = 'x y'\nFOODZONE_T3=\"q\"\nbad line\n", encoding="utf-8")
+    monkeypatch.delenv("FOODZONE_NO_DOTENV")
+    monkeypatch.setenv("FOODZONE_T3", "kept")                 # متغير البيئة الموجود له الأولوية
+    for k in ("FOODZONE_T1", "FOODZONE_T2"):
         monkeypatch.delenv(k, raising=False)
     E.load_env_file(str(env))
     try:
-        assert (os.environ["ELHAGRY_T1"], os.environ["ELHAGRY_T2"], os.environ["ELHAGRY_T3"]) == ("abc", "x y", "kept")
+        assert (os.environ["FOODZONE_T1"], os.environ["FOODZONE_T2"], os.environ["FOODZONE_T3"]) == ("abc", "x y", "kept")
     finally:
-        os.environ.pop("ELHAGRY_T1", None)
-        os.environ.pop("ELHAGRY_T2", None)
+        os.environ.pop("FOODZONE_T1", None)
+        os.environ.pop("FOODZONE_T2", None)
 
 
 # ------------------------------------------------------------------ مرفقات السندات
 @pytest.fixture
 def att_dir(world, tmp_path, monkeypatch):
-    from elhagry_core import engine as E
+    from foodzone_core import engine as E
     monkeypatch.setattr(E, "ATTACH_DIR", str(tmp_path / "attachments"))
     return world, E
 

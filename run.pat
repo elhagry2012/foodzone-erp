@@ -1,2 +1,2 @@
-python foodzone_erp.py
+streamlit run streamlit_app.py
 pause

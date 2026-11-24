@@ -7,22 +7,22 @@ import tempfile
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_TMP = tempfile.mkdtemp(prefix="elhagry_tests_")
-os.environ["ELHAGRY_DB"] = os.path.join(_TMP, "boot.db")
-os.environ["ELHAGRY_DATA_DIR"] = _TMP
+_TMP = tempfile.mkdtemp(prefix="foodzone_tests_")
+os.environ["FOODZONE_DB"] = os.path.join(_TMP, "boot.db")
+os.environ["FOODZONE_DATA_DIR"] = _TMP
 # بيانات دخول الاختبار من البيئة (لا توجد بيانات ثابتة في الكود)، و .env الحقيقي لا يُحمَّل في الاختبارات
-os.environ["ELHAGRY_NO_DOTENV"] = "1"
-os.environ["ELHAGRY_ADMIN_USER"] = "test.admin"
-os.environ["ELHAGRY_ADMIN_PASSWORD"] = TEST_ADMIN_PASSWORD = "Test-Admin-2026"
-os.environ["ELHAGRY_RESET_PASSWORD"] = "2026"
-os.environ["ELHAGRY_MODIFY_PASSWORD"] = "2026"
-for _k in ("ELHAGRY_ADMIN_RESET", "ELHAGRY_ATTACH_DIR"):
+os.environ["FOODZONE_NO_DOTENV"] = "1"
+os.environ["FOODZONE_ADMIN_USER"] = "test.admin"
+os.environ["FOODZONE_ADMIN_PASSWORD"] = TEST_ADMIN_PASSWORD = "Test-Admin-2026"
+os.environ["FOODZONE_RESET_PASSWORD"] = "2026"
+os.environ["FOODZONE_MODIFY_PASSWORD"] = "2026"
+for _k in ("FOODZONE_ADMIN_RESET", "FOODZONE_ATTACH_DIR"):
     os.environ.pop(_k, None)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-import elhagry_core as F  # noqa: E402
-from elhagry_core import engine as E  # noqa: E402
+import foodzone_core as F  # noqa: E402
+from foodzone_core import engine as E  # noqa: E402
 
 _TEMPLATE = {}
 

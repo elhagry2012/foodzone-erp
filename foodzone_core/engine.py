@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-نظام الحاجري المالي | ELHAGRY Financial Systems — المحرك المحاسبي (elhagry_core.engine)
+نظام فود زون | Food Zone ERP — المحرك المحاسبي (foodzone_core.engine)
 
-لا يعتمد على أي واجهة: تستخدمه واجهة سطح المكتب (elhagry_desktop) وواجهة الويب (streamlit_app.py).
+لا يعتمد على أي واجهة: تستخدمه واجهة سطح المكتب (foodzone_desktop) وواجهة الويب (streamlit_app.py).
 
 المكتبات المطلوبة:
     pip install -r requirements.txt
@@ -13,9 +13,9 @@
 
 الملفات بجوار البرنامج (المسارات نسبية لمجلد البرنامج):
     charts of account.xlsx   دليل الحسابات (يُستورد عند أول تشغيل)
-    elhagry.png              شعار الحاجري (شاشة الدخول)
+    foodzone_logo.jpg        شعار Food Zone (شاشة الدخول والشريط الجانبي)
     Amiri.ttf               خط عربي للـ PDF (أو يُستخدم Tahoma/Arial من ويندوز)
-    accounting.db           قاعدة البيانات (تُنشأ تلقائياً؛ يمكن تغيير مكانها بمتغير البيئة ELHAGRY_DB)
+    accounting.db           قاعدة البيانات (تُنشأ تلقائياً؛ يمكن تغيير مكانها بمتغير البيئة FOODZONE_DB)
 """
 import base64
 import contextvars
@@ -55,16 +55,16 @@ except Exception:
 # الإعدادات العامة
 # ============================================================
 # كل المسارات نسبية لمجلد البرنامج (وليس لمجلد التشغيل الحالي) حتى تعمل محلياً وعلى Streamlit Cloud بنفس الشكل.
-# عند التجميع بـ PyInstaller تُحفظ البيانات بجوار ملف exe. يمكن تغيير مكان قاعدة البيانات بمتغير البيئة ELHAGRY_DB.
-# المحرك داخل الحزمة elhagry_core/؛ مجلد البرنامج = المجلد الأعلى منها (حيث قاعدة البيانات والدليل والشعارات)
+# عند التجميع بـ PyInstaller تُحفظ البيانات بجوار ملف exe. يمكن تغيير مكان قاعدة البيانات بمتغير البيئة FOODZONE_DB.
+# المحرك داخل الحزمة foodzone_core/؛ مجلد البرنامج = المجلد الأعلى منها (حيث قاعدة البيانات والدليل والشعارات)
 APP_DIR = (os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
            else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def load_env_file(*paths):
     """يحمّل الإعدادات الحساسة من ملف .env (KEY=VALUE) دون استبدال متغيرات البيئة الموجودة فعلاً.
-    الملف محلي فقط (في .gitignore) — انظر .env.example. ELHAGRY_NO_DOTENV=1 يعطّل التحميل (الاختبارات)."""
-    if os.environ.get("ELHAGRY_NO_DOTENV") == "1":
+    الملف محلي فقط (في .gitignore) — انظر .env.example. FOODZONE_NO_DOTENV=1 يعطّل التحميل (الاختبارات)."""
+    if os.environ.get("FOODZONE_NO_DOTENV") == "1":
         return
     for path in paths:
         try:
@@ -87,14 +87,14 @@ def load_env_file(*paths):
 
 
 load_env_file(os.path.join(APP_DIR, ".env"))
-DATA_DIR = os.environ.get("ELHAGRY_DATA_DIR") or APP_DIR
+DATA_DIR = os.environ.get("FOODZONE_DATA_DIR") or APP_DIR
 if os.path.abspath(DATA_DIR) != os.path.abspath(APP_DIR):
     load_env_file(os.path.join(DATA_DIR, ".env"))
-DB_FILE = os.environ.get("ELHAGRY_DB") or os.path.join(DATA_DIR, 'accounting.db')
+DB_FILE = os.environ.get("FOODZONE_DB") or os.path.join(DATA_DIR, 'accounting.db')
 EXCEL_PATH = os.path.join(APP_DIR, 'charts of account.xlsx')
 BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
 # المرفقات تُحفظ كملفات في مجلد (خارج git) وقاعدة البيانات تحفظ بياناتها ومسارها فقط
-ATTACH_DIR = os.environ.get("ELHAGRY_ATTACH_DIR") or os.path.join(DATA_DIR, 'attachments')
+ATTACH_DIR = os.environ.get("FOODZONE_ATTACH_DIR") or os.path.join(DATA_DIR, 'attachments')
 VAT_RATE = 0.15
 EPS = 1e-6
 
@@ -132,11 +132,11 @@ MIGRATION_NOTE = None
 # ============================================================
 # المستخدمون والصلاحيات
 # ============================================================
-BRAND_AR = "نظام الحاجري المالي"
-BRAND_EN = "ELHAGRY Financial Systems"
+BRAND_AR = "نظام فود زون"
+BRAND_EN = "Food Zone ERP"
 BRAND_FULL = f"{BRAND_AR} | {BRAND_EN}"
 # لا توجد بيانات دخول مكتوبة في الكود: المدير الرئيسي يُحفظ اسمه في app_settings (main_admin_user)، وكلمة مروره مشفرة
-# (PBKDF2) في جدول المستخدمين. لقاعدة جديدة: ELHAGRY_ADMIN_USER / ELHAGRY_ADMIN_PASSWORD من .env أو Secrets،
+# (PBKDF2) في جدول المستخدمين. لقاعدة جديدة: FOODZONE_ADMIN_USER / FOODZONE_ADMIN_PASSWORD من .env أو Secrets،
 # وإلا تُولَّد كلمة مرور عشوائية وتُكتب مرة واحدة في initial_admin_password.txt بمجلد البيانات.
 MAIN_ADMIN_KEY = "main_admin_user"
 INITIAL_PASSWORD_FILE = "initial_admin_password.txt"
@@ -314,14 +314,14 @@ DB_TIMEOUT = 30
 
 
 # المستخدم الحالي لسجل التدقيق: لكل جلسة/خيط قيمته (الويب: جلسة Streamlit، سطح المكتب: المستخدم المسجّل)
-_CURRENT_USER = contextvars.ContextVar("elhagry_current_user", default=None)
+_CURRENT_USER = contextvars.ContextVar("foodzone_current_user", default=None)
 # دوال تُستدعى قبل حفظ أي معاملة فيها تعديل (مثل الترحيل الآلي للدفتر العام) وبعد تهيئة قاعدة البيانات
 COMMIT_HOOKS = []
 INIT_HOOKS = []
 CONNECT_HOOKS = []   # تسجيل دوال SQL إضافية على كل اتصال (مثل بصمة سجل التدقيق)
 
 
-_CURRENT_PERMS = contextvars.ContextVar("elhagry_current_perms", default=None)
+_CURRENT_PERMS = contextvars.ContextVar("foodzone_current_perms", default=None)
 
 
 def set_current_user(username, source=None, user=None):
@@ -1158,16 +1158,16 @@ def _new_random_password():
 
 def ensure_main_admin(conn):
     """يحدد المدير الرئيسي بدون أي بيانات مكتوبة في الكود ولا يغيّر كلمة مرور موجودة:
-    - قاعدة قائمة: المدير المحفوظ في الإعدادات، وإلا ELHAGRY_ADMIN_USER لو موجود، وإلا أقدم مدير.
-    - قاعدة جديدة بلا مدير: يُنشأ ELHAGRY_ADMIN_USER (أو admin) بكلمة ELHAGRY_ADMIN_PASSWORD، أو بكلمة عشوائية
+    - قاعدة قائمة: المدير المحفوظ في الإعدادات، وإلا FOODZONE_ADMIN_USER لو موجود، وإلا أقدم مدير.
+    - قاعدة جديدة بلا مدير: يُنشأ FOODZONE_ADMIN_USER (أو admin) بكلمة FOODZONE_ADMIN_PASSWORD، أو بكلمة عشوائية
       تُكتب مرة واحدة في initial_admin_password.txt (في .gitignore) ويجب تغييرها بعد أول دخول.
-    - استعادة الدخول: ELHAGRY_ADMIN_RESET=1 مع ELHAGRY_ADMIN_PASSWORD يضبط كلمة مرور المدير الرئيسي (مشفرة)."""
+    - استعادة الدخول: FOODZONE_ADMIN_RESET=1 مع FOODZONE_ADMIN_PASSWORD يضبط كلمة مرور المدير الرئيسي (مشفرة)."""
     def exists(u):
         return bool(u) and conn.execute("SELECT 1 FROM users WHERE username=?", (u,)).fetchone() is not None
     row = conn.execute("SELECT value FROM app_settings WHERE key=?", (MAIN_ADMIN_KEY,)).fetchone()
     main = row[0] if row and exists(row[0]) else None
-    env_user = (os.environ.get("ELHAGRY_ADMIN_USER") or "").strip()
-    env_pw = os.environ.get("ELHAGRY_ADMIN_PASSWORD") or ""
+    env_user = (os.environ.get("FOODZONE_ADMIN_USER") or "").strip()
+    env_pw = os.environ.get("FOODZONE_ADMIN_PASSWORD") or ""
     if not main:
         if exists(env_user):
             main = env_user
@@ -1189,7 +1189,7 @@ def ensure_main_admin(conn):
                          "غيّرها بعد أول دخول ثم احذف هذا الملف. (الملف في .gitignore)\n")
     conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)", (MAIN_ADMIN_KEY, main))
     conn.execute("UPDATE users SET is_admin=1, active=1, permissions=? WHERE username=?", (",".join(ALL_PERMISSION_KEYS), main))
-    if env_pw and os.environ.get("ELHAGRY_ADMIN_RESET") == "1":
+    if env_pw and os.environ.get("FOODZONE_ADMIN_RESET") == "1":
         validate_new_password(env_pw)
         conn.execute("UPDATE users SET password_hash=?, failed_attempts=0, locked_until=NULL WHERE username=?",
                      (hash_password(env_pw), main))
@@ -1197,8 +1197,8 @@ def ensure_main_admin(conn):
 
 
 # كلمات المرور الإدارية في الإعدادات (لا قيم افتراضية): تُخزَّن مشفرة PBKDF2، وتُقرأ أول مرة من البيئة إن وُجدت
-SECRET_SETTINGS = {"admin_password": ("ELHAGRY_MODIFY_PASSWORD", "كلمة مرور المدير (فتح الأيام المغلقة وتجاوز الحد الائتماني)"),
-                   "reset_password": ("ELHAGRY_RESET_PASSWORD", "كلمة مرور تصفير الحركات")}
+SECRET_SETTINGS = {"admin_password": ("FOODZONE_MODIFY_PASSWORD", "كلمة مرور المدير (فتح الأيام المغلقة وتجاوز الحد الائتماني)"),
+                   "reset_password": ("FOODZONE_RESET_PASSWORD", "كلمة مرور تصفير الحركات")}
 SECRET_MIN_LEN = 4
 
 
@@ -2243,7 +2243,7 @@ def qr_drawing(data, size=95):
 
 # ============================================================
 # الجهة المصدرة للمستندات (الفواتير والإشعارات): البيانات القانونية للمنشأة من «بيانات الشركة»
-# (هوية البرنامج «نظام الحاجري المالي» منفصلة عنها ولا تظهر إلا كسطر صغير في تذييل المستند)
+# (هوية البرنامج «نظام فود زون» منفصلة عنها ولا تظهر إلا كسطر صغير في تذييل المستند)
 # ============================================================
 COMPANY_DEFAULTS = dict(
     company_name="شركة فود زون للتجارة", company_name_en="Food Zone Company",
@@ -7926,7 +7926,7 @@ def fetch_dashboard_charts(months=6):
 
 
 
-ELHAGRY_LOGO_FILES = ("elhagry.png", "الحاجري.png", "الحاجري.jpg", "الحاجري.jpeg", "elhagry.jpg", "elhagry.jpeg")
+LOGO_FILES = ("foodzone_logo.jpg", "foodzone_logo.png", "foodzone.png", "foodzone.jpg")
 LOGIN_PANEL_BG = "#0b1e3f"   # كحلي لوحة الشعار (نفس لون التصميم)
 LOGIN_FORM_BG = "#eef3fa"    # الخلفية الفاتحة لنموذج الدخول
 LOGIN_ACCENT = "#14b8a6"     # الفيروزي (لون التركيز والإبراز)
@@ -7951,7 +7951,7 @@ def find_app_file(names):
     return None
 
 
-def find_logo_file(names=ELHAGRY_LOGO_FILES):
+def find_logo_file(names=LOGO_FILES):
     """أحدث ملف شعار موجود (حتى يظهر الشعار الجديد فور وضعه في مجلد البرنامج)."""
     found = {os.path.normcase(os.path.abspath(os.path.join(d, n)))
              for n in names for d in _app_dirs() if os.path.isfile(os.path.join(d, n))}

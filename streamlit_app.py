@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-واجهة الويب لنظام الحاجري المالي | ELHAGRY Financial Systems (Streamlit) - تعمل محلياً وعلى Streamlit Cloud.
+واجهة الويب لنظام فود زون | Food Zone ERP (Streamlit) - تعمل محلياً وعلى Streamlit Cloud.
 
 التشغيل محلياً:
     pip install -r requirements.txt
     streamlit run streamlit_app.py
 
-تستخدم نفس المحرك المحاسبي (الحزمة elhagry_core) وقاعدة البيانات والصلاحيات التي تستخدمها واجهة سطح المكتب
+تستخدم نفس المحرك المحاسبي (الحزمة foodzone_core) وقاعدة البيانات والصلاحيات التي تستخدمها واجهة سطح المكتب
 (python foodzone_erp.py). التصميم متجاوب بالكامل: موبايل، تابلت، لابتوب.
 """
 import base64
+import functools
 import html
 import io
 import os
@@ -25,22 +26,22 @@ from PIL import Image
 
 
 def _secrets_to_env():
-    """Streamlit Secrets ← متغيرات البيئة قبل تحميل المحرك (ELHAGRY_DB، ELHAGRY_ADMIN_USER، كلمات المرور…)."""
+    """Streamlit Secrets ← متغيرات البيئة قبل تحميل المحرك (FOODZONE_DB، FOODZONE_ADMIN_USER، كلمات المرور…)."""
     try:
         for k, v in st.secrets.items():
-            if str(k).startswith("ELHAGRY_") and isinstance(v, (str, int, float)):
+            if str(k).startswith("FOODZONE_") and isinstance(v, (str, int, float)):
                 os.environ.setdefault(str(k), str(v))
     except Exception:  # noqa: BLE001  لا يوجد secrets.toml
         pass
 
 
 _secrets_to_env()
-import elhagry_core as F  # noqa: E402
+import foodzone_core as F  # noqa: E402
 
 APP_TITLE = F.BRAND_FULL
 SESSION_TIMEOUT_MIN = 30
-# لوحة الألوان: أزرق نابض + فيروزي + أردوازي
-BLUE, BLUE_DK, TEAL, CYAN, SLATE, NAVY = "#2563eb", "#1e3a8a", "#14b8a6", "#06b6d4", "#0f172a", "#0b1e3f"
+# هوية Food Zone (من الشعار): أحمر عميق + ذهبي + بني إسبريسو
+RED, RED_DK, GOLD, GOLD_LT, ESPRESSO, ESPRESSO2 = "#c81e1e", "#7f1d1d", "#d4a017", "#fcd34d", "#1f120c", "#2b1810"
 ON_STREAMLIT_CLOUD = os.path.isdir("/mount/src") or bool(os.environ.get("STREAMLIT_SHARING_MODE"))
 
 
@@ -59,283 +60,350 @@ def boot():
 
 @st.cache_resource
 def logo_image():
-    """شعار الحاجري الرسمي (elhagry.png) مقتطعاً من تصميمه، مع لون خلفيته."""
+    """شعار Food Zone الرسمي (foodzone_logo.jpg)."""
     path = F.find_logo_file()
     if not path:
-        return None, NAVY
+        return None
     try:
-        return F.extract_logo_image(Image.open(path))
-    except Exception:
-        return None, NAVY
+        return Image.open(path).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @st.cache_resource
 def logo_data_uri(max_w=360):
-    im, bg = logo_image()
+    im = logo_image()
     if im is None:
-        return None, bg
-    im = im.copy().convert("RGBA")
-    im.thumbnail((max_w, max_w))
-    try:  # إزالة لون خلفية الشعار (يصبح شفافاً بحواف ناعمة)
-        br, bgg, bb = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
-        px = im.load()
-        for y in range(im.height):
-            for x in range(im.width):
-                r, g, b, a = px[x, y]
-                d = max(abs(r - br), abs(g - bgg), abs(b - bb))
-                if d < 60:
-                    px[x, y] = (r, g, b, int(a * max(0, d - 14) / 46))
-    except (ValueError, TypeError):
-        pass
+        return None
+    im = im.copy()
+    im.thumbnail((max_w * 2, max_w * 2))   # دقة مضاعفة للشاشات عالية الكثافة
     buf = io.BytesIO()
-    im.save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(), bg
+    im.save(buf, format="JPEG", quality=88)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+@st.cache_resource
+def page_icon_image():
+    """أيقونة التبويب: رمز الشعار (الجزء الأيسر المربع من الصورة)."""
+    im = logo_image()
+    if im is None:
+        return None
+    side = min(im.height, int(im.width * 0.4))
+    return im.crop((0, (im.height - side) // 2, side, (im.height + side) // 2)).resize((128, 128))
 
 
 def page_icon():
-    im, _ = logo_image()
-    return im if im is not None else "📊"
+    im = page_icon_image()
+    return im if im is not None else "🍽️"
 
 
 st.set_page_config(page_title=APP_TITLE, page_icon=page_icon(), layout="wide", initial_sidebar_state="auto")
 
 CSS = f"""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Inter:wght@500;600;700&display=swap');
 :root {{
-  --blue:{BLUE}; --blue-dk:{BLUE_DK}; --teal:{TEAL}; --cyan:{CYAN}; --slate:{SLATE}; --navy:{NAVY};
-  --ink:#0f172a; --muted:#5b6b82; --line:rgba(148,163,184,.28);
-  --card-shadow:0 1px 2px rgba(15,23,42,.06), 0 14px 30px -16px rgba(15,23,42,.30);
-  --lift-shadow:0 2px 4px rgba(15,23,42,.06), 0 26px 44px -20px rgba(37,99,235,.45);
-  --grad:linear-gradient(135deg, var(--blue) 0%, #0ea5e9 55%, var(--teal) 100%);
+  /* هوية Food Zone: أحمر عميق + ذهبي + بني إسبريسو (من الشعار) */
+  --red:{RED}; --red-dk:{RED_DK}; --gold:{GOLD}; --gold-lt:{GOLD_LT}; --espresso:{ESPRESSO}; --espresso2:{ESPRESSO2};
+  --ink:#1a1410; --ink-2:#3b2f28; --muted:#6b5a50; --line:rgba(91,58,41,.16); --line-strong:rgba(91,58,41,.28);
+  --surface:#ffffff; --surface-2:#fbf8f4; --page:#f5efe8;
+  --ok:#15803d; --ok-bg:#dcfce7; --bad:#b91c1c; --bad-bg:#fee2e2; --warn:#a16207; --warn-bg:#fef3c7; --info:#7c2d12; --info-bg:#fdf2e9;
+  /* ظلال متدرجة متعددة الطبقات (إحساس 3D) */
+  --sh-1:0 1px 0 rgba(255,255,255,.9) inset, 0 1px 2px rgba(31,18,12,.06), 0 3px 6px -2px rgba(31,18,12,.08),
+         0 10px 20px -8px rgba(31,18,12,.14), 0 22px 40px -22px rgba(31,18,12,.30);
+  --sh-2:0 1px 0 rgba(255,255,255,.9) inset, 0 2px 4px rgba(31,18,12,.07), 0 8px 16px -4px rgba(31,18,12,.12),
+         0 22px 38px -12px rgba(31,18,12,.24), 0 40px 70px -30px rgba(127,29,29,.35);
+  --sh-red:0 1px 0 rgba(255,255,255,.28) inset, 0 -2px 0 rgba(0,0,0,.18) inset, 0 6px 12px -4px rgba(127,29,29,.45),
+           0 16px 28px -14px rgba(200,30,30,.65);
+  --grad:linear-gradient(135deg, #e23b2e 0%, {RED} 45%, {RED_DK} 100%);
+  --grad-gold:linear-gradient(135deg, #fde68a 0%, {GOLD} 55%, #92610b 100%);
+  --font:'IBM Plex Sans Arabic','Cairo','Segoe UI',Tahoma,sans-serif;
+  --font-head:'Cairo','IBM Plex Sans Arabic','Segoe UI',Tahoma,sans-serif;
+  --font-num:'Inter','IBM Plex Sans Arabic','Segoe UI',sans-serif;
 }}
 html, body, .stApp, [data-testid="stSidebar"], button, input, textarea, select, label, p, li, td, th {{
-  font-family:'Cairo','Tahoma',sans-serif;
+  font-family:var(--font);
 }}
 .stApp {{
-  direction:rtl;
+  direction:rtl; color:var(--ink);
   background:
-    radial-gradient(1100px 520px at 105% -8%, rgba(37,99,235,.16) 0%, transparent 60%),
-    radial-gradient(900px 480px at -8% 108%, rgba(20,184,166,.16) 0%, transparent 58%),
-    #f1f5fb;
+    radial-gradient(1100px 520px at 105% -8%, rgba(200,30,30,.10) 0%, transparent 60%),
+    radial-gradient(900px 480px at -8% 108%, rgba(212,160,23,.13) 0%, transparent 58%),
+    var(--page);
 }}
+p, li, label, .stMarkdown {{ color:var(--ink); line-height:1.65; }}
 .block-container {{ padding-top:1.1rem; max-width:1440px; }}
 h1, h2, h3, h4, h5, h6, p, label, li, .stMarkdown, .stCaption, [data-testid="stMetricLabel"] {{ text-align:right; }}
-h3, h4 {{ color:var(--blue-dk); font-weight:800; }}
+h1, h2, h3, h4, h5, h6 {{ font-family:var(--font-head); }}
+h3, h4 {{ color:var(--red-dk); font-weight:800; letter-spacing:0; }}
+[data-testid="stCaptionContainer"], .stCaption {{ color:var(--muted) !important; }}
+strong, b {{ font-weight:700; color:var(--ink); }}
 input, textarea {{ text-align:right; direction:rtl; }}
-input[type="number"] {{ direction:ltr; text-align:right; }}
+input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-num); font-weight:600; }}
 [data-testid="stDataFrame"], [data-testid="stTable"] {{ direction:ltr; }}
 
 /* ---------- الشريط الجانبي */
 [data-testid="stSidebar"] {{
-  background:linear-gradient(185deg, {NAVY} 0%, #0f1d3d 45%, #0b1220 100%);
-  box-shadow:-10px 0 34px rgba(2,6,23,.35); border-left:1px solid rgba(255,255,255,.05);
+  background:linear-gradient(185deg, #2b1810 0%, {ESPRESSO} 50%, #140b07 100%);
+  box-shadow:-12px 0 38px rgba(20,11,7,.45), inset 1px 0 0 rgba(252,211,77,.08); border-left:1px solid rgba(252,211,77,.10);
 }}
 [data-testid="stSidebar"] > div {{ direction:rtl; text-align:right; }}
-[data-testid="stSidebar"] * {{ color:#dbe4f3; }}
-[data-testid="stSidebar"] [role="radiogroup"] {{ gap:3px; }}
-[data-testid="stSidebar"] [role="radiogroup"] label {{
-  width:100%; padding:8px 12px; border-radius:12px; margin:0; transition:all .18s ease; border:1px solid transparent;
-}}
-[data-testid="stSidebar"] [data-testid="stRadioOption"] > div > div:first-child:not([data-testid]) {{ display:none; }}
-[data-testid="stSidebar"] [role="radiogroup"] label:hover {{
-  background:rgba(56,189,248,.10); border-color:rgba(56,189,248,.25); transform:translateX(-3px);
-}}
-[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {{
-  background:var(--grad); box-shadow:0 10px 22px -8px rgba(37,99,235,.75), inset 0 1px 0 rgba(255,255,255,.25);
-}}
-[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) * {{ color:#fff !important; font-weight:700; }}
+[data-testid="stSidebar"] * {{ color:#f3e7dc; }}
 [data-testid="stSidebar"] .stButton > button {{
-  background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.14); color:#e2e8f0 !important;
+  background:rgba(255,255,255,.05); border:1px solid rgba(252,211,77,.16); color:#f3e7dc !important;
 }}
 [data-testid="stSidebar"] .stButton > button:hover {{ background:rgba(239,68,68,.18); border-color:rgba(239,68,68,.5); }}
 .fz-side-brand {{
-  text-align:center; border-radius:18px; padding:16px 10px 12px; margin:4px 0 12px;
-  box-shadow:0 18px 34px -18px rgba(0,0,0,.8), inset 0 0 0 1px rgba(56,189,248,.18);
+  text-align:center; border-radius:18px; padding:10px 10px 12px; margin:4px 0 12px;
+  background:linear-gradient(160deg, #3a2116 0%, #1c0f0a 100%);
+  box-shadow:0 18px 34px -18px rgba(0,0,0,.85), inset 0 0 0 1px rgba(252,211,77,.22), inset 0 1px 0 rgba(255,255,255,.08);
 }}
-.fz-side-brand img {{ width:62%; max-width:170px; filter:drop-shadow(0 10px 18px rgba(37,99,235,.35)); }}
-.fz-side-brand .ar {{ color:#fff !important; font-weight:800; font-size:1.05rem; margin-top:4px; }}
-.fz-side-brand .en {{ color:{CYAN} !important; letter-spacing:2px; font-size:.68rem; font-weight:700; }}
+.fz-side-brand img {{ width:100%; max-width:230px; border-radius:12px;
+  box-shadow:0 10px 22px -10px rgba(0,0,0,.8), 0 0 0 1px rgba(252,211,77,.25); }}
+.fz-side-brand .ar {{ color:#fff !important; font-family:var(--font-head); font-weight:800; font-size:1.05rem; margin-top:8px; }}
+.fz-side-brand .en {{ color:{GOLD_LT} !important; letter-spacing:3px; font-size:.68rem; font-weight:700; font-family:var(--font-num); }}
 .fz-user-chip {{
-  display:flex; align-items:center; gap:10px; background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.10);
-  border-radius:14px; padding:8px 12px; margin:6px 0 10px;
+  display:flex; align-items:center; gap:10px; background:rgba(255,255,255,.05); border:1px solid rgba(252,211,77,.14);
+  border-radius:14px; padding:8px 12px; margin:6px 0 10px; box-shadow:inset 0 1px 0 rgba(255,255,255,.06);
 }}
 .fz-user-chip .av {{
   width:34px; height:34px; border-radius:50%; background:var(--grad); display:flex; align-items:center;
-  justify-content:center; color:#fff !important; font-weight:800; flex:none;
+  justify-content:center; color:#fff !important; font-weight:800; flex:none; box-shadow:var(--sh-red);
 }}
 .fz-user-chip .n {{ font-weight:700; color:#fff !important; line-height:1.1; }}
-.fz-user-chip .r {{ font-size:.75rem; color:#93c5fd !important; }}
+.fz-user-chip .r {{ font-size:.75rem; color:{GOLD_LT} !important; }}
 
 /* ---------- رأس الصفحة */
 .fz-header {{
   position:relative; overflow:hidden; display:flex; align-items:center; justify-content:space-between; gap:14px;
-  background:linear-gradient(120deg, {BLUE_DK} 0%, {BLUE} 42%, #0891b2 78%, {TEAL} 100%);
-  color:#fff; border-radius:20px; padding:18px 26px; margin-bottom:16px;
-  box-shadow:0 22px 44px -22px rgba(37,99,235,.75), inset 0 1px 0 rgba(255,255,255,.28);
+  background:linear-gradient(120deg, #3a1a10 0%, {RED_DK} 38%, {RED} 78%, #e0492f 100%);
+  color:#fff; border-radius:20px; padding:18px 26px; margin-bottom:16px; border:1px solid rgba(252,211,77,.25);
+  box-shadow:0 1px 0 rgba(255,255,255,.25) inset, 0 -3px 0 rgba(0,0,0,.18) inset, 0 10px 18px -8px rgba(127,29,29,.45),
+             0 26px 48px -24px rgba(127,29,29,.75);
 }}
 .fz-header::before, .fz-header::after {{
-  content:""; position:absolute; border-radius:50%; background:rgba(255,255,255,.10); pointer-events:none;
+  content:""; position:absolute; border-radius:50%; background:rgba(252,211,77,.12); pointer-events:none;
 }}
 .fz-header::before {{ width:240px; height:240px; left:-60px; top:-120px; }}
 .fz-header::after {{ width:160px; height:160px; left:140px; bottom:-110px; background:rgba(255,255,255,.07); }}
-.fz-header .t {{ font-size:1.45rem; font-weight:800; text-shadow:0 2px 10px rgba(0,0,0,.18); }}
-.fz-header .b {{ font-size:.8rem; opacity:.9; letter-spacing:.5px; }}
+.fz-header .t {{ font-family:var(--font-head); font-size:1.5rem; font-weight:800; text-shadow:0 2px 10px rgba(0,0,0,.25); }}
+.fz-header .b {{ font-size:.8rem; opacity:.92; letter-spacing:.5px; color:{GOLD_LT}; font-weight:600; }}
 .fz-header .u {{
-  background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.28); backdrop-filter:blur(6px);
+  background:rgba(255,255,255,.14); border:1px solid rgba(252,211,77,.35); backdrop-filter:blur(6px);
   border-radius:999px; padding:6px 14px; font-size:.85rem; font-weight:700; white-space:nowrap; z-index:1;
 }}
 
-/* ---------- البطاقات (عمق ثلاثي الأبعاد) */
+/* ---------- البطاقات والأقسام (عمق ثلاثي الأبعاد) */
 [data-testid="stMetric"], .fz-card, [data-testid="stExpander"], [data-testid="stForm"] {{
-  background:#fff; border:1px solid var(--line); border-radius:18px; box-shadow:var(--card-shadow);
-  transition:transform .18s ease, box-shadow .18s ease;
+  background:linear-gradient(180deg, #ffffff 0%, var(--surface-2) 100%); border:1px solid var(--line); border-radius:18px;
+  box-shadow:var(--sh-1); transition:transform .2s cubic-bezier(.2,.8,.2,1), box-shadow .2s ease, border-color .2s ease;
 }}
+[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"]) {{ border-radius:16px; }}
+[data-testid="stMain"] [data-testid="stVerticalBlock"] [data-testid="stVerticalBlockBorderWrapper"][class*="st-key-"],
+[data-testid="stMain"] div[data-testid="stVerticalBlockBorderWrapper"] {{ border-color:var(--line) !important; }}
 [data-testid="stMetric"] {{ position:relative; overflow:hidden; padding:14px 18px 12px; }}
 [data-testid="stMetric"]::before {{
   content:""; position:absolute; inset:0 0 auto 0; height:4px; background:var(--grad);
 }}
-[data-testid="stMetric"]:hover, .fz-card:hover {{ transform:translateY(-4px); box-shadow:var(--lift-shadow); }}
-[data-testid="stMetricLabel"] p {{ color:var(--muted); font-weight:700; font-size:.85rem; }}
-[data-testid="stMetricValue"] {{ font-size:1.4rem; font-weight:800; color:var(--ink); direction:ltr; text-align:right; }}
+[data-testid="stMetric"]::after {{
+  content:""; position:absolute; inset:4px 0 auto 0; height:1px; background:var(--grad-gold); opacity:.6;
+}}
+[data-testid="stMetric"]:hover, .fz-card:hover {{ transform:translateY(-4px); box-shadow:var(--sh-2); border-color:var(--line-strong); }}
+[data-testid="stMetricLabel"] p {{ color:var(--muted); font-weight:600; font-size:.86rem; }}
+[data-testid="stMetricValue"] {{
+  font-family:var(--font-num); font-size:1.45rem; font-weight:700; color:var(--ink); direction:ltr; text-align:right;
+  font-variant-numeric:tabular-nums; letter-spacing:-.2px;
+}}
+[data-testid="stMetricDelta"] {{ font-weight:700; }}
 .fz-card {{ padding:16px 20px; margin-bottom:12px; }}
 .fz-card h4 {{ margin:0 0 6px; }}
 .fz-chip {{
-  display:inline-block; background:linear-gradient(135deg,#eff6ff,#ecfeff); color:var(--blue-dk);
-  border:1px solid #bfdbfe; border-radius:999px; padding:2px 10px; margin:2px; font-size:.78rem; font-weight:700;
+  display:inline-block; background:linear-gradient(135deg,#fff7ed,#fef3c7); color:var(--red-dk);
+  border:1px solid #f5d08a; border-radius:999px; padding:2px 10px; margin:2px; font-size:.78rem; font-weight:700;
 }}
 .fz-steps {{ display:flex; gap:10px; flex-wrap:wrap; }}
 .fz-step {{
   flex:1 1 200px; background:#fff; border:1px solid var(--line); border-radius:16px; padding:12px 14px;
-  box-shadow:var(--card-shadow); transition:transform .18s ease, box-shadow .18s ease;
+  box-shadow:var(--sh-1); transition:transform .18s ease, box-shadow .18s ease;
 }}
-.fz-step:hover {{ transform:translateY(-3px); box-shadow:var(--lift-shadow); }}
+.fz-step:hover {{ transform:translateY(-3px); box-shadow:var(--sh-2); }}
 .fz-step b {{
   display:inline-flex; width:26px; height:26px; border-radius:50%; background:var(--grad); color:#fff;
-  align-items:center; justify-content:center; margin-left:6px; box-shadow:0 6px 14px -6px rgba(37,99,235,.8);
+  align-items:center; justify-content:center; margin-left:6px; box-shadow:var(--sh-red);
 }}
 [data-testid="stDataFrame"] {{
-  background:#fff; border-radius:16px; overflow:hidden; border:1px solid var(--line); box-shadow:var(--card-shadow);
+  background:#fff; border-radius:16px; overflow:hidden; border:1px solid var(--line); box-shadow:var(--sh-1);
+  transition:box-shadow .2s ease;
 }}
+[data-testid="stDataFrame"]:hover {{ box-shadow:var(--sh-2); }}
 [data-testid="stForm"] {{ padding:18px 20px; }}
-[data-testid="stAlert"] {{ border-radius:14px; box-shadow:0 8px 20px -14px rgba(15,23,42,.35); }}
+[data-testid="stAlert"] {{ border-radius:14px; box-shadow:0 8px 20px -14px rgba(31,18,12,.40); font-weight:600; }}
+[data-testid="stExpander"] summary {{ font-weight:700; }}
 
 /* ---------- التبويبات */
 [data-testid="stTabs"] [role="tablist"] {{
-  gap:6px; background:rgba(255,255,255,.78); padding:6px; border-radius:16px; border:1px solid var(--line);
-  box-shadow:inset 0 1px 2px rgba(15,23,42,.06), 0 10px 22px -18px rgba(15,23,42,.4); flex-wrap:wrap;
+  gap:6px; background:rgba(255,255,255,.8); padding:6px; border-radius:16px; border:1px solid var(--line);
+  box-shadow:inset 0 1px 2px rgba(31,18,12,.06), 0 10px 22px -18px rgba(31,18,12,.45); flex-wrap:wrap;
 }}
 [data-testid="stTab"] {{ border-radius:12px; padding:8px 16px !important; font-weight:700; height:auto; transition:all .16s; }}
-[data-testid="stTab"]:hover {{ background:#eff6ff; }}
-[data-testid="stTab"][aria-selected="true"] {{ background:var(--grad); box-shadow:0 10px 20px -10px rgba(37,99,235,.8); }}
+[data-testid="stTab"]:hover {{ background:#fff4ec; }}
+[data-testid="stTab"][aria-selected="true"] {{ background:var(--grad); box-shadow:var(--sh-red); }}
 [data-testid="stTab"][aria-selected="true"] p {{ color:#fff !important; }}
 
 /* ---------- الأزرار والحقول */
 .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {{
-  border-radius:12px; font-weight:700; background:#fff; color:var(--blue-dk); border:1px solid rgba(37,99,235,.28);
-  box-shadow:0 2px 0 rgba(15,23,42,.05), 0 10px 20px -14px rgba(15,23,42,.45); transition:all .16s ease;
+  border-radius:12px; font-weight:700; background:linear-gradient(180deg,#fff 0%,#fbf6f1 100%); color:var(--red-dk);
+  border:1px solid rgba(127,29,29,.22);
+  box-shadow:0 1px 0 #fff inset, 0 -2px 0 rgba(91,58,41,.06) inset, 0 2px 0 rgba(31,18,12,.05), 0 10px 20px -14px rgba(31,18,12,.5);
+  transition:transform .16s ease, box-shadow .16s ease, border-color .16s ease;
 }}
+.stButton > button p, .stDownloadButton > button p, .stFormSubmitButton > button p {{ font-weight:700; }}
 .stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {{
-  transform:translateY(-2px); border-color:var(--blue); color:var(--blue);
-  box-shadow:0 16px 26px -14px rgba(37,99,235,.6);
+  transform:translateY(-2px); border-color:var(--red); color:var(--red);
+  box-shadow:0 1px 0 #fff inset, 0 16px 26px -14px rgba(200,30,30,.55);
 }}
+.stButton > button:active {{ transform:translateY(0); }}
 .stButton > button[data-testid="stBaseButton-primary"],
 .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"],
 .stButton > button[kind="primary"] {{
-  background:var(--grad) !important; color:#fff !important; border:0 !important;
-  box-shadow:0 12px 26px -12px rgba(37,99,235,.85), inset 0 1px 0 rgba(255,255,255,.3);
+  background:var(--grad) !important; color:#fff !important; border:1px solid rgba(127,29,29,.6) !important;
+  box-shadow:var(--sh-red);
 }}
 .stButton > button[data-testid="stBaseButton-primary"]:hover,
 .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"]:hover {{
-  filter:brightness(1.08); color:#fff !important; transform:translateY(-2px);
+  filter:brightness(1.07); color:#fff !important; transform:translateY(-2px);
 }}
 .stButton > button[data-testid="stBaseButton-primary"] p,
 .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"] p {{ color:#fff !important; }}
+.stButton > button[data-testid="stBaseButton-tertiary"] {{ background:transparent; box-shadow:none; border-color:transparent; }}
 .stButton > button:disabled {{ opacity:.55; transform:none; }}
 [data-testid="stTextInputRootElement"], [data-testid="stNumberInputContainer"], [data-testid="stDateInputField"],
 [data-testid="stSelectbox"] [role="group"], [data-testid="stMultiSelect"] [role="group"], [data-testid="stTextArea"] textarea {{
-  border-radius:12px !important; background:#f8fafc !important; border:1px solid #c7d2e3 !important;
-  transition:border-color .15s, box-shadow .15s;
+  border-radius:12px !important; background:#fffdfb !important; border:1px solid #d9c9bc !important;
+  box-shadow:inset 0 1px 2px rgba(31,18,12,.06); transition:border-color .15s, box-shadow .15s;
 }}
 [data-testid="stTextInputRootElement"] input, [data-testid="stNumberInputContainer"] input {{ background:transparent !important; }}
 [data-testid="stTextInputRootElement"]:focus-within, [data-testid="stNumberInputContainer"]:focus-within,
 [data-testid="stDateInputField"]:focus-within, [data-testid="stSelectbox"] [role="group"]:focus-within {{
-  border-color:var(--teal) !important; box-shadow:0 0 0 3px rgba(20,184,166,.22); background:#fff !important;
+  border-color:var(--gold) !important; box-shadow:0 0 0 3px rgba(212,160,23,.25); background:#fff !important;
 }}
+[data-testid="stWidgetLabel"] p {{ font-weight:600; color:var(--ink-2); }}
 [data-testid="stFileUploaderDropzone"] {{
-  border:2px dashed #93c5fd; border-radius:18px; background:linear-gradient(135deg,#eff6ff 0%,#f0fdfa 100%);
+  border:2px dashed #e7b4a6; border-radius:18px; background:linear-gradient(135deg,#fff7ed 0%,#fefce8 100%);
   transition:all .18s ease;
 }}
-[data-testid="stFileUploaderDropzone"]:hover {{ border-color:var(--teal); box-shadow:var(--lift-shadow); }}
+[data-testid="stFileUploaderDropzone"]:hover {{ border-color:var(--gold); box-shadow:var(--sh-2); }}
+
+/* ---------- النافذة المنبثقة (المعاينة السريعة): خلفية معتمة ومموّهة + بطاقة عائمة ثلاثية الأبعاد */
+[data-testid="stDialog"] {{
+  background:rgba(20,11,7,.46) !important; backdrop-filter:blur(7px) saturate(115%);
+  -webkit-backdrop-filter:blur(7px) saturate(115%);
+}}
+[data-testid="stDialog"] [role="dialog"] {{
+  direction:rtl; border-radius:24px !important; border:1px solid rgba(212,160,23,.35);
+  background:linear-gradient(180deg,#ffffff 0%,#fbf7f2 100%);
+  box-shadow:0 1px 0 #fff inset, 0 2px 6px rgba(20,11,7,.10), 0 18px 36px -10px rgba(20,11,7,.35),
+             0 50px 90px -30px rgba(127,29,29,.55);
+  animation:fzPop .22s cubic-bezier(.2,.9,.25,1.15);
+}}
+[data-testid="stDialog"] [role="dialog"] > div:first-child {{ border-bottom:1px solid var(--line); }}
+@keyframes fzPop {{ from {{ opacity:0; transform:translateY(14px) scale(.975); }} to {{ opacity:1; transform:none; }} }}
+.st-key-fz_crumbs {{ flex-wrap:wrap; align-items:center; row-gap:4px; padding:6px 8px; border-radius:14px;
+  background:linear-gradient(135deg,#fff7ed,#fefce8); border:1px solid #f1dcc0; box-shadow:inset 0 1px 0 #fff; }}
+.st-key-fz_crumbs .stButton > button {{ min-height:32px; padding:2px 10px; font-size:.85rem; }}
+.st-key-fz_crumbs .stButton > button:disabled {{ opacity:1; }}
+.fz-crumb-sep {{ color:var(--gold); font-weight:800; font-size:1.2rem; }}
+.st-key-fz_chain_nav {{ justify-content:space-between; }}
+.st-key-fz_resume_bar {{ margin:-8px 0 8px; }}
+.st-key-fz_resume_bar .stButton > button {{ color:var(--red) !important; }}
+.fz-qv-head {{
+  position:relative; overflow:hidden; border-radius:18px; padding:14px 18px; margin:6px 0 10px; color:#fff;
+  background:linear-gradient(120deg,#3a1a10 0%,{RED_DK} 45%,{RED} 100%); border:1px solid rgba(252,211,77,.3);
+  box-shadow:0 1px 0 rgba(255,255,255,.22) inset, 0 14px 28px -16px rgba(127,29,29,.8);
+}}
+.fz-qv-head .fz-qv-t {{ font-family:var(--font-head); font-size:1.3rem; font-weight:800; color:#fff; }}
+.fz-qv-head .fz-qv-s {{ color:{GOLD_LT}; font-weight:600; margin-top:2px; }}
+.fz-qv-chips {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }}
+.fz-badge {{ display:inline-block; border-radius:999px; padding:2px 10px; font-size:.78rem; font-weight:700;
+  border:1px solid transparent; background:#fff; color:var(--ink); box-shadow:0 2px 6px -2px rgba(0,0,0,.25); }}
+.fz-badge.ok {{ background:var(--ok-bg); color:var(--ok); border-color:#86efac; }}
+.fz-badge.bad {{ background:var(--bad-bg); color:var(--bad); border-color:#fca5a5; }}
+.fz-badge.warn {{ background:var(--warn-bg); color:var(--warn); border-color:#fcd34d; }}
+.fz-badge.info {{ background:var(--info-bg); color:var(--info); border-color:#f5c9a8; }}
+.fz-facts {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:8px; margin:4px 0 12px; }}
+.fz-fact {{ background:#fff; border:1px solid var(--line); border-radius:12px; padding:8px 12px; box-shadow:var(--sh-1); }}
+.fz-fact .k {{ display:block; color:var(--muted); font-size:.76rem; font-weight:600; }}
+.fz-fact .v {{ display:block; color:var(--ink); font-weight:700; word-break:break-word; }}
 
 /* ---------- شاشة الدخول */
 .fz-login-panel {{
-  border-radius:26px; padding:42px 22px 26px; text-align:center; color:#fff; position:relative; overflow:hidden;
-  box-shadow:0 34px 60px -28px rgba(11,30,63,.9), inset 0 0 0 1px rgba(56,189,248,.20);
+  border-radius:26px; padding:26px 22px 22px; text-align:center; color:#fff; position:relative; overflow:hidden;
+  background:linear-gradient(160deg,#3a2116 0%,#1c0f0a 100%); border:1px solid rgba(252,211,77,.28);
+  box-shadow:0 1px 0 rgba(255,255,255,.08) inset, 0 20px 40px -18px rgba(20,11,7,.85), 0 50px 80px -40px rgba(127,29,29,.6);
 }}
-.fz-login-panel img {{ width:74%; max-width:300px; filter:drop-shadow(0 18px 28px rgba(37,99,235,.35)); }}
-.fz-login-panel .en {{ color:{CYAN}; letter-spacing:3px; font-size:.78rem; font-weight:700; margin-top:10px; }}
-.fz-login-panel .ar {{ color:#fff; font-size:1.25rem; font-weight:800; margin-top:6px; }}
-.fz-login-title {{ font-size:2rem; font-weight:800; color:var(--ink); margin-bottom:0; }}
-.fz-login-sub {{ color:var(--muted); margin-bottom:10px; }}
+.fz-login-panel img {{ width:100%; max-width:440px; border-radius:16px;
+  box-shadow:0 18px 30px -14px rgba(0,0,0,.85), 0 0 0 1px rgba(252,211,77,.3); }}
+.fz-login-panel .en {{ color:{GOLD_LT}; letter-spacing:4px; font-size:.78rem; font-weight:700; margin-top:12px; font-family:var(--font-num); }}
+.fz-login-panel .ar {{ color:#fff; font-family:var(--font-head); font-size:1.3rem; font-weight:800; margin-top:10px; }}
+.fz-login-title {{ font-family:var(--font-head); font-size:2.1rem; font-weight:800; color:var(--ink); margin-bottom:0; }}
+.fz-login-sub {{ color:var(--muted); margin-bottom:10px; font-weight:500; }}
 
 /* ---------- قائمة الدخل */
 .fz-income {{ width:100%; border-collapse:separate; border-spacing:0; direction:rtl; font-size:.95rem; background:#fff;
-  border-radius:18px; overflow:hidden; box-shadow:var(--card-shadow); border:1px solid var(--line); }}
-.fz-income td {{ padding:7px 14px; border-bottom:1px solid #eef2f7; }}
-.fz-income td.v {{ text-align:left; direction:ltr; font-variant-numeric:tabular-nums; white-space:nowrap; }}
-.fz-income tr:hover td {{ background:#f8fbff; }}
-.fz-income tr.h td {{ font-weight:800; background:linear-gradient(90deg,#eff6ff,#ecfeff); color:var(--blue-dk); }}
-.fz-income tr.sec td {{ font-weight:800; color:var(--blue); padding-top:14px; }}
+  border-radius:18px; overflow:hidden; box-shadow:var(--sh-1); border:1px solid var(--line); }}
+.fz-income td {{ padding:7px 14px; border-bottom:1px solid #f1e8df; }}
+.fz-income td.v {{ text-align:left; direction:ltr; font-family:var(--font-num); font-variant-numeric:tabular-nums;
+  white-space:nowrap; font-weight:600; }}
+.fz-income tr:hover td {{ background:#fff8f1; }}
+.fz-income tr.h td {{ font-weight:800; background:linear-gradient(90deg,#fff7ed,#fefce8); color:var(--red-dk); }}
+.fz-income tr.sec td {{ font-weight:800; color:var(--red); padding-top:14px; }}
 /* ---------- قائمة التنقل المجمعة */
-.fz-nav-h {{ color:#7b8db0 !important; font-size:.72rem; font-weight:800; letter-spacing:.5px; margin:12px 6px 4px; }}
+.fz-nav-h {{ color:#c9a98f !important; font-size:.72rem; font-weight:800; letter-spacing:.5px; margin:12px 6px 4px; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button {{
   justify-content:flex-start; text-align:right; background:transparent !important; border:1px solid transparent !important;
-  box-shadow:none !important; color:#dbe4f3 !important; padding:6px 12px; min-height:38px; border-radius:12px;
+  box-shadow:none !important; color:#f3e7dc !important; padding:6px 12px; min-height:38px; border-radius:12px;
 }}
-[data-testid="stSidebar"] [class*="st-key-nav_btn_"] button p {{ color:#dbe4f3 !important; font-weight:600; text-align:right; }}
+[data-testid="stSidebar"] [class*="st-key-nav_btn_"] button p {{ color:#f3e7dc !important; font-weight:600; text-align:right; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button > div {{ width:100%; justify-content:flex-start !important; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] {{ margin-top:-12px; }}
 [data-testid="stSidebar"] .fz-nav-h {{ margin-bottom:12px; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button:hover {{
-  background:rgba(56,189,248,.10) !important; border-color:rgba(56,189,248,.25) !important; transform:translateX(-3px);
+  background:rgba(252,211,77,.08) !important; border-color:rgba(252,211,77,.25) !important; transform:translateX(-3px);
 }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] {{
-  background:var(--grad) !important; box-shadow:0 10px 22px -8px rgba(37,99,235,.75) !important;
+  background:var(--grad) !important; box-shadow:var(--sh-red) !important; border-color:rgba(252,211,77,.35) !important;
 }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] p {{ color:#fff !important; font-weight:800; }}
-[data-testid="stSidebar"] .st-key-nav_btn_import button {{ border:1px solid rgba(34,211,238,.45) !important; }}
-[data-testid="stSidebar"] .st-key-nav_btn_import button p {{ color:#67e8f9 !important; }}
+[data-testid="stSidebar"] .st-key-nav_btn_import button {{ border:1px solid rgba(252,211,77,.45) !important; }}
+[data-testid="stSidebar"] .st-key-nav_btn_import button p {{ color:{GOLD_LT} !important; }}
 [data-testid="stSidebar"] .st-key-nav_btn_import button::after {{
-  content:"Excel / CSV"; margin-right:auto; font-size:.62rem; font-weight:800; color:#0f172a; background:#67e8f9;
+  content:"Excel / CSV"; margin-right:auto; font-size:.62rem; font-weight:800; color:#1c0f0a; background:{GOLD_LT};
   border-radius:999px; padding:1px 8px; white-space:nowrap;
 }}
-[data-testid="stSidebar"] .st-key-nav_btn_discounts button p {{ color:#5eead4 !important; }}
+[data-testid="stSidebar"] .st-key-nav_btn_discounts button p {{ color:#fdba74 !important; }}
 [data-testid="stSidebar"] .st-key-logout_btn button:hover {{ background:rgba(239,68,68,.18) !important; border-color:rgba(239,68,68,.5) !important; }}
 
 /* ---------- محدد الأقسام داخل الصفحات (أزرار حبوب) */
 [data-testid="stMain"] [data-testid="stRadio"] [role="radiogroup"] {{ gap:8px; flex-wrap:wrap; }}
 [data-testid="stMain"] [data-testid="stRadioOption"] {{
-  background:#fff; border:1px solid var(--line); border-radius:12px; padding:7px 16px; box-shadow:var(--card-shadow);
+  background:#fff; border:1px solid var(--line); border-radius:12px; padding:7px 16px; box-shadow:var(--sh-1);
   transition:all .16s ease; cursor:pointer;
 }}
-[data-testid="stMain"] [data-testid="stRadioOption"]:hover {{ transform:translateY(-2px); border-color:var(--blue); }}
+[data-testid="stMain"] [data-testid="stRadioOption"]:hover {{ transform:translateY(-2px); border-color:var(--red); }}
 [data-testid="stMain"] [data-testid="stRadioOption"] > div > div:first-child:not([data-testid]) {{ display:none; }}
 [data-testid="stMain"] [data-testid="stRadioOption"]:has(input:checked) {{
-  background:var(--grad); border-color:transparent; box-shadow:0 10px 22px -10px rgba(37,99,235,.8);
+  background:var(--grad); border-color:transparent; box-shadow:var(--sh-red);
 }}
 [data-testid="stMain"] [data-testid="stRadioOption"]:has(input:checked) p {{ color:#fff !important; font-weight:800; }}
 /* ============================================================
    التصميم المتجاوب: لابتوب (> 1024px) / تابلت (641–1024px) / موبايل (≤ 640px)
    ============================================================ */
 html, body {{ overflow-x:hidden; }}
-/* الشريط الجانبي المطوي: يختفي تماماً (مع اتجاه RTL كان يظهر منه شريط رفيع فوق المحتوى على الموبايل) */
 [data-testid="stSidebar"][data-collapsed="true"], [data-testid="stSidebar"][aria-expanded="false"] {{
   visibility:hidden; min-width:0 !important; width:0 !important; overflow:hidden;
 }}
 [data-testid="stMain"] {{ overflow-x:hidden; }}
 .block-container {{ padding-left:1.4rem; padding-right:1.4rem; }}
-/* الجداول: تمرير أفقي سلس بدلاً من انضغاط النصوص */
 [data-testid="stDataFrame"], [data-testid="stTable"], [data-testid="stDataFrameResizable"] {{
   max-width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; overscroll-behavior-x:contain;
 }}
@@ -343,7 +411,6 @@ html, body {{ overflow-x:hidden; }}
 .fz-scroll {{ width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border-radius:18px; }}
 .fz-scroll > table {{ min-width:520px; }}
 .fz-income td:first-child {{ white-space:normal; word-break:break-word; }}
-/* الأعمدة والبطاقات: التفاف بدل التداخل */
 [data-testid="stMain"] [data-testid="stHorizontalBlock"] {{ flex-wrap:wrap; row-gap:.6rem; }}
 [data-testid="stMain"] [data-testid="stColumn"], [data-testid="stMain"] [data-testid="column"] {{ min-width:0; }}
 [data-testid="stMetricValue"] > div {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
@@ -355,12 +422,12 @@ img, svg, canvas {{ max-width:100%; }}
 /* ---------- بطاقات الجداول: مخفية على الشاشات الواسعة، وتحل محل الجدول على الموبايل */
 .fz-cards {{ display:none; }}
 .fz-card-row {{ background:#fff; border:1px solid var(--line); border-radius:14px; padding:10px 12px; margin-bottom:8px;
-  box-shadow:0 6px 16px -12px rgba(15,23,42,.35); }}
-.fz-card-row .t {{ font-weight:800; color:var(--blue-dk); margin-bottom:6px; white-space:normal; word-break:break-word; }}
-.fz-kv {{ display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-top:1px dashed #eef2f7; }}
+  box-shadow:var(--sh-1); }}
+.fz-card-row .t {{ font-weight:800; color:var(--red-dk); margin-bottom:6px; white-space:normal; word-break:break-word; }}
+.fz-kv {{ display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-top:1px dashed #f1e8df; }}
 .fz-kv .k {{ color:var(--muted); font-size:.82rem; flex:0 0 auto; max-width:48%; }}
 .fz-kv .v {{ font-weight:700; text-align:left; white-space:normal; word-break:break-word; }}
-.fz-kv .v.n {{ direction:ltr; font-variant-numeric:tabular-nums; }}
+.fz-kv .v.n {{ direction:ltr; font-family:var(--font-num); font-variant-numeric:tabular-nums; }}
 .fz-kv.hl {{ background:#fef08a; border-radius:8px; padding:3px 6px; }}
 .fz-cards-more {{ color:var(--muted); font-size:.8rem; text-align:center; padding:6px; }}
 
@@ -378,11 +445,11 @@ img, svg, canvas {{ max-width:100%; }}
   [data-testid="stMain"] [data-testid="stHorizontalBlock"] > [data-testid="column"] {{
     flex:1 1 calc(50% - 1rem) !important; min-width:calc(50% - 1rem) !important; width:auto !important;
   }}
-  [data-testid="stMetricValue"] {{ font-size:1.2rem; }}
+  [data-testid="stMetricValue"] {{ font-size:1.22rem; }}
   .fz-header {{ padding:16px 18px; border-radius:18px; }}
   .fz-header .t {{ font-size:1.25rem; }}
   [data-testid="stTab"] {{ padding:7px 12px !important; }}
-  .fz-login-panel {{ padding:30px 18px 20px; }}
+  .fz-login-panel {{ padding:20px 16px 18px; }}
 }}
 
 /* ---------- موبايل */
@@ -404,7 +471,6 @@ img, svg, canvas {{ max-width:100%; }}
   [data-testid="stTabs"] [role="tablist"] {{ flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; }}
   [data-testid="stTab"] {{ flex:none; white-space:nowrap; padding:6px 10px !important; }}
   [data-testid="stForm"] {{ padding:12px 12px; }}
-  /* تبويبات مساحة العمل على الموبايل: شريط واحد يُمرَّر أفقياً باللمس، وأزرار التبويب لا تتمدد لعرض الشاشة */
   .st-key-ws_tab [role="tablist"] {{ flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }}
   .st-key-ws_tab [role="tablist"]::-webkit-scrollbar {{ display:none; }}
   .st-key-ws_tab [data-testid="stTab"] {{ min-height:42px; }}
@@ -418,17 +484,17 @@ img, svg, canvas {{ max-width:100%; }}
   .fz-income {{ font-size:.86rem; }}
   .fz-income td {{ padding:6px 8px; }}
   input, textarea, select {{ font-size:16px !important; }}   /* يمنع التكبير التلقائي في iOS */
-  /* الجداول للعرض فقط تتحول لبطاقات: لا تمرير أفقي */
   [class*="st-key-fzt_c_"] [data-testid="stDataFrame"],
   [class*="st-key-fzt_c_"] [data-testid="stElementContainer"]:has([data-testid="stDataFrame"]) {{ display:none; }}
   [class*="st-key-fzt_c_"] .fz-cards {{ display:block; }}
   .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {{ min-height:46px; }}
   [data-testid="stDataEditor"], [data-testid="stDataFrame"] {{ font-size:.9rem; }}
-  .fz-login-panel {{ padding:24px 14px 16px; border-radius:20px; }}
-  .fz-login-panel img {{ width:56%; }}
+  .fz-login-panel {{ padding:16px 12px 14px; border-radius:20px; }}
   .fz-login-title {{ font-size:1.5rem; }}
   [data-testid="stMain"] [data-testid="stRadioOption"] {{ padding:6px 12px; }}
   h3 {{ font-size:1.15rem; }} h4 {{ font-size:1.02rem; }}
+  .fz-facts {{ grid-template-columns:1fr 1fr; }}
+  .st-key-fz_crumbs .stButton > button, .st-key-fz_chain_nav .stButton > button {{ width:auto; }}
 }}
 </style>
 """
@@ -529,13 +595,15 @@ def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset
 
 
 def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True, select_key=None, multi=False,
-          cards=None, highlight=()):
+          cards=None, highlight=(), quick_view=None, qv_key=None):
     """جدول تفاعلي موحد لكل البرنامج:
     - المحاذاة: العنوان والبيانات بنفس المحاذاة (يمين للعربي) فتقع القيم تحت عناوينها مباشرة.
     - النصوص الطويلة (البند، اسم الحساب، الملاحظات...): أعمدة عريضة + التفاف النص داخل الخلية بدون قص.
     - الترتيب بالنقر على العنوان، وأول عمود منطقي يظهر يميناً.
     - على الموبايل: الجداول للعرض فقط تتحول تلقائياً إلى بطاقات (بدون تمرير أفقي).
-    select_key: تفعيل اختيار صف (يرجع أرقام الصفوف المختارة)."""
+    select_key: تفعيل اختيار صف (يرجع أرقام الصفوف المختارة).
+    quick_view: قائمة «خطوة معاينة» لكل صف (نفس ترتيب df) ← عمود 👁️ أول الجدول؛ النقر على العين يفتح المعاينة
+    السريعة العائمة لهذا الصف دون مغادرة الصفحة (qv_key مفتاح ثابت للجدول عند عدم وجود select_key)."""
     if df is None or df.empty:
         st.caption("لا توجد بيانات.")
         return [] if select_key else None
@@ -546,6 +614,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
         cols.append(c if seen[c] == 1 else f"{c}{chr(0x200f) * (seen[c] - 1)}")
     df = df.copy()
     df.columns = cols
+    eye_key = (select_key or qv_key) if quick_view is not None else None
     numeric = set(money_cols) | set(qty_cols) | set(pct_cols)
     for c in df.columns:   # أعمدة الأرقام رقمية فعلاً (الفراغ يظهر فارغاً لا «None»)، والنصوص بلا «None»
         if c in numeric:
@@ -555,6 +624,9 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
     raw = df
     if reverse:
         df = df[list(reversed(df.columns))]
+    if eye_key:   # العين دائماً أول عمود (بجوار مربع اختيار الصف) مهما كانت الأعمدة المثبتة الأخرى
+        df = df.copy()
+        df.insert(0, EYE_COL, "👁️")
 
     def _f(pattern):
         return lambda v: "" if v is None or pd.isna(v) else pattern.format(v)
@@ -595,16 +667,25 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
             pin.add(first)
     for c in df.columns:
         config[c] = st.column_config.Column(width=widths[c][0], alignment="right", pinned=True if c in pin else None)
+    if eye_key:
+        config[EYE_COL] = st.column_config.TextColumn(EYE_COL, width=48, pinned=True, alignment="center",
+                                                      help="معاينة سريعة: انقر العين لعرض كل التفاصيل في نافذة عائمة")
     kwargs = dict(width="stretch", hide_index=True, column_config=config, placeholder="")
     if wrap:
         kwargs["row_height"] = 72   # > 4rem = التفاف النص داخل الخلية (حتى 3 أسطر)
     if height:
         kwargs["height"] = height
-    show_cards = (not select_key) if cards is None else cards
+    show_cards = (not select_key and not eye_key) if cards is None else cards
     st.session_state["_tbl_seq"] = st.session_state.get("_tbl_seq", 0) + 1
     box = st.container(key=f"fzt_{'c' if show_cards else 'n'}_{st.session_state['_tbl_seq']}")
     with box:
-        if select_key:
+        if eye_key:
+            st.session_state.setdefault("_qv_map", {})[eye_key] = list(quick_view)
+            modes = (["multi-row" if multi else "single-row"] if select_key else []) + ["single-cell"]
+            event = st.dataframe(styler, key=eye_key, on_select=functools.partial(_qv_on_select, eye_key),
+                                 selection_mode=modes, **kwargs)
+            rows = list(event.selection.rows) if select_key else None
+        elif select_key:
             event = st.dataframe(styler, key=select_key, on_select="rerun",
                                  selection_mode="multi-row" if multi else "single-row", **kwargs)
             rows = list(event.selection.rows)
@@ -690,11 +771,10 @@ def login_page():
     show_flash()
     right, left = st.columns([5, 6], gap="large")
     with right:
-        uri, bg = logo_data_uri(420)
-        img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else f'<div class="ar" style="font-size:2.4rem">{F.BRAND_AR}</div>'
-        st.markdown(f'<div class="fz-login-panel" style="background:radial-gradient(circle at 50% 30%, #13306b 0%, {bg} 62%)">'
-                    f'{img}<div class="ar">{F.BRAND_AR}</div><div class="en">{F.BRAND_EN.upper()}</div></div>',
-                    unsafe_allow_html=True)
+        uri = logo_data_uri(440)
+        img = f'<img src="{uri}" alt="Food Zone"/>' if uri else f'<div class="ar" style="font-size:2.4rem">{F.BRAND_AR}</div>'
+        st.markdown(f'<div class="fz-login-panel">{img}<div class="ar">{F.BRAND_AR}</div>'
+                    f'<div class="en">{F.BRAND_EN.upper()}</div></div>', unsafe_allow_html=True)
     with left:
         st.markdown(f'<div class="fz-login-title">تسجيل الدخول</div>'
                     f'<div class="fz-login-sub">أهلاً بك في {F.BRAND_AR}</div>', unsafe_allow_html=True)
@@ -742,6 +822,7 @@ def header(title):
                 f'<div class="u">👤 {html.escape(u["full_name"])} • {html.escape(u["username"])}</div></div>',
                 unsafe_allow_html=True)
     show_flash()
+    chain_resume_bar()
 
 
 # ============================================================
@@ -807,12 +888,12 @@ def page_dashboard():
             st.markdown("#### المبيعات مقابل المشتريات (آخر 6 أشهر)")
             df = pd.DataFrame({"الشهر": [F.AR_MONTHS[int(k[5:7]) - 1] + " " + k[:4] for k in keys],
                                "المبيعات": sales, "المشتريات": purch}).set_index("الشهر")
-            st.bar_chart(df, color=[BLUE, TEAL], stack=False)
+            st.bar_chart(df, color=[RED, GOLD], stack=False)
         with c2:
             st.markdown("#### المصروفات التشغيلية (السنة الحالية)")
             if ch["exp"]:
                 df = pd.DataFrame([(n or "بنود أخرى", v) for n, v in ch["exp"]], columns=["البند", "المبلغ"]).set_index("البند")
-                st.bar_chart(df, color=CYAN, horizontal=True)
+                st.bar_chart(df, color=RED_DK, horizontal=True)
             else:
                 st.caption("لا توجد مصروفات مسجلة هذه السنة.")
         if ch["cash"]:
@@ -848,8 +929,9 @@ def invoices_table(kind):
     if not can_fin("customer" if sales else "supplier") and not df.empty:
         df = df.drop(columns=["المسدد", "خصومات لاحقة", "المتبقي"])
     st.caption("🖱️ اختر أي فاتورة من الجدول لعرض تفاصيلها وبنودها أسفل الجدول مباشرة (والنقر على عنوان العمود يرتّب الجدول).")
+    st.caption("👁️ انقر العين بجانب أي فاتورة للمعاينة السريعة (البنود، الأذون والأمر المرتبط، السداد والطباعة).")
     sel = table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي", "المسدد", "خصومات لاحقة", "المتبقي"],
-                select_key=f"inv_tbl_{kind}")
+                select_key=f"inv_tbl_{kind}", quick_view=[{"t": "invoice", "k": kind, "id": r[0]} for r in rows])
     if rows:
         st.caption(f"عدد الفواتير: {len(rows)}   |   الإجمالي: {money(sum(r[7] for r in rows))} ر.س")
     picked = rows[sel[0]][0] if sel else None
@@ -956,7 +1038,8 @@ def unbilled_section(kind):
                                "الضريبة", "الإجمالي"])
     st.caption(f"عدد الأذون غير المفوترة: {len(rows)}   |   الإجمالي شامل الضريبة: {money(sum(r['total'] for r in rows))} ر.س"
                "   |   الأقدم أولاً حتى لا يُنسى شيء.")
-    sel = table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], select_key=f"ub_tbl_{kind}", multi=True)
+    sel = table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], select_key=f"ub_tbl_{kind}", multi=True,
+                quick_view=[{"t": "ful", "k": r["kind"], "id": r["id"]} for r in rows])
     picked = [rows[i] for i in sel]
     if picked and (can("sales.invoices") or can("purchase.invoices")):
         kinds = {r["kind"] for r in picked}
@@ -1356,15 +1439,15 @@ def page_inventory():
             rows = [r for r in rows if nq in F.search_norm(f"{r[0]} {r[1]} {r[7]} {r[8]}")]
         df = pd.DataFrame([r[:7] for r in rows], columns=["الكود", "الصنف", "الوحدة", "الرصيد", "متوسط التكلفة", "القيمة",
                                                           "سعر البيع"])
-        st.caption("🖱️ اختر أي صنف لعرض تفاصيله وآخر حركاته في نافذة منبثقة. الأكواد الجديدة تُولَّد تلقائياً (ELH-XXXX).")
+        st.caption("👁️ انقر العين (أو اختر الصف) لفتح كارت الصنف ورصيده وحركاته في نافذة عائمة.")
         sel = table(df, money_cols=["متوسط التكلفة", "القيمة", "سعر البيع"], qty_cols=["الرصيد"], height=480,
-                    select_key="inv_tbl")
+                    select_key="inv_tbl", quick_view=[{"t": "item", "code": r[0]} for r in rows])
         st.caption(f"عدد الأصناف: {len(rows)}   |   قيمة المخزون: {money(sum(r[5] or 0 for r in rows))} ر.س")
         code = rows[sel[0]][0] if sel else None
         if open_once("item", code):
-            item_dialog(code)
+            chain_open({"t": "item", "code": code})
         elif code and st.button("🔎 عرض تفاصيل الصنف المحدد", key="item_reopen"):
-            item_dialog(code)
+            chain_open({"t": "item", "code": code})
     with t2:
         ilist = items()
         names = dict(ilist)
@@ -1381,28 +1464,6 @@ def page_inventory():
                 st.success(final_text)
                 download_on_demand("كارت الصنف PDF", f"card_{code}_{d1}_{d2}", F.build_item_card_pdf, ".pdf",
                                    "application/pdf", f"item_card_{code}.pdf", code, names[code], rows, final_text)
-
-
-@st.dialog("تفاصيل الصنف", width="large")
-def item_dialog(code):
-    ok, d = run_safe(F.item_details, code)
-    if not ok:
-        return
-    st.markdown(f"### {html.escape(d['name'])}")
-    st.caption(f"الكود: {d['code']}   |   الوحدة: {d['unit']}   |   الباركود: {d['barcode'] or '-'}")
-    m = st.columns(4)
-    m[0].metric("الرصيد الحالي", f"{d['qty']:,.3f}")
-    m[1].metric("متوسط التكلفة", money(d["cost"]))
-    m[2].metric("قيمة المخزون", money(d["value"]))
-    m[3].metric("سعر البيع", money(d["price"]) if d["price"] else "-",
-                f"هامش {d['margin']:.1f}%" if d["margin"] is not None else None, delta_color="off")
-    m = st.columns(3)
-    m[0].metric("آخر تكلفة شراء", money(d["last_cost"]) if d["last_cost"] is not None else "-")
-    m[1].metric("إجمالي المبيعات (كمية)", f"{d['sold_qty']:,.3f}")
-    m[2].metric("إجمالي المشتريات (كمية)", f"{d['bought_qty']:,.3f}")
-    st.markdown("**آخر الحركات**")
-    table(pd.DataFrame(list(reversed(d["moves"])), columns=["التاريخ", "الحركة", "الطرف", "الكمية", "الرصيد", "السعر",
-                                                           "القيمة", "ملاحظات"]), height=320)
 
 
 # ============================================================
@@ -1760,7 +1821,7 @@ def render_report(rep, dl_key, height=None, key=None):
         cdf = pd.DataFrame([(str(r[li]), r[vi]) for r in rep.rows[:15] if isinstance(r[vi], (int, float))],
                            columns=[cols[li], cols[vi]])
         if not cdf.empty:
-            st.bar_chart(cdf.set_index(cols[li]), color=BLUE)
+            st.bar_chart(cdf.set_index(cols[li]), color=RED)
     for n in rep.notes:
         st.caption("• " + n)
     c1, c2 = st.columns(2)
@@ -1858,10 +1919,11 @@ def page_journal():
             "CASE WHEN e.source_type IS NULL THEN 'يدوي' ELSE 'آلي' END FROM journal_entries e "
             "LEFT JOIN journal_lines l ON l.entry_id=e.entry_id WHERE e.entry_date BETWEEN ? AND ? "
             "GROUP BY e.entry_id ORDER BY e.entry_date DESC, e.entry_id DESC", (d1, d2)).fetchall()
-    st.caption("🖱️ اختر قيداً لعرض بنوده ومرفقاته.")
+    st.caption("👁️ انقر العين للمعاينة السريعة (السطور، الإجماليات والاتزان، المستخدم، قيد عكسي وطباعة)، "
+               "أو اختر الصف لعرض بنوده ومرفقاته أسفل الجدول.")
     sel = table(pd.DataFrame([h + (f"📎 {att[h[0]]}" if att.get(h[0]) else "-",) for h in heads],
                              columns=["رقم القيد", "التاريخ", "البيان", "الإجمالي", "النوع", "المرفقات"]),
-                money_cols=["الإجمالي"], select_key="jv_tbl")
+                money_cols=["الإجمالي"], select_key="jv_tbl", quick_view=[{"t": "journal", "id": h[0]} for h in heads])
     if sel:
         eid = heads[sel[0]][0]
         with F.db() as conn:
@@ -1961,8 +2023,9 @@ def page_partners(role):
                         r[-1] or "-") for r in rows],
                       columns=["الكود", "الاسم", "الهاتف", "الرقم الضريبي", "المندوب", "الرصيد الافتتاحي", "مرتبط بـ"])
     st.caption(f"العدد: {len(rows)}   |   «مرتبط بـ» = نفس الكيان في الشجرة الأخرى (يُربط تلقائياً بالاسم أو الرقم الضريبي "
-               "لإجراء المقاصة في الكشف الموحد).   🖱️ اختر صفاً للتعديل.")
-    sel = table(df, height=380, select_key=f"pp_tbl_{role}")
+               "لإجراء المقاصة في الكشف الموحد).   🖱️ اختر صفاً للتعديل   •   👁️ العين = كشف الحساب السريع.")
+    sel = table(df, height=380, select_key=f"pp_tbl_{role}",
+                quick_view=[{"t": "partner", "role": role, "code": r[0]} for r in rows])
     rec = rows[sel[0]] if sel else None
     code = rec[0] if rec else None
     st.markdown(f"#### {'✏️ تعديل ' + code if code else '➕ ' + who + ' جديد (الكود يُولَّد تلقائياً)'}")
@@ -2280,7 +2343,7 @@ def _restore_db(data):
             conn.close()
         missing = REQUIRED_TABLES - tables
         if missing:
-            raise F.UserError("الملف ليس قاعدة بيانات نظام الحاجري المالي (جداول ناقصة: " + "، ".join(sorted(missing)) + ").")
+            raise F.UserError("الملف ليس قاعدة بيانات نظام فود زون (جداول ناقصة: " + "، ".join(sorted(missing)) + ").")
         F.backup_database("before_restore")
         src, dst = sqlite3.connect(tmp), sqlite3.connect(F.DB_FILE)
         try:
@@ -2296,7 +2359,7 @@ def _restore_db(data):
 
 
 def company_form():
-    st.caption("هذه البيانات القانونية تظهر على الفواتير الضريبية والإشعارات المطبوعة فقط؛ هوية البرنامج «نظام الحاجري المالي» منفصلة.")
+    st.caption("هذه البيانات القانونية تظهر على الفواتير الضريبية والإشعارات المطبوعة فقط؛ هوية البرنامج «نظام فود زون» منفصلة.")
     info = F.company_info()
     labels = dict(company_name="اسم المنشأة (عربي)", company_name_en="Company Name (EN)", vat_number="الرقم الضريبي",
                   cr_number="السجل التجاري", address="العنوان (عربي)", address_en="Address (EN)", bank_name="البنك",
@@ -2374,7 +2437,7 @@ def page_settings():
         st.caption(f"قاعدة البيانات النشطة: {os.path.basename(F.DB_FILE)}")
         download_on_demand("نسخة احتياطية من قاعدة البيانات", "dbbackup",
                            lambda path: _copy_db(path), ".db", "application/octet-stream",
-                           f"elhagry_backup_{date.today():%Y%m%d}.db")
+                           f"foodzone_backup_{date.today():%Y%m%d}.db")
         up = st.file_uploader("استعادة قاعدة بيانات (ملف ‎.db)", type=["db", "sqlite", "sqlite3"], key="db_restore")
         if up:
             confirm = st.checkbox("أؤكد استبدال البيانات الحالية بالملف المرفوع (تُحفظ نسخة من الحالية تلقائياً)",
@@ -2947,7 +3010,9 @@ def orders_section(kind):
     st.markdown(f"#### 📋 {'أوامر البيع' if sales else 'أوامر الشراء'}")
     df = pd.DataFrame([(r[0], r[1], r[2], r[3], r[4], (r[6] / r[5] * 100) if r[5] else 0.0) for r in rows],
                       columns=["رقم الأمر", "التاريخ", who, "الحالة", "الإجمالي", "% المنفّذ"])
-    sel = table(df, money_cols=["الإجمالي"], pct_cols=["% المنفّذ"], height=320, select_key=f"ord_tbl_{kind}")
+    st.caption("👁️ العين تفتح الأمر في نافذة عائمة: ومنها مباشرةً ← إذن التسليم/الاستلام ← الفاتورة النهائية.")
+    sel = table(df, money_cols=["الإجمالي"], pct_cols=["% المنفّذ"], height=320, select_key=f"ord_tbl_{kind}",
+                quick_view=[{"t": "order", "k": kind, "id": r[0]} for r in rows])
     if sel:
         oid, status = rows[sel[0]][0], rows[sel[0]][3]
         if status not in F.OPEN_BLOCKED and can(f"{kind}.{'delivery' if sales else 'receipt'}"):
@@ -3043,7 +3108,8 @@ def fulfil_section(kind):
     st.markdown(f"#### 📒 سجل {'أذون التسليم' if sales else 'أذون الاستلام'}")
     df = pd.DataFrame([(r[0], r[1], r[2], r[3], r[4], r[5], F.invoice_number(kind, r[6]) if r[6] else "غير مفوتر")
                        for r in regs], columns=["رقم الإذن", "التاريخ", "رقم الأمر", "الطرف", "البنود", "القيمة", "الفاتورة"])
-    sel = table(df, money_cols=["القيمة"], height=320, select_key=f"ful_tbl_{kind}")
+    sel = table(df, money_cols=["القيمة"], height=320, select_key=f"ful_tbl_{kind}",
+                quick_view=[{"t": "ful", "k": kind, "id": r[0]} for r in regs])
     if sel and not regs[sel[0]][6] and can(f"{kind}.invoices"):
         st.button(f"🧾 إصدار فاتورة من الإذن {regs[sel[0]][0]}", type="primary", key=f"ful_inv_{kind}", on_click=go_to,
                   args=(kind,), kwargs={f"flow_view_{kind}": "review", f"review_ful_{kind}": regs[sel[0]][0],
@@ -3182,6 +3248,664 @@ def commissions_tab():
 
 
 # ============================================================
+# 👁️ المعاينة السريعة + السلاسل المنبثقة المتتابعة (Quick View / Chained Modals)
+# نافذة منبثقة واحدة تعرض «مكدّس خطوات»: أمر بيع ← إذن تسليم ← فاتورة نهائية (أو قيد، طرف، صنف...).
+# - الانتقال للخطوة التالية بزر مباشر بدون إغلاق النافذة والبحث من جديد.
+# - شريط مسار (Breadcrumb) قابل للنقر + «رجوع للخطوة السابقة» + «إغلاق».
+# - المدخلات (الكميات، التاريخ، الملاحظات...) محفوظة في السلسلة نفسها: لا تضيع بالرجوع أو الإغلاق، ويمكن استئنافها.
+# ============================================================
+CHAIN = "fz_chain"
+EYE_COL = "👁️"
+
+
+def _chain():
+    return st.session_state.get(CHAIN) or {}
+
+
+def chain_open(step):
+    """يبدأ سلسلة جديدة من خطوة واحدة ويفتح النافذة (يُستدعى من callback أو قبل نهاية التشغيل)."""
+    seq = _chain().get("seq", 0) + 1
+    st.session_state[CHAIN] = {"stack": [step], "open": True, "inputs": {}, "seq": seq}
+
+
+def chain_push(step):
+    ch = _chain()
+    if ch:
+        ch["stack"].append(step)
+
+
+def chain_replace(step):
+    """يستبدل الخطوة الحالية (مثلاً: بعد حفظ إذن التسليم تصبح الخطوة «عرض الإذن المحفوظ»)."""
+    ch = _chain()
+    if ch and ch["stack"]:
+        ch["stack"][-1] = step
+
+
+def chain_back():
+    ch = _chain()
+    if ch and len(ch["stack"]) > 1:
+        ch["stack"].pop()
+
+
+def chain_goto(i):
+    ch = _chain()
+    if ch:
+        del ch["stack"][i + 1:]
+
+
+def chain_close():
+    """يغلق النافذة مع الإبقاء على الخطوات والمدخلات (زر «استئناف» في رأس الصفحة يعيد فتحها)."""
+    ch = _chain()
+    if ch:
+        ch["open"] = False
+
+
+def chain_resume():
+    ch = _chain()
+    if ch and ch.get("stack"):
+        ch["open"] = True
+
+
+def chain_discard():
+    st.session_state.pop(CHAIN, None)
+
+
+def _ckey(name):
+    return f"fzc_{_chain().get('seq', 0)}_{name}"
+
+
+def chain_input(name, default):
+    """مفتاح عنصر إدخال داخل السلسلة: قيمته تُستعاد من مدخلات السلسلة المحفوظة (لا تضيع بالرجوع/الإغلاق)."""
+    wk = _ckey(name)
+    if wk not in st.session_state:
+        st.session_state[wk] = _chain().get("inputs", {}).get(name, default)
+    return wk
+
+
+def _chain_save_inputs():
+    ch = _chain()
+    if not ch:
+        return
+    prefix = _ckey("")
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(prefix):
+            ch["inputs"][k[len(prefix):]] = st.session_state[k]
+
+
+def _chain_forget(pattern):
+    """ينسى مدخلات خطوة بعد حفظها (حتى لا تُعبَّأ بها الخطوة التالية من نفس المستند). pattern: تعبير منتظم للاسم."""
+    ch = _chain()
+    if not ch:
+        return
+    rx = re.compile(pattern)
+    for name in [n for n in ch["inputs"] if rx.match(n)]:
+        ch["inputs"].pop(name, None)
+        st.session_state.pop(_ckey(name), None)
+
+
+def _qv_on_select(key):
+    """نقرة على خلية 👁️ في جدول ← فتح المعاينة السريعة لهذا الصف (ثم إلغاء تحديد الخلية لتعمل النقرة التالية)."""
+    state = st.session_state.get(key)
+    try:
+        sel = state["selection"]
+        cells = list(sel.get("cells", []) if isinstance(sel, dict) else getattr(sel, "cells", []))
+        rows = list(sel.get("rows", []) if isinstance(sel, dict) else getattr(sel, "rows", []))
+    except (KeyError, TypeError, AttributeError):
+        return
+    if not cells:
+        return
+    r, col = cells[0][0], cells[0][1]
+    if col != EYE_COL:
+        return
+    steps = st.session_state.get("_qv_map", {}).get(key) or []
+    if 0 <= r < len(steps) and steps[r]:
+        chain_open(steps[r])
+    try:
+        st.session_state[key] = {"selection": {"rows": rows, "columns": [], "cells": []}}
+    except Exception:  # noqa: BLE001  نسخ أقدم لا تسمح بضبط التحديد برمجياً
+        pass
+
+
+# ---------- أدوات العرض داخل النافذة
+def _qv_head(title, subtitle="", chips=()):
+    """رأس المستند داخل النافذة: عنوان بارز + سطر فرعي + شارات الحالة (ok / warn / bad / info)."""
+    chip_html = "".join(f'<span class="fz-badge {tone}">{html.escape(str(t))}</span>' for t, tone in chips if t)
+    st.markdown(f'<div class="fz-qv-head"><div class="fz-qv-t">{html.escape(title)}</div>'
+                + (f'<div class="fz-qv-s">{html.escape(subtitle)}</div>' if subtitle else "")
+                + (f'<div class="fz-qv-chips">{chip_html}</div>' if chip_html else "") + '</div>',
+                unsafe_allow_html=True)
+
+
+def _qv_facts(pairs):
+    """بطاقة حقائق (المفتاح ← القيمة) بخط واضح؛ الأرقام بخط أرقام ثابت العرض."""
+    cells = "".join(f'<div class="fz-fact"><span class="k">{html.escape(str(k))}</span>'
+                    f'<span class="v">{html.escape(str(v if v not in (None, "") else "-"))}</span></div>'
+                    for k, v in pairs)
+    st.markdown(f'<div class="fz-facts">{cells}</div>', unsafe_allow_html=True)
+
+
+def _doc_user(table_name, ref):
+    """أول من سجّل المستند ووقته من سجل التدقيق (إن وُجد)."""
+    try:
+        with F.db() as conn:
+            r = conn.execute("SELECT username, logged_at FROM audit_log WHERE table_name=? AND doc_ref=? "
+                             "ORDER BY log_id LIMIT 1", (table_name, str(ref))).fetchone()
+        return r or (None, None)
+    except sqlite3.Error:
+        return None, None
+
+
+def _kind_noun(kind):
+    sales = kind == "sales"
+    return dict(order="أمر بيع" if sales else "أمر شراء", ful="إذن تسليم" if sales else "إذن استلام",
+                inv="فاتورة ضريبية" if sales else "فاتورة مورد", party="العميل" if sales else "المورد",
+                ful_perm=f"{kind}.{'delivery' if sales else 'receipt'}")
+
+
+def _step_label(step):
+    t = step.get("t")
+    try:
+        if t == "journal":
+            return f"قيد #{step['id']}"
+        if t == "order":
+            return f"{_kind_noun(step['k'])['order']} #{step['id']}"
+        if t == "deliver":
+            return f"{_kind_noun(step['k'])['ful']} جديد ← أمر #{step['order']}"
+        if t == "ful":
+            return f"{_kind_noun(step['k'])['ful']} #{step['id']}"
+        if t == "review":
+            return f"فاتورة نهائية (مسودة) ← إذن #{step['ful']}"
+        if t == "invoice":
+            return f"{_kind_noun(step['k'])['inv']} {F.invoice_number(step['k'], step['id'])}"
+        if t == "partner":
+            return f"{'العميل' if step['role'] == 'customer' else 'المورد'} {step['code']}"
+        if t == "item":
+            return f"صنف {step['code']}"
+    except Exception:  # noqa: BLE001
+        pass
+    return "تفاصيل"
+
+
+def _step_allowed(step):
+    t = step.get("t")
+    if t == "journal":
+        return can("journal")
+    if t in ("order", "deliver", "ful", "review", "invoice"):
+        k = step["k"]
+        need = {"order": f"{k}.orders", "deliver": _kind_noun(k)["ful_perm"], "ful": _kind_noun(k)["ful_perm"],
+                "review": f"{k}.invoices", "invoice": f"{k}.invoices"}[t]
+        return can(need) or (t == "invoice" and can(f"{k}.direct"))
+    if t == "partner":
+        return can("customers" if step["role"] == "customer" else "suppliers") or can_fin(step["role"])
+    if t == "item":
+        return can("inventory")
+    return False
+
+
+def _go_btn(label, step, key, primary=False):
+    """زر انتقال لخطوة تالية داخل نفس النافذة (يظهر فقط لو الصلاحية تسمح)."""
+    if _step_allowed(step):
+        st.button(label, key=key, type="primary" if primary else "secondary", width="stretch",
+                  on_click=chain_push, args=(step,))
+
+
+def _leave_to(page, **state):
+    """إغلاق النافذة والانتقال لصفحة في البرنامج (callback)."""
+    chain_close()
+    go_to(page, **state)
+
+
+# ---------- 📓 القيد اليومي
+def _qv_journal(step):
+    eid = step["id"]
+    with F.db() as conn:
+        h = conn.execute("SELECT entry_id, entry_date, COALESCE(description,''), created_at, source_type, source_id "
+                         "FROM journal_entries WHERE entry_id=?", (eid,)).fetchone()
+        lines = conn.execute("SELECT account_code, account_name, debit, credit, COALESCE(memo,'') FROM journal_lines "
+                             "WHERE entry_id=? ORDER BY line_id", (eid,)).fetchall() if h else []
+    if not h:
+        st.error("القيد غير موجود (ربما حُذف).")
+        return
+    td, tc = round(sum(l[2] or 0 for l in lines), 2), round(sum(l[3] or 0 for l in lines), 2)
+    diff = round(td - tc, 2)
+    balanced = abs(diff) <= 0.005
+    user, at = _doc_user("journal_entries", eid)
+    kind = "يدوي" if not h[4] else f"آلي ({h[4]}{' #' + str(h[5]) if h[5] else ''})"
+    _qv_head(f"قيد يومية رقم {eid}", h[2],
+             [("مرحّل", "ok"), ("متزن ✓" if balanced else f"غير متزن ✗ فرق {money(diff)}", "ok" if balanced else "bad"),
+              (kind, "info")])
+    _qv_facts([("رقم القيد", eid), ("التاريخ", h[1]), ("النوع", kind), ("العملة", "ريال سعودي (SAR)"),
+               ("الحالة", "مرحّل"), ("عدد السطور", len(lines)), ("سُجّل بواسطة", user or "-"),
+               ("وقت التسجيل", at or h[3] or "-")])
+    m = st.columns(3)
+    m[0].metric("إجمالي المدين", money(td))
+    m[1].metric("إجمالي الدائن", money(tc))
+    m[2].metric("الفرق", money(diff), "متزن" if balanced else "غير متزن", delta_color="off" if balanced else "inverse")
+    table(pd.DataFrame(lines, columns=["الحساب", "اسم الحساب", "مدين", "دائن", "البيان"]), money_cols=["مدين", "دائن"],
+          height=min(80 + 36 * len(lines), 380))
+    rep = F.Report(f"قيد يومية رقم {eid}", [("الحساب", "t"), ("اسم الحساب", "t"), ("مدين", "m"), ("دائن", "m"), ("البيان", "t")],
+                   lines, ("", "الإجمالي", td, tc, ""), [f"البيان: {h[2]}", f"الحالة: مرحّل — {'متزن' if balanced else 'غير متزن'}"],
+                   f"التاريخ: {h[1]}")
+    c1, c2 = st.columns(2)
+    with c1:
+        download_on_demand("طباعة القيد PDF", f"qv_jv_{eid}", F.build_report_pdf, ".pdf", "application/pdf",
+                           f"journal_{eid}.pdf", rep)
+    with c2:
+        if h[4]:
+            st.caption("🔒 قيد آلي: يُعكس أو يُعدَّل من مستنده الأصلي فقط.")
+        elif U()["is_admin"] or can("modify"):
+            sure = st.checkbox("تأكيد إنشاء قيد عكسي بتاريخ اليوم", key=_ckey(f"jv_rev_ok_{eid}"))
+            if st.button("↩️ قيد عكسي", key=f"qv_jv_rev_{eid}", disabled=not sure, width="stretch"):
+                rev = [(a, n, cr or 0.0, dr or 0.0, f"عكس القيد {eid}" + (f" — {mm}" if mm else "")) for a, n, dr, cr, mm in lines]
+                today = date.today().isoformat()
+                if F.period_is_closed(today) and not U()["is_admin"]:
+                    st.error("تاريخ اليوم مغلق بالإغلاق اليومي.")
+                else:
+                    ok, res = run_safe(F.save_journal, today, f"قيد عكسي للقيد رقم {eid} — {h[2]}", rev)
+                    if ok:
+                        flash(f"تم إنشاء القيد العكسي رقم {res[0]}.")
+                        chain_push({"t": "journal", "id": res[0]})
+                        st.rerun()
+        else:
+            st.caption("القيد العكسي متاح للمدير ولمن لديه صلاحية التعديل.")
+    with st.expander("📎 المرفقات"):
+        attachments_box("journal", eid)
+
+
+# ---------- 📝 الأمر (بيع / شراء)
+def _qv_order(step):
+    kind, oid = step["k"], step["id"]
+    c, n = F.FLOW[kind], _kind_noun(kind)
+    sales = kind == "sales"
+    disc = "COALESCE(discount_amount,0)" if sales else "0"
+    with F.db() as conn:
+        h = conn.execute(f"SELECT order_date, {c['pcode']}, {c['pname']}, COALESCE({c['rep']},''), status, subtotal, "
+                         f"vat_amount, total_amount, COALESCE(notes,''), expected_date FROM {c['order']} WHERE order_id=?",
+                         (oid,)).fetchone()
+        lines = conn.execute(f"SELECT item_code, item_name, quantity, {c['done']}, {c['oprice']}, {disc}, total_amount "
+                             f"FROM {c['olines']} WHERE order_id=? ORDER BY line_id", (oid,)).fetchall() if h else []
+        fuls = conn.execute(f"SELECT {c['fid']}, {c['fdate']}, invoice_id FROM {c['ful']} WHERE order_id=? "
+                            f"ORDER BY {c['fid']}", (oid,)).fetchall() if h else []
+    if not h:
+        st.error("الأمر غير موجود.")
+        return
+    q_all = sum(l[2] or 0 for l in lines)
+    q_done = sum(l[3] or 0 for l in lines)
+    pct = (q_done / q_all * 100) if q_all else 0.0
+    is_open = h[4] not in F.OPEN_BLOCKED
+    _qv_head(f"{n['order']} رقم {oid}", f"{h[1]} - {h[2]}",
+             [(h[4], "info" if is_open else "warn"), (f"منفّذ {pct:,.0f}%", "ok" if pct >= 99.99 else "info")])
+    _qv_facts([("التاريخ", h[0]), (n["party"], f"{h[1]} - {h[2]}"), ("المندوب" if sales else "المسؤول", h[3] or "-"),
+               ("موعد التنفيذ", h[9] or "-"), ("الحالة", h[4]), ("ملاحظات", h[8] or "-")])
+    m = st.columns(3)
+    m[0].metric("قبل الضريبة", money(h[5]))
+    m[1].metric("الضريبة", money(h[6]))
+    m[2].metric("الإجمالي", money(h[7]))
+    table(pd.DataFrame([(a, b, q, d, max(q - d, 0), p, ds, t) for a, b, q, d, p, ds, t in lines],
+                       columns=["الكود", "الصنف", "المطلوب", "المنفّذ", "المتبقي", "السعر" if sales else "التكلفة",
+                                "الخصم", "الإجمالي"]),
+          money_cols=["السعر", "التكلفة", "الخصم", "الإجمالي"], qty_cols=["المطلوب", "المنفّذ", "المتبقي"],
+          height=min(80 + 36 * len(lines), 340))
+    if is_open and q_done < q_all - 1e-9:
+        if can(f"{n['ful_perm']}_create"):
+            _go_btn(f"{'🚚' if sales else '📥'} الخطوة التالية: {n['ful']} من هذا الأمر (كلي أو جزئي)",
+                    {"t": "deliver", "k": kind, "order": oid}, f"qv_ord_next_{kind}_{oid}", primary=True)
+        else:
+            st.caption(f"إنشاء {n['ful']} غير متاح لصلاحياتك.")
+    if fuls:
+        st.markdown(f"**{'أذون التسليم' if sales else 'أذون الاستلام'} المرتبطة بالأمر**")
+        cols = st.columns(min(len(fuls), 3))
+        for i, (fid, fd, inv) in enumerate(fuls):
+            with cols[i % len(cols)]:
+                _go_btn(f"👁️ {n['ful']} #{fid} ({fd}){' • مفوتر' if inv else ''}", {"t": "ful", "k": kind, "id": fid},
+                        f"qv_ord_ful_{kind}_{oid}_{fid}")
+    download_on_demand(f"طباعة {n['order']}", f"qv_ord_pdf_{kind}_{oid}", F.build_order_pdf, ".pdf", "application/pdf",
+                       f"order_{kind}_{oid}.pdf", kind, oid)
+
+
+# ---------- 🚚 إذن تسليم / استلام جديد من الأمر (محمّل تلقائياً، تسليم كلي أو جزئي)
+def _qv_deliver(step):
+    kind, oid = step["k"], step["order"]
+    c, n = F.FLOW[kind], _kind_noun(kind)
+    sales = kind == "sales"
+    if not can(f"{n['ful_perm']}_create"):
+        st.warning(f"إنشاء {n['ful']} غير متاح لصلاحياتك.")
+        return
+    with F.db() as conn:
+        h = conn.execute(f"SELECT {c['pcode']}, {c['pname']}, status FROM {c['order']} WHERE order_id=?", (oid,)).fetchone()
+        rows = conn.execute(f"SELECT l.line_id, l.item_code, l.item_name, l.quantity, l.{c['done']}, l.{c['oprice']}, "
+                            f"COALESCE(i.quantity,0), COALESCE(l.unit,'') FROM {c['olines']} l "
+                            f"LEFT JOIN inventory i ON i.item_code=l.item_code WHERE l.order_id=? ORDER BY l.line_id",
+                            (oid,)).fetchall() if h else []
+    if not h:
+        st.error("الأمر غير موجود.")
+        return
+    if h[2] in F.OPEN_BLOCKED:
+        st.warning(f"الأمر حالته «{h[2]}» ولا يمكن تنفيذه.")
+        return
+    _qv_head(f"{n['ful']} جديد من {n['order']} رقم {oid}", f"{h[0]} - {h[1]}",
+             [("محمّل تلقائياً من الأمر", "info"), ("المخزن يتأثر عند الحفظ" if sales else "يُضاف للمخزن عند الحفظ", "warn")])
+    lines = []
+    for lid, code, name, q, done, price, stock, unit in rows:
+        rem = max((q or 0) - (done or 0), 0.0)
+        full = min(rem, max(stock, 0.0)) if sales else rem
+        lines.append((lid, code, name, q, done, rem, full, price, stock, unit))
+    mode_k = chain_input(f"dl_mode_{kind}_{oid}", "full")
+    mode = st.segmented_control("نوع التنفيذ", ["full", "partial"], key=mode_k, width="stretch",
+                                format_func={"full": "✅ تسليم كلي (كل المتبقي)" if sales else "✅ استلام كلي (كل المتبقي)",
+                                             "partial": "✂️ تسليم جزئي (تعديل الكميات)" if sales else
+                                             "✂️ استلام جزئي (تعديل الكميات)"}.get)
+    entries = []
+    for lid, code, name, q, done, rem, full, price, stock, unit in lines:
+        with st.container(border=True):
+            info = (f"**{code} - {name}**  \nالمطلوب {q:g} • المنفّذ {done:g} • المتبقي **{rem:g}** {unit}"
+                    + (f" • المتاح بالمخزن {stock:g}" if sales else f" • السعر {money(price)} 🔒"))
+            if mode == "partial":
+                c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
+                c1.markdown(info)
+                qk = chain_input(f"dl_q_{kind}_{oid}_{lid}", float(full))
+                if st.session_state[qk] > rem:      # الكمية المحفوظة أكبر من المتبقي الجديد
+                    st.session_state[qk] = float(rem)
+                qv = c2.number_input("الكمية الآن", 0.0, float(rem), key=qk, format="%.3f", disabled=rem <= 0)
+            else:
+                st.markdown(info + f"  \n➜ الكمية الآن: **{full:g}**")
+                qv = full
+                if sales and full + 1e-9 < rem:
+                    st.caption(f"⚠ المتاح بالمخزن أقل من المتبقي؛ سيُسلَّم {full:g} فقط ويبقى الباقي مفتوحاً على الأمر.")
+            pdv = edv = None
+            if not sales:
+                c1, c2 = st.columns(2)
+                pdv = c1.date_input("تاريخ الإنتاج", key=chain_input(f"dl_p_{kind}_{oid}_{lid}", None), format="YYYY-MM-DD")
+                edv = c2.date_input("تاريخ الانتهاء", key=chain_input(f"dl_e_{kind}_{oid}_{lid}", None), format="YYYY-MM-DD")
+            entries.append((lid, float(qv or 0), None, pdv.isoformat() if pdv else None, edv.isoformat() if edv else None))
+    total_now = sum(e[1] for e in entries)
+    total_rem = sum(l[5] for l in lines)
+    st.caption(f"إجمالي الكميات الآن: {total_now:g} من المتبقي {total_rem:g}"
+               + ("  •  تنفيذ كلي" if total_now >= total_rem - 1e-9 and total_rem > 0 else "  •  تنفيذ جزئي"))
+    c1, c2 = st.columns(2)
+    f_date = c1.date_input(f"تاريخ {n['ful']}", key=chain_input(f"dl_date_{kind}_{oid}", date.today()), format="YYYY-MM-DD")
+    notes = c2.text_input("ملاحظات", key=chain_input(f"dl_notes_{kind}_{oid}", ""))
+    ref = st.text_input("رقم مستند المورد", key=chain_input(f"dl_ref_{kind}_{oid}", "")) if not sales else ""
+    override = bool(sales and U()["is_admin"] and st.checkbox(
+        "موافقة المدير على تجاوز الحد الائتماني (عند سياسة المنع)", key=chain_input(f"dl_over_{kind}_{oid}", False)))
+    if st.button(f"💾 حفظ {n['ful']} والانتقال للخطوة التالية", type="primary", width="stretch",
+                 key=f"qv_dl_save_{kind}_{oid}", disabled=total_now <= 0):
+        if F.period_is_closed(f_date.isoformat()) and not U()["is_admin"]:
+            st.error("هذا التاريخ مغلق بالإغلاق اليومي.")
+            return
+        ok, fid = run_safe(F.fulfil_order, kind, oid, f_date.isoformat(), notes, entries, ref, override)
+        if ok:
+            flash(f"تم حفظ {n['ful']} رقم {fid} وتحديث المخزن.")
+            _chain_forget(rf"^dl_[a-z]+_{kind}_{oid}(_|$)")
+            chain_replace({"t": "ful", "k": kind, "id": fid})
+            st.rerun()
+
+
+# ---------- 📦 إذن تسليم / استلام محفوظ
+def _qv_ful(step):
+    kind, fid = step["k"], step["id"]
+    c, n = F.FLOW[kind], _kind_noun(kind)
+    sales = kind == "sales"
+    extra = "COALESCE(supplier_ref,'')" if not sales else "''"
+    with F.db() as conn:
+        h = conn.execute(f"SELECT {c['fdate']}, order_id, {c['pcode']}, {c['pname']}, COALESCE(notes,''), invoice_id, "
+                         f"{extra}, created_at FROM {c['ful']} WHERE {c['fid']}=?", (fid,)).fetchone()
+        lines = conn.execute(f"SELECT l.item_code, l.item_name, l.quantity, COALESCE(l.unit,''), l.{c['fprice']}, "
+                             f"{c['fval']} FROM {c['flines']} l WHERE l.{c['fid']}=? ORDER BY l.line_id",
+                             (fid,)).fetchall() if h else []
+    if not h:
+        st.error(f"{n['ful']} غير موجود.")
+        return
+    value = sum(l[5] or 0 for l in lines)
+    user, at = _doc_user(c["ful"], fid)
+    _qv_head(f"{n['ful']} رقم {fid}", f"{h[2]} - {h[3]}",
+             [("مفوتر ✓ " + F.invoice_number(kind, h[5]) if h[5] else "غير مفوتر", "ok" if h[5] else "warn"),
+              (f"من أمر #{h[1]}" if h[1] else "", "info")])
+    _qv_facts([("التاريخ", h[0]), ("رقم الأمر", h[1] or "-"), (n["party"], f"{h[2]} - {h[3]}"),
+               ("القيمة قبل الضريبة", money(value)), ("ملاحظات", h[4] or "-")]
+              + ([("رقم مستند المورد", h[6] or "-")] if not sales else [])
+              + [("سُجّل بواسطة", user or "-"), ("وقت التسجيل", at or h[7] or "-")])
+    table(pd.DataFrame(lines, columns=["الكود", "الصنف", "الكمية", "الوحدة", "السعر" if sales else "التكلفة", "القيمة"]),
+          money_cols=["السعر", "التكلفة", "القيمة"], qty_cols=["الكمية"], height=min(80 + 36 * len(lines), 340))
+    c1, c2 = st.columns(2)
+    with c1:
+        if h[5]:
+            _go_btn(f"🧾 عرض {n['inv']} {F.invoice_number(kind, h[5])}", {"t": "invoice", "k": kind, "id": h[5]},
+                    f"qv_ful_inv_{kind}_{fid}", primary=True)
+        elif can(f"{kind}.invoices"):
+            _go_btn("🧾 الخطوة التالية: فاتورة نهائية من هذا الإذن", {"t": "review", "k": kind, "ful": fid},
+                    f"qv_ful_rev_{kind}_{fid}", primary=True)
+    with c2:
+        stack = _chain().get("stack", [])
+        if h[1] and not any(s.get("t") == "order" and s.get("id") == h[1] for s in stack):
+            _go_btn(f"📝 فتح {n['order']} #{h[1]}", {"t": "order", "k": kind, "id": h[1]}, f"qv_ful_ord_{kind}_{fid}")
+    download_on_demand(f"طباعة {n['ful']}", f"qv_ful_pdf_{kind}_{fid}", F.build_fulfilment_pdf, ".pdf", "application/pdf",
+                       f"{'delivery' if sales else 'receipt'}_{fid}.pdf", kind, fid)
+    if not sales:
+        with st.expander("📎 فاتورة المورد الورقية (المرفقات)"):
+            attachments_box("receipt", fid)
+
+
+# ---------- 🧾 مسودة الفاتورة النهائية من الإذن ← اعتماد وإصدار
+def _qv_review(step):
+    kind, fid = step["k"], step["ful"]
+    c, n = F.FLOW[kind], _kind_noun(kind)
+    sales = kind == "sales"
+    with F.db() as conn:
+        h = conn.execute(f"SELECT {c['pcode']}, {c['pname']}, invoice_id, {c['fdate']}, order_id FROM {c['ful']} "
+                         f"WHERE {c['fid']}=?", (fid,)).fetchone()
+        raw = []
+        if h:
+            raw = (conn.execute("SELECT item_code, item_name, unit, quantity, unit_price, COALESCE(discount_amount,0) "
+                                "FROM sales_delivery_lines WHERE delivery_id=? ORDER BY line_id", (fid,)).fetchall() if sales
+                   else conn.execute("SELECT item_code, item_name, unit, quantity, unit_cost, 0 FROM purchase_receipt_lines "
+                                     "WHERE receipt_id=? ORDER BY line_id", (fid,)).fetchall())
+    if not h:
+        st.error(f"{n['ful']} غير موجود.")
+        return
+    if h[2]:
+        st.success(f"الإذن {fid} مفوتر بالفعل (فاتورة {F.invoice_number(kind, h[2])}).")
+        _go_btn("🧾 عرض الفاتورة", {"t": "invoice", "k": kind, "id": h[2]}, f"qv_rev_inv_{kind}_{fid}", primary=True)
+        return
+    lines = [F.make_line(*r) for r in raw]
+    sub, vat = sum(L["subtotal"] for L in lines), sum(L["vat"] for L in lines)
+    _qv_head(f"{n['inv']} نهائية — مسودة للمراجعة", f"{h[0]} - {h[1]}",
+             [(f"أمر #{h[4]}" if h[4] else "", "info"), (f"{n['ful']} #{fid}", "info"), ("لم تُعتمد بعد", "warn")])
+    table(pd.DataFrame([(L["code"], L["name"], L["qty"], L["price"], L["discount"], L["subtotal"], L["vat"], L["total"])
+                        for L in lines], columns=["الكود", "الصنف", "الكمية", "السعر", "الخصم", "قبل الضريبة", "الضريبة 15%",
+                                                  "الإجمالي"]),
+          money_cols=["السعر", "الخصم", "قبل الضريبة", "الضريبة 15%", "الإجمالي"], qty_cols=["الكمية"],
+          height=min(80 + 36 * len(lines), 320))
+    m = st.columns(3)
+    m[0].metric("قبل الضريبة", money(sub))
+    m[1].metric("الضريبة 15%", money(vat))
+    m[2].metric("الإجمالي", money(sub + vat))
+    if sales:
+        cst = F.credit_status(h[0], 0.0, "invoice")
+        if cst["exceeded"]:
+            st.warning("⚠ " + cst["message"].replace("\n", "  \n"))
+    c1, c2 = st.columns(2)
+    d = c1.date_input("تاريخ الفاتورة", key=chain_input(f"rv_date_{kind}_{fid}", date.today()), format="YYYY-MM-DD")
+    notes = c2.text_input("ملاحظات", key=chain_input(f"rv_notes_{kind}_{fid}", ""))
+    ref = st.text_input("رقم فاتورة المورد", key=chain_input(f"rv_ref_{kind}_{fid}", "")) if not sales else ""
+    if st.button("✅ اعتماد وإصدار الفاتورة", type="primary", width="stretch", key=f"qv_rv_go_{kind}_{fid}"):
+        ok, res = run_safe(F.invoice_unbilled_selection, kind, [fid], d.isoformat(), notes, ref,
+                           allow_closed=U()["is_admin"])
+        if ok:
+            flash(f"تم إصدار الفاتورة رقم {F.invoice_number(kind, res[0])} بإجمالي {money(res[1])} ر.س")
+            chain_replace({"t": "invoice", "k": kind, "id": res[0]})
+            st.rerun()
+
+
+# ---------- 🧾 الفاتورة
+def _qv_invoice(step):
+    kind, inv_id = step["k"], step["id"]
+    c, n = F.FLOW[kind], _kind_noun(kind)
+    sales = kind == "sales"
+    with F.db() as conn:
+        h = conn.execute(f"SELECT COALESCE(invoice_no, {c['iid']}), {c['idate']}, {c['pcode']}, {c['pname']}, subtotal, "
+                         f"vat_amount, total_amount, paid_amount, status, COALESCE(notes,''), COALESCE(source_type,'مباشر') "
+                         f"FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()
+        fuls = conn.execute(f"SELECT {c['fid']}, order_id FROM {c['ful']} WHERE invoice_id=? ORDER BY {c['fid']}",
+                            (inv_id,)).fetchall() if h else []
+    if not h:
+        st.error("الفاتورة غير موجودة.")
+        return
+    pre = F.invoice_payment_prefill(kind, inv_id)
+    paid_up = pre["remaining"] <= 0.005
+    _qv_head(f"{n['inv']} {h[0]}", f"{h[2]} - {h[3]}",
+             [(h[8], "info"), ("مسددة بالكامل ✓" if paid_up else f"المتبقي {money(pre['remaining'])}", "ok" if paid_up else "warn"),
+              (h[10], "info")])
+    _qv_facts([("التاريخ", h[1]), (n["party"], f"{h[2]} - {h[3]}"), ("العملة", "ريال سعودي (SAR)"), ("الحالة", h[8]),
+               ("المصدر", h[10]), ("ملاحظات", h[9] or "-")])
+    m = st.columns(4)
+    m[0].metric("قبل الضريبة", money(h[4]))
+    m[1].metric("الضريبة 15%", money(h[5]))
+    m[2].metric("الإجمالي", money(h[6]))
+    if can_fin("customer" if sales else "supplier"):
+        m[3].metric("المتبقي", money(pre["remaining"]))
+    show_invoice_lines(kind, inv_id)
+    if fuls:
+        cols = st.columns(min(len(fuls) + 1, 3))
+        for i, (fid, oid) in enumerate(fuls):
+            with cols[i % len(cols)]:
+                _go_btn(f"📦 {n['ful']} #{fid}", {"t": "ful", "k": kind, "id": fid}, f"qv_inv_ful_{kind}_{inv_id}_{fid}")
+        oid = fuls[0][1]
+        if oid:
+            with cols[-1]:
+                _go_btn(f"📝 {n['order']} #{oid}", {"t": "order", "k": kind, "id": oid}, f"qv_inv_ord_{kind}_{inv_id}")
+    c1, c2 = st.columns(2)
+    if not paid_up and can("cash") and can("cash.receipt" if sales else "cash.payment"):
+        if c1.button(f"💳 سداد ({money(pre['remaining'])} ر.س)", type="primary", width="stretch",
+                     key=f"qv_inv_pay_{kind}_{inv_id}"):
+            chain_close()
+            go_pay_invoice(kind, inv_id)
+            st.rerun()
+    if can(f"{kind}.discount"):
+        if c2.button("🏷️ خصم لاحق / إشعار دائن", width="stretch", key=f"qv_inv_disc_{kind}_{inv_id}"):
+            chain_close()
+            go_discount(kind, inv_id)
+            st.rerun()
+    download_on_demand("طباعة الفاتورة PDF", f"qv_inv_pdf_{kind}_{inv_id}", F.build_invoice_pdf, ".pdf", "application/pdf",
+                       f"invoice_{h[0]}.pdf", kind, inv_id)
+
+
+# ---------- 👥 كشف حساب العميل / المورد
+def _qv_partner(step):
+    role, code = step["role"], step["code"]
+    sales = role == "customer"
+    if not can_fin(role):
+        st.info("🔒 عرض الأرصدة والحركات غير متاح لصلاحياتك.")
+        return
+    ok, res = run_safe(F.fetch_partner_statement, code, False, role, True)
+    if not ok:
+        return
+    info, rows, tot_d, tot_c, bal = res
+    side = "مدين (عليه)" if bal > 0.005 else ("دائن (له)" if bal < -0.005 else "متزن")
+    _qv_head(f"{'العميل' if sales else 'المورد'}: {info[0]}", code,
+             [(f"الرصيد {money(abs(bal))} {side}", "ok" if abs(bal) <= 0.005 else ("warn" if bal > 0 else "info")),
+              (f"{len(rows)} حركة", "info")])
+    _qv_facts([("الكود", code), ("الهاتف", info[1] or "-"), ("السجل التجاري", info[2] or "-"),
+               ("الرقم الضريبي", info[3] or "-"), ("العنوان", info[4] or "-")])
+    m = st.columns(3)
+    m[0].metric("إجمالي المدين", money(tot_d))
+    m[1].metric("إجمالي الدائن", money(tot_c))
+    m[2].metric("الرصيد", money(abs(bal)), side, delta_color="off")
+    if sales:
+        cst = F.credit_status(code, 0.0, "order")
+        if cst["limit"] > 0.005:
+            st.caption(f"💳 الحد الائتماني {money(cst['limit'])} • المتاح {money(cst['available'])} • "
+                       f"الاستخدام {cst['usage']:,.1f}%" + (" • ⛔ متجاوز" if cst["exceeded"] else ""))
+    st.markdown("**آخر الحركات**")
+    last = list(reversed(rows[-60:]))
+    table(pd.DataFrame(last, columns=["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد"]), height=340)
+    c1, c2 = st.columns(2)
+    if can("statement"):
+        c1.button("📜 فتح الكشف الكامل", width="stretch", key=f"qv_pt_full_{code}", on_click=_leave_to,
+                  args=("statement",), kwargs={"stmt_party": code, "stmt_scope": role})
+    with c2:
+        download_on_demand("كشف الحساب PDF", f"qv_pt_pdf_{code}", F.build_statement_pdf, ".pdf", "application/pdf",
+                           f"statement_{code}.pdf", code, role)
+
+
+# ---------- 📦 كارت الصنف
+def _qv_item(step):
+    code = step["code"]
+    ok, d = run_safe(F.item_details, code)
+    if not ok:
+        return
+    _qv_head(d["name"], f"الكود {d['code']} • الوحدة {d['unit'] or '-'} • الباركود {d['barcode'] or '-'}",
+             [(f"الرصيد {d['qty']:,.3f}", "ok" if d["qty"] > 0 else "bad"),
+              (f"هامش {d['margin']:.1f}%" if d["margin"] is not None else "", "info")])
+    m = st.columns(4)
+    m[0].metric("الرصيد الحالي", f"{d['qty']:,.3f}")
+    m[1].metric("متوسط التكلفة", money(d["cost"]))
+    m[2].metric("قيمة المخزون", money(d["value"]))
+    m[3].metric("سعر البيع", money(d["price"]) if d["price"] else "-")
+    m = st.columns(3)
+    m[0].metric("آخر تكلفة شراء", money(d["last_cost"]) if d["last_cost"] is not None else "-")
+    m[1].metric("إجمالي المبيعات (كمية)", f"{d['sold_qty']:,.3f}")
+    m[2].metric("إجمالي المشتريات (كمية)", f"{d['bought_qty']:,.3f}")
+    st.markdown("**آخر الحركات**")
+    table(pd.DataFrame(list(reversed(d["moves"])), columns=["التاريخ", "الحركة", "الطرف", "الكمية", "الرصيد", "السعر",
+                                                           "القيمة", "ملاحظات"]), height=320)
+    d1, d2 = date(date.today().year, 1, 1).isoformat(), date.today().isoformat()
+    ok, res = run_safe(F.fetch_item_card, code, d1, d2)
+    if ok:
+        rows, final = res
+        download_on_demand(f"كارت الصنف PDF ({d1[:4]})", f"qv_item_pdf_{code}", F.build_item_card_pdf, ".pdf",
+                           "application/pdf", f"item_card_{code}.pdf", code, d["name"], rows,
+                           f"الرصيد في نهاية الفترة: {final:,.3f}")
+
+
+QV_RENDER = {"journal": _qv_journal, "order": _qv_order, "deliver": _qv_deliver, "ful": _qv_ful, "review": _qv_review,
+             "invoice": _qv_invoice, "partner": _qv_partner, "item": _qv_item}
+
+
+def _chain_dismiss():
+    chain_close()
+
+
+@st.dialog("👁️ المعاينة السريعة", width="large", on_dismiss=_chain_dismiss)
+def quick_view_dialog():
+    ch = _chain()
+    stack = ch.get("stack") or []
+    if not stack:
+        st.caption("لا توجد تفاصيل للعرض.")
+        return
+    _chain_save_inputs()
+    # شريط المسار: كل خطوة سابقة زر يرجع إليها مباشرة
+    with st.container(horizontal=True, key="fz_crumbs", gap="small"):
+        for i, s in enumerate(stack):
+            last = i == len(stack) - 1
+            st.button(("📍 " if last else "") + _step_label(s), key=f"fzc_crumb_{ch['seq']}_{i}",
+                      type="primary" if last else "tertiary", disabled=last, on_click=chain_goto, args=(i,))
+            if not last:
+                st.markdown('<span class="fz-crumb-sep">‹</span>', unsafe_allow_html=True)
+    with st.container(horizontal=True, key="fz_chain_nav", gap="small"):
+        st.button("→ رجوع للخطوة السابقة", key=f"fzc_back_{ch['seq']}", disabled=len(stack) < 2, on_click=chain_back)
+        if st.button("✖ إغلاق", key=f"fzc_close_{ch['seq']}"):
+            chain_close()
+            st.rerun()
+    step = stack[-1]
+    if not _step_allowed(step):
+        st.warning("لا توجد صلاحية لعرض هذا المستند.")
+        return
+    QV_RENDER.get(step.get("t"), lambda s: st.caption("نوع غير معروف."))(step)
+    _chain_save_inputs()
+
+
+def chain_resume_bar():
+    """زر استئناف آخر معاينة مغلقة (المدخلات محفوظة) — يظهر أسفل رأس الصفحة."""
+    ch = _chain()
+    if ch and not ch.get("open") and ch.get("stack"):
+        with st.container(horizontal=True, key="fz_resume_bar", gap="small"):
+            st.button(f"↩️ استئناف المعاينة: {_step_label(ch['stack'][-1])}", key="fz_resume", type="tertiary",
+                      on_click=chain_resume)
+            st.button("✖", key="fz_resume_x", type="tertiary", on_click=chain_discard, help="تجاهل المعاينة المحفوظة")
+
+
+# ============================================================
 # التنقل الرئيسي
 # ============================================================
 PAGES = [
@@ -3214,11 +3938,10 @@ NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخ
 
 
 def sidebar_brand():
-    uri, bg = logo_data_uri(300)
-    img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else ""
-    st.markdown(f'<div class="fz-side-brand" style="background:radial-gradient(circle at 50% 30%, #1b4592 0%, {bg} 72%)">'
-                f'{img}<div class="ar">{F.BRAND_AR}</div><div class="en">{F.BRAND_EN.upper()}</div></div>',
-                unsafe_allow_html=True)
+    uri = logo_data_uri(240)
+    img = f'<img src="{uri}" alt="Food Zone"/>' if uri else ""
+    st.markdown(f'<div class="fz-side-brand">{img}<div class="ar">{F.BRAND_AR}</div>'
+                f'<div class="en">{F.BRAND_EN.upper()}</div></div>', unsafe_allow_html=True)
 
 
 def main():
@@ -3258,6 +3981,8 @@ def main():
         st.caption(f"© {F.BRAND_FULL}")
     if current:
         allowed[current][1]()
+    if _chain().get("open"):      # المعاينة السريعة تبقى مفتوحة عبر التحديثات حتى يغلقها المستخدم
+        quick_view_dialog()
 
 
 main()

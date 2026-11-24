@@ -56,7 +56,7 @@ APP = os.path.join(ROOT, "streamlit_app.py")
 
 def _at(F, page, **state):
     at = st_testing.AppTest.from_file(APP, default_timeout=120)
-    at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
+    at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["FOODZONE_ADMIN_PASSWORD"])
     at.session_state["last_seen"] = time.time()
     at.session_state["nav"] = page
     for k, v in state.items():
@@ -145,7 +145,7 @@ tk = pytest.importorskip("tkinter")
 
 @pytest.fixture
 def desk(world, monkeypatch):
-    from elhagry_desktop import app as A
+    from foodzone_desktop import app as A
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -156,7 +156,7 @@ def desk(world, monkeypatch):
     for name in ("showinfo", "showwarning", "showerror"):
         monkeypatch.setattr(A.messagebox, name, lambda *a, **k: None)
     monkeypatch.setattr(A.messagebox, "askyesno", lambda *a, **k: False)
-    erp = A.ElhagryERP(root)
+    erp = A.FoodZoneERP(root)
     yield erp, errors, world, A
     for w in root.winfo_children():
         if isinstance(w, tk.Toplevel):

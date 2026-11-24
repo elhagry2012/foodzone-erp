@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-نظام الحاجري المالي | ELHAGRY Financial Systems
+نظام فود زون | Food Zone ERP
 
 نقطة تشغيل واجهة سطح المكتب + واجهة توافق للأكواد القديمة.
 
 هيكل المشروع:
-    elhagry_core/       المحرك المحاسبي (بدون واجهة): engine, ledger, credit, planning, audit
-    elhagry_desktop/    واجهة سطح المكتب (Tkinter)
+    foodzone_core/       المحرك المحاسبي (بدون واجهة): engine, ledger, credit, planning, audit
+    foodzone_desktop/    واجهة سطح المكتب (Tkinter)
     streamlit_app.py    واجهة الويب (Streamlit)
     tests/              الاختبارات الآلية (python -m pytest)
 
@@ -14,10 +14,10 @@
     واجهة سطح المكتب (Tkinter):   python foodzone_erp.py
     واجهة الويب (Streamlit):       streamlit run streamlit_app.py
 
-التوافق: `import foodzone_erp as F` ما زال يعمل؛ كل اسم يُقرأ حياً من المحرك (elhagry_core)
-ثم من واجهة سطح المكتب (مثل ElhagryERP و LoginWindow).
+التوافق: `import foodzone_erp as F` ما زال يعمل؛ كل اسم يُقرأ حياً من المحرك (foodzone_core)
+ثم من واجهة سطح المكتب (مثل FoodZoneERP و LoginWindow).
 """
-import elhagry_core as _core
+import foodzone_core as _core
 
 
 def __getattr__(name):
@@ -25,7 +25,7 @@ def __getattr__(name):
         return getattr(_core, name)
     except AttributeError:
         pass
-    from elhagry_desktop import app as _desktop
+    from foodzone_desktop import app as _desktop
     return getattr(_desktop, name)
 
 
@@ -34,7 +34,7 @@ def __dir__():
 
 
 def main():
-    from elhagry_desktop.app import main as _main
+    from foodzone_desktop.app import main as _main
     _main()
 
 

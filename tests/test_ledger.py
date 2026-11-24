@@ -162,7 +162,7 @@ def test_trial_balance_report_uses_full_ledger(world):
 
 def test_posting_failure_never_blocks_saving(world, monkeypatch):
     F, cust, supp = world["F"], world["cust"], world["supp"]
-    from elhagry_core import ledger
+    from foodzone_core import ledger
 
     def boom(*a, **k):
         raise RuntimeError("posting bug")

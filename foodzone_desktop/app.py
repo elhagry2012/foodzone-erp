@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-نظام الحاجري المالي | ELHAGRY Financial Systems — واجهة سطح المكتب (Tkinter).
+نظام فود زون | Food Zone ERP — واجهة سطح المكتب (Tkinter).
 
-الواجهة فقط: كل المنطق المحاسبي في الحزمة elhagry_core (نفس المحرك الذي تستخدمه واجهة الويب).
+الواجهة فقط: كل المنطق المحاسبي في الحزمة foodzone_core (نفس المحرك الذي تستخدمه واجهة الويب).
 التشغيل:  python foodzone_erp.py
 """
 import io
@@ -34,20 +34,20 @@ except Exception:  # pragma: no cover - بيئة بدون Tk
 
     tk = ttk = messagebox = filedialog = simpledialog = tkfont = ImageTk = _TkStub()
 
-from elhagry_core import engine as _engine
-from elhagry_core.engine import save_voucher, set_current_user, invoice_payment_prefill, NO_REP  # noqa: E402
-from elhagry_core import credit as _credit  # noqa: E402
-from elhagry_desktop.phase2 import Phase2Mixin  # noqa: E402
-from elhagry_core.controls import user_role_id, party_advance_available  # noqa: E402
-from elhagry_core import controls as _controls  # noqa: E402
-from elhagry_core import hansa_import as _hansa  # noqa: E402
-from elhagry_core.engine import voucher_rep_info  # noqa: E402
-from elhagry_core.engine import (  # noqa: E402  — واجهة برمجة المحرك المستخدمة في الشاشات
+from foodzone_core import engine as _engine
+from foodzone_core.engine import save_voucher, set_current_user, invoice_payment_prefill, NO_REP  # noqa: E402
+from foodzone_core import credit as _credit  # noqa: E402
+from foodzone_desktop.phase2 import Phase2Mixin  # noqa: E402
+from foodzone_core.controls import user_role_id, party_advance_available  # noqa: E402
+from foodzone_core import controls as _controls  # noqa: E402
+from foodzone_core import hansa_import as _hansa  # noqa: E402
+from foodzone_core.engine import voucher_rep_info  # noqa: E402
+from foodzone_core.engine import (  # noqa: E402  — واجهة برمجة المحرك المستخدمة في الشاشات
     ACCOUNT_TYPES, ACTIVE_PARTNER_SQL, ALL_PERMISSION_KEYS, ATTACH_DOCS, ATTACH_EXTS, BANK_ACCOUNTS, BRAND_AR, BRAND_EN, BRAND_FULL,
     CAT_ASSET, CAT_EMPLOYEE, CAT_EXPENSE, CAT_PARTNER, CHART_INK, CHART_PAL, CHART_PAL_DEFAULT,
     CHART_TEXT, DASH_REFRESH_MS, DB_FILE, DEFAULT_EXPENSES, DISC_ACCOUNT_DEFAULTS,
     DISC_KIND_LABEL, DISC_KIND_SHORT, DISC_METHOD_LABEL, DISC_PL, DISC_PURCHASE, DISC_SALES, DISC_STOCK,
-    ELHAGRY_LOGO_FILES, EN_MONTHS, EPS, EXCEL_PATH, FLOW, HAS_AR_LIBS, IMPORT_KINDS, LOGIN_ACCENT, LOGIN_FORM_BG,
+    LOGO_FILES, EN_MONTHS, EPS, EXCEL_PATH, FLOW, HAS_AR_LIBS, IMPORT_KINDS, LOGIN_ACCENT, LOGIN_FORM_BG,
     LOGIN_PANEL_BG, NON_CASH_EXPENSE_PREFIXES, NegativeStockError, PERMISSIONS, PERMISSION_KEYS, PURCHASE_RETURN,
     PARTY_REPORTS, PT_MODES, REPORT_CATALOG, REPORT_GROUP_OF, REPORT_INDEX, ROLE_LABEL, Report, SALES_RETURN,
     SEQUENCE_DEFS, STALE_DAYS_DEFAULT, SUB_PARENT, SUB_PERMISSIONS, SUMMARY_HEADERS, SUMMARY_SCOPES, TYPE_ASSET,
@@ -1115,8 +1115,8 @@ def draw_hbars(cv, items, color, max_items=7, colors=None):
     cv.create_line(zero, pad, zero, pad + row_h * len(items), fill=P["axis"])
 
 
-# ---------------------------------------------------------- شعار الحاجري وشاشة الدخول
-# هوية «الحاجري للأنظمة المالية»: تدرجات زرقاء حديثة (كحلي ← أزرق ملكي ← سماوي)
+# ---------------------------------------------------------- شعار Food Zone وشاشة الدخول
+# ألوان الواجهة: تدرجات زرقاء (كحلي ← أزرق ملكي ← سماوي)؛ الشعار نفسه أحمر وذهبي
 BRAND_NAVY, BRAND_NAVY2 = "#0a1a3f", "#123a8c"
 BRAND_BLUE, BRAND_SKY, BRAND_CYAN = "#1d4ed8", "#38bdf8", "#7dd3fc"
 BRAND_GOLD, BRAND_GOLD2 = BRAND_SKY, BRAND_CYAN  # أسماء قديمة تُستخدم في الواجهة = لون الإبراز الأزرق السماوي
@@ -1138,69 +1138,54 @@ def draw_vertical_gradient(cv, x0, y0, x1, y1, stops, step=2):
         cv.create_rectangle(x0, y0 + y, x1, y0 + y + step, fill=_hex_mix(stops[i], stops[i + 1], t - i), outline="")
 
 
-def draw_elhagry_mark(cv, cx, cy, size):
-    """رمز الحاجري: مربع دائري بتدرج أزرق، عموداً حرف H يؤطّران معداداً (3 قضبان بخرزات)،
-    والقضيب الأوسط هو العارضة الأفقية لحرف H."""
+def draw_brand_mark(cv, cx, cy, size):
+    """رمز Food Zone: مربع دائري بتدرج أحمر عميق وإطار ذهبي، وبداخله الحرفان FZ بالذهبي (بإحساس بارز)."""
     s = size / 2.0
     r = s * 0.32
     # ظل ناعم
-    for k, col in enumerate(("#08142f", "#0b1d45")):
+    for k, col in enumerate(("#1c0a05", "#2a120a")):
         o = s * (0.06 - k * 0.025)
         cv.create_oval(cx - s + o, cy + s * 0.78 + o, cx + s + o, cy + s * 1.08 + o, fill=col, outline="")
-    # المربع الدائري بتدرج قطري تقريبي (شرائح أفقية مقصوصة بالزوايا)
-    stops = ["#38bdf8", "#2563eb", "#1e3a8a"]
-    n = max(24, int(size))
-    for i in range(n):
-        y = cy - s + 2 * s * i / n
-        y2 = cy - s + 2 * s * (i + 1) / n + 1
-        dy = min(y - (cy - s), (cy + s) - y2)
-        inset = 0.0
-        if dy < r:
-            inset = r - math.sqrt(max(0.0, r * r - (r - max(dy, 0)) ** 2))
-        t = i / n * (len(stops) - 1)
-        j = min(int(t), len(stops) - 2)
-        cv.create_rectangle(cx - s + inset, y, cx + s - inset, y2, fill=_hex_mix(stops[j], stops[j + 1], t - j), outline="")
+    # المربع الدائري بتدرج (شرائح أفقية مقصوصة بالزوايا): ذهبي للإطار ثم أحمر للداخل
+    for pad, stops in ((0.0, ["#fde68a", "#d4a017", "#92610b"]), (s * 0.09, ["#ef4444", "#c81e1e", "#7f1d1d"])):
+        ss, rr = s - pad, max(1.0, r - pad)
+        n = max(24, int(size))
+        for i in range(n):
+            y = cy - ss + 2 * ss * i / n
+            y2 = cy - ss + 2 * ss * (i + 1) / n + 1
+            dy = min(y - (cy - ss), (cy + ss) - y2)
+            inset = 0.0
+            if dy < rr:
+                inset = rr - math.sqrt(max(0.0, rr * rr - (rr - max(dy, 0)) ** 2))
+            t = i / n * (len(stops) - 1)
+            j = min(int(t), len(stops) - 2)
+            cv.create_rectangle(cx - ss + inset, y, cx + ss - inset, y2, fill=_hex_mix(stops[j], stops[j + 1], t - j),
+                                outline="")
     # لمعة علوية
-    cv.create_arc(cx - s * 0.95, cy - s * 1.05, cx + s * 0.95, cy + s * 0.15, start=20, extent=140, style="arc",
-                  outline="#bae6fd", width=max(1, int(size / 60)))
-    # عمودا H
-    pw = s * 0.2
-    for side in (-1, 1):
-        px = cx + side * s * 0.56
-        cv.create_rectangle(px - pw / 2, cy - s * 0.66, px + pw / 2, cy + s * 0.66, fill="#f8fafc", outline="")
-        cv.create_rectangle(px - pw / 2, cy - s * 0.66, px + pw / 2, cy - s * 0.58, fill="#e0f2fe", outline="")
-    # قضبان المعداد (الأوسط = عارضة H أعرض)
-    beads = {-0.36: (2, 1), 0.0: (1, 3), 0.36: (3, 0)}
-    bead_cols = ["#facc15", "#7dd3fc", "#ffffff", "#7dd3fc"]
-    for off, (left_n, right_n) in beads.items():
-        yy = cy + off * s
-        thick = s * (0.09 if off == 0 else 0.035)
-        cv.create_rectangle(cx - s * 0.46, yy - thick / 2, cx + s * 0.46, yy + thick / 2,
-                            fill="#f8fafc" if off == 0 else "#bfdbfe", outline="")
-        br = s * 0.085
-        xs = [cx - s * 0.36 + k * br * 2.1 for k in range(left_n)] + [cx + s * 0.36 - k * br * 2.1 for k in range(right_n)]
-        for k, bx in enumerate(xs):
-            col = bead_cols[(k + int(off * 10)) % len(bead_cols)] if off else "#facc15"
-            cv.create_oval(bx - br, yy - br * 0.8, bx + br, yy + br * 0.8, fill=col, outline="#0b1d45", width=1)
+    cv.create_arc(cx - s * 0.8, cy - s * 0.95, cx + s * 0.8, cy + s * 0.1, start=25, extent=130, style="arc",
+                  outline="#fecaca", width=max(1, int(size / 60)))
+    fs = max(8, int(size * 0.36))
+    cv.create_text(cx + size * 0.02, cy + size * 0.03, text="FZ", font=("Segoe UI", fs, "bold"), fill="#3b0a0a")
+    cv.create_text(cx, cy, text="FZ", font=("Segoe UI", fs, "bold"), fill="#fcd34d")
 
 
-def draw_elhagry_logo(cv, cx, cy, scale=1.0):
-    """شعار «الحاجري / ELHAGRY Financial Systems»: رمز المعداد داخل إطار H بتدرجات زرقاء + الاسم بالعربية والإنجليزية."""
-    draw_elhagry_mark(cv, cx, cy, 120 * scale)
-    cv.create_text(cx, cy + 96 * scale, text="الحاجري", font=("Arial", int(24 * scale), "bold"), fill="white")
-    t = cv.create_text(cx, cy + 126 * scale, text="E L H A G R Y", font=("Segoe UI", int(12 * scale), "bold"),
+def draw_brand_logo(cv, cx, cy, scale=1.0):
+    """شعار «Food Zone» البديل (لو لم يوجد ملف الشعار): الرمز + الاسم بالعربية والإنجليزية."""
+    draw_brand_mark(cv, cx, cy, 120 * scale)
+    cv.create_text(cx, cy + 96 * scale, text="فود زون", font=("Arial", int(24 * scale), "bold"), fill="white")
+    t = cv.create_text(cx, cy + 126 * scale, text="F O O D   Z O N E", font=("Segoe UI", int(12 * scale), "bold"),
                        fill=BRAND_CYAN)
     x0, _, x1, _ = cv.bbox(t)
     ly = cy + 126 * scale
     cv.create_line(x0 - 44 * scale, ly, x0 - 10, ly, fill=BRAND_SKY, width=2)
     cv.create_line(x1 + 10, ly, x1 + 44 * scale, ly, fill=BRAND_SKY, width=2)
-    cv.create_text(cx, cy + 146 * scale, text="FINANCIAL SYSTEMS  •  للأنظمة المالية",
-                   font=("Segoe UI", int(8 * scale), "bold"), fill="#93c5fd")
+    cv.create_text(cx, cy + 146 * scale, text="ERP  •  نظام إدارة متكامل",
+                   font=("Segoe UI", int(8 * scale), "bold"), fill="#fcd34d")
 
 
-# صورة شعار «الحاجري» توضع في مجلد البرنامج بأحد هذه الأسماء. لو وُجد أكثر من ملف يُستخدم الأحدث تعديلاً.
+# صورة شعار «Food Zone» توضع في مجلد البرنامج بأحد هذه الأسماء. لو وُجد أكثر من ملف يُستخدم الأحدث تعديلاً.
 # الملف قد يكون الشعار وحده، أو تصميم شاشة الدخول كاملاً (لوحة كحلية بها الشعار) فيُقتطع الشعار منها تلقائياً.
-def load_logo_photo(max_w, max_h, names=ELHAGRY_LOGO_FILES):
+def load_logo_photo(max_w, max_h, names=LOGO_FILES):
     """يرجع (PhotoImage، لون خلفية الشعار) أو (None، None) لو لم يوجد ملف."""
     path = find_logo_file(names)
     if not path:
@@ -1214,7 +1199,7 @@ def load_logo_photo(max_w, max_h, names=ELHAGRY_LOGO_FILES):
 
 
 class LoginWindow:
-    """شاشة تسجيل الدخول (نفس تصميم الحاجري): لوحة الشعار الكحلية يميناً ونموذج الدخول يساراً.
+    """شاشة تسجيل الدخول (تصميم Food Zone): لوحة الشعار الكحلية يميناً ونموذج الدخول يساراً.
     لا تُفتح الواجهة الرئيسية إلا بعد التحقق من المستخدم وكلمة المرور."""
     W, H = 1000, 625
     PANEL_W = 420
@@ -1250,7 +1235,7 @@ class LoginWindow:
         else:  # الصورة غير موجودة: شعار مرسوم احتياطي
             cv = tk.Canvas(panel, width=self.PANEL_W, height=360, bg=panel_bg, highlightthickness=0)
             cv.place(relx=0.5, rely=0.46, anchor="center")
-            draw_elhagry_logo(cv, self.PANEL_W / 2, 110)
+            draw_brand_logo(cv, self.PANEL_W / 2, 110)
         tk.Label(panel, text=f"© {BRAND_FULL}", bg=panel_bg,
                  fg="#93a3bd", font=("Segoe UI", 9)).pack(side="bottom", pady=22)
 
@@ -1365,7 +1350,7 @@ class LoginWindow:
 # ============================================================
 # التطبيق الرئيسي
 # ============================================================
-class ElhagryERP(Phase2Mixin):
+class FoodZoneERP(Phase2Mixin):
     def __init__(self, root, user=None, on_logout=None):
         self.root = root
         # بدون مستخدم (استخدام برمجي/اختبارات) = مدير بكل الصلاحيات
@@ -1378,7 +1363,7 @@ class ElhagryERP(Phase2Mixin):
         self.root.geometry("1400x900")
         self.root.minsize(1200, 760)
 
-        # هوية الحاجري: أزرق نابض + فيروزي على خلفية أردوازية
+        # هوية الواجهة: أزرق نابض + فيروزي على خلفية أردوازية
         self.clr_primary = UI["primary"]
         self.clr_hover = UI["slate3"]
         self.clr_accent_yellow = UI["cyan"]
@@ -1402,7 +1387,7 @@ class ElhagryERP(Phase2Mixin):
         self.sidebar_frame.pack(side="right", fill="y")
         self.sidebar_frame.pack_propagate(False)
 
-        # رأس الشريط الجانبي: شعار الحاجري الرسمي (elhagry.png)
+        # رأس الشريط الجانبي: شعار Food Zone الرسمي (foodzone_logo.jpg)
         self.side_logo = None
         logo_bg = BRAND_NAVY
         try:
@@ -1416,7 +1401,7 @@ class ElhagryERP(Phase2Mixin):
         else:
             cv = tk.Canvas(logo_box, width=236, height=120, bg=logo_box["bg"], highlightthickness=0)
             cv.pack()
-            draw_elhagry_mark(cv, 118, 52, 70)
+            draw_brand_mark(cv, 118, 52, 70)
         tk.Label(logo_box, text=BRAND_AR, bg=logo_box["bg"], fg="#ffffff", font=(UI_FONT, 11, "bold")).pack()
         tk.Label(logo_box, text=BRAND_EN.upper(), bg=logo_box["bg"], fg=UI["cyan"], font=(UI_FONT, 7, "bold")).pack(pady=(0, 6))
         accent = tk.Canvas(self.sidebar_frame, height=4, bg=self.clr_sidebar_bg, highlightthickness=0)
@@ -1662,7 +1647,7 @@ class ElhagryERP(Phase2Mixin):
         ubox.pack(side="right", padx=10, pady=14)
         badge = tk.Canvas(ubox, width=42, height=42, bg="#0b1f3a", highlightthickness=0)
         badge.pack(side="right", padx=(6, 4), pady=4)
-        draw_elhagry_mark(badge, 21, 19, 34)
+        draw_brand_mark(badge, 21, 19, 34)
         role = "مدير" if self.user["is_admin"] else "مستخدم"
         tk.Label(ubox, text=f"{self.user['full_name']}\n{role} • {self.user['username']}", bg="#0b1f3a", fg="white",
                  font=("Arial", 9, "bold"), justify="right").pack(side="right", padx=4)
@@ -3424,7 +3409,7 @@ class ElhagryERP(Phase2Mixin):
                 self.comp_entries[key] = e
                 pair.append((label, e))
             rtl_row(f, i // 2, pair, slots=2, pady=4)
-        tk.Label(f, text="هوية البرنامج «نظام الحاجري المالي» منفصلة؛ هذه البيانات تظهر فقط على الفواتير والإشعارات المطبوعة.",
+        tk.Label(f, text="هوية البرنامج «نظام فود زون» منفصلة؛ هذه البيانات تظهر فقط على الفواتير والإشعارات المطبوعة.",
                  fg=UI["muted"], font=(UI_FONT, 8)).grid(row=len(fields) // 2, column=0, columnspan=4, sticky="e", pady=(4, 0))
         money_button(f, "حفظ بيانات المنشأة 💾", "#16a34a", self.save_company).grid(row=len(fields) // 2 + 1, column=0,
                                                                                  columnspan=4, pady=10)
@@ -5347,7 +5332,7 @@ class ElhagryERP(Phase2Mixin):
                 return
             try:
                 name, _mime, data = get_attachment(int(sel[0]))
-                folder = os.path.join(tempfile.gettempdir(), "elhagry_attachments")
+                folder = os.path.join(tempfile.gettempdir(), "foodzone_attachments")
                 os.makedirs(folder, exist_ok=True)
                 path = os.path.join(folder, f"{sel[0]}_{name}")
                 with open(path, "wb") as fh:
@@ -7781,7 +7766,7 @@ def main():
 
     def open_app(user):
         root.deiconify()
-        ElhagryERP(root, user, on_logout=start_login)
+        FoodZoneERP(root, user, on_logout=start_login)
         if user.get("is_admin"):
             n = _engine.pending_password_request_count()
             if n:

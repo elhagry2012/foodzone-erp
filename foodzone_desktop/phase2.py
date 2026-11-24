@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-شاشات المرحلة الثانية في واجهة سطح المكتب (Mixin على ElhagryERP):
+شاشات المرحلة الثانية في واجهة سطح المكتب (Mixin على FoodZoneERP):
     📚 الدفتر العام والقوائم المالية (حالة الترحيل الآلي، إعادة الترحيل، حسابات الترحيل، ميزان شامل، ميزانية، مطابقة)
     🧭 التخطيط المالي (توقع التدفق النقدي، الموازنة التقديرية، عمولات المناديب، حدود الائتمان)
     🛡️ سجل التدقيق والرقابة الداخلية
     + فحص الحد الائتماني عند حفظ أوامر البيع وأذون التسليم.
-المنطق كله في elhagry_core؛ هنا العرض والإدخال فقط.
+المنطق كله في foodzone_core؛ هنا العرض والإدخال فقط.
 """
-import elhagry_core as C
+import foodzone_core as C
 
 
 def _A():
-    from elhagry_desktop import app
+    from foodzone_desktop import app
     return app
 
 
@@ -596,7 +596,7 @@ class Phase2Mixin:
                 return
             try:
                 name, _mime, data = C.get_attachment(int(sel[0]))
-                folder = A.os.path.join(A.tempfile.gettempdir(), "elhagry_attachments")
+                folder = A.os.path.join(A.tempfile.gettempdir(), "foodzone_attachments")
                 A.os.makedirs(folder, exist_ok=True)
                 path = A.os.path.join(folder, f"{sel[0]}_{name}")
                 with open(path, "wb") as fh:

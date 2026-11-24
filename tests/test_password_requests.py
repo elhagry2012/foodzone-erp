@@ -72,4 +72,4 @@ def test_main_admin_password_untouched_by_requests(erp):
     F = erp
     main = F.main_admin_user()
     F.request_password_reset(main, "اختبار")
-    assert F.authenticate(main, os.environ["ELHAGRY_ADMIN_PASSWORD"])
+    assert F.authenticate(main, os.environ["FOODZONE_ADMIN_PASSWORD"])
