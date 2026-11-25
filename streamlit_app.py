@@ -960,7 +960,7 @@ def stagnant_section():
 
 def page_dashboard():
     header("🏠 لوحة المؤشرات")
-    quick = [(k, t) for k, t in (("import", "📥 مركز استيراد البيانات"), ("purchase.discount", "🏷️ خصم لاحق من مورد"),
+    quick = [(k, t) for k, t in (("import", "🔁 رفع ملفات HansaWorld الثمانية"), ("purchase.discount", "🏷️ خصم لاحق من مورد"),
                                   ("sales.discount", "🏷️ إشعار دائن لعميل"), ("discounts", "📒 سجل الخصومات اللاحقة"))
              if can(k)]
     if quick:
@@ -2439,14 +2439,14 @@ def page_import():
         '<span class="fz-chip">الموردون: S0001</span><span class="fz-chip">الكود القديم يُحفظ كمرجع</span></div>',
         unsafe_allow_html=True)
     kinds = ["items", "customers", "suppliers", "cash"]
-    tabs = st.tabs([f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds] + ["🔁 HansaWorld (الملفات الثمانية)"])
-    for tab, kind in zip(tabs, kinds):
+    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية"] + [f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds])
+    with tabs[0]:
+        hansa_import_tab()
+    for tab, kind in zip(tabs[1:], kinds):
         with tab:
             if kind == "cash":
                 cash_quick_form()
             import_kind_ui(kind)
-    with tabs[-1]:
-        hansa_import_tab()
 
 
 HW_FOLDER_SETTING = "hw_import_folder"
@@ -2501,19 +2501,33 @@ def hansa_import_tab():
         return
     with st.expander("🧹 الخطوة 1: التصفير (كامل أو للحركات) بعد نسخة احتياطية تلقائية", expanded=True):
         reset_panel("hw")
-    st.markdown("##### الخطوة 2: الملفات")
-    folder = st.text_input("📁 مجلد ملفات HansaWorld على هذا الجهاز", value=F.get_setting(HW_FOLDER_SETTING, ""),
-                           key="hw_folder", placeholder=r"مثال: H:\بيانات هانزا ورلد\2026-11-25")
-    files = {}
-    if folder:
-        ok, files = run_safe(F.hansa_import.detect_hansa_files, folder.strip())
-        files = files if ok else {}
-    rows = [(i, desc, os.path.basename(files[k]) if k in files else "— غير موجود", "✅" if k in files else "❌")
+    st.markdown("##### الخطوة 2: الملفات الثمانية")
+    src_mode = st.segmented_control("مصدر الملفات", ["upload", "folder"], default="upload", required=True, key="hw_src",
+                                    format_func={"upload": "⬆️ رفع الملفات من الجهاز", "folder": "📁 مجلد على هذا الجهاز"}.get)
+    files, names, unknown, folder = {}, {}, [], ""
+    if src_mode == "folder":
+        folder = st.text_input("📁 مجلد ملفات HansaWorld على هذا الجهاز", value=F.get_setting(HW_FOLDER_SETTING, ""),
+                               key="hw_folder", placeholder=r"مثال: H:\بيانات هانزا ورلد\2026-11-25")
+        if folder:
+            ok, files = run_safe(F.hansa_import.detect_hansa_files, folder.strip())
+            files = files if ok else {}
+            names = {k: os.path.basename(v) for k, v in files.items()}
+    else:
+        ups = st.file_uploader("ارفع الملفات الثمانية معاً (أو المتاح منها) — كما صدّرها HansaWorld بدون أي تعديل",
+                               type=["xlsx"], accept_multiple_files=True, key="hw_uploads",
+                               help="ميزان مراجعه، حركات العملاء بالتفصيل، حركات الموردين بالتفصيل، حركات الاصناف بالتفصيل، "
+                                    "تسعير الاصناف، حركات السدادات بالتفصيل، حركات المقبوضات بالتفصيل، دفتر استاذ")
+        if ups:
+            files, names, unknown = F.hansa_import.match_hansa_sources([(u.name, io.BytesIO(u.getvalue())) for u in ups])
+    rows = [(i, desc, names.get(k, "— لم يُرفع"), "✅ جاهز" if k in files else "❌ غير موجود")
             for i, (k, _w, _sh, desc) in enumerate(F.hansa_import.HANSA_FILES, 1)]
-    table(pd.DataFrame(rows, columns=["#", "الملف", "الملف في المجلد", "الحالة"]), height=330)
+    table(pd.DataFrame(rows, columns=["#", "الملف المطلوب", "الملف المرفوع / الموجود", "الحالة"]), height=330)
+    if unknown:
+        st.warning("ملفات لم يُتعرف عليها (تم تجاهلها): " + "، ".join(unknown))
     missing = [desc for k, _w, _sh, desc in F.hansa_import.HANSA_FILES if k not in files]
-    if folder and missing:
-        st.warning("ملفات غير موجودة (يمكن الاستيراد بدونها لكن المطابقة تكون أقل): " + "، ".join(missing))
+    if files and missing:
+        st.info("يمكن الاستيراد بالملفات المتاحة؛ الناقص: " + "، ".join(missing) +
+                ". للمطابقة الكاملة للخزائن والبنوك يلزم ميزان المراجعة ودفتر الأستاذ.")
     st.markdown("##### الخطوة 3: المعاينة ثم الاستيراد")
     c1, c2, c3 = st.columns([1, 1, 1.2])
     sure = c3.checkbox("أؤكد الاستيراد والترحيل", key="hw_sure")
@@ -2523,7 +2537,11 @@ def hansa_import_tab():
     if c2.button("📥 استيراد وترحيل", key="hw_go", type="primary", disabled=not (files and sure), width="stretch"):
         run = False
     if run is not None:
-        F.set_setting(HW_FOLDER_SETTING, folder.strip())
+        if folder:
+            F.set_setting(HW_FOLDER_SETTING, folder.strip())
+        for f in files.values():   # الملفات المرفوعة تُقرأ من بدايتها في كل تشغيل
+            if hasattr(f, "seek"):
+                f.seek(0)
         with st.spinner("جارٍ قراءة الملفات الثمانية وترحيلها ومطابقتها... (قد يستغرق دقيقة)"):
             ok, out = run_safe(F.hansa_import.run_hansa_import, dry_run=run, **files)
         if ok:

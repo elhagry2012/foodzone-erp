@@ -128,6 +128,9 @@ HIST_LINKS = {"Deld": ("customer", ("INV", "CASH")), "Cust. Ret.": ("customer", 
               "G.Rec.": ("supplier", ("PINV",)), "Ret. to Supp.": ("supplier", ("CRED",)), "St. Depr.": (None, ())}
 
 STAT_LABELS = dict(
+    vouchers_bank_matched="سندات وُجّهت لخزينتها/بنكها الفعلي", vouchers_to_clearing="سندات على حساب الوسيط",
+    vouchers_bank_from_mode="سندات بنكها من طريقة الدفع", service_invoices="فواتير خدمات (مصروفات)",
+    bridge_lines="بنود تسوية الميزان مقابل الوسيط",
     customers="عملاء", suppliers="موردون", partners_created="شركاء جدد", partners_recoded="شركاء أُعيد ترقيمهم",
     partners_evicted="شركاء قدامى نُقلوا لكود OLD-", items="أصناف", items_created="أصناف جديدة",
     items_stock="أصناف لها رصيد", sales_invoices="فواتير مبيعات", sales_credits="إشعارات دائنة للعملاء",
@@ -1895,32 +1898,45 @@ HANSA_FILES = [   # (المعامل في run_hansa_import، كلمات اسم ا
 ]
 
 
-def detect_hansa_files(folder):
-    """{معامل الاستيراد: مسار الملف} لملفات HansaWorld في المجلد (xlsx/xls؛ يتجاهل ملفات ~$ المؤقتة)."""
-    import glob
+def match_hansa_sources(items):
+    """يطابق ملفات HansaWorld بمعاملات الاستيراد: items = [(اسم الملف، المصدر: مسار أو ملف مرفوع)].
+    بالاسم أولاً ثم بعنوان أول شيت. يرجع ({المعامل: المصدر}، {المعامل: اسم الملف}، [ملفات غير معروفة])."""
     from openpyxl import load_workbook
-    paths = [p for p in sorted(glob.glob(os.path.join(folder, "*.xls*"))) if not os.path.basename(p).startswith("~$")]
-    if not paths:
-        raise UserError(f"لا توجد ملفات إكسيل في المجلد:\n{folder}")
-    out = {}
+    items = [(n, src) for n, src in items if not os.path.basename(str(n)).startswith("~$")]
+    out, names = {}, {}
+    used = set()
     for key, words, sheet, _ in HANSA_FILES:
-        hit = next((p for p in paths if p not in out.values() and any(w in os.path.basename(p) for w in words)), None)
+        hit = next((i for i, (n, _s) in enumerate(items) if i not in used and any(w in os.path.basename(str(n)) for w in words)),
+                   None)
         if hit is None:
-            for p in paths:
-                if p in out.values():
+            for i, (n, src) in enumerate(items):
+                if i in used:
                     continue
                 try:
-                    wb = load_workbook(p, read_only=True)
-                    names = wb.sheetnames
+                    _rewind(src)
+                    wb = load_workbook(src, read_only=True)
+                    sheets = wb.sheetnames
                     wb.close()
+                    _rewind(src)
                 except Exception:  # noqa: BLE001
                     continue
-                if sheet in names:
-                    hit = p
+                if sheet in sheets:
+                    hit = i
                     break
-        if hit:
-            out[key] = hit
-    return out
+        if hit is not None:
+            used.add(hit)
+            out[key], names[key] = items[hit][1], os.path.basename(str(items[hit][0]))
+    unknown = [os.path.basename(str(n)) for i, (n, _s) in enumerate(items) if i not in used]
+    return out, names, unknown
+
+
+def detect_hansa_files(folder):
+    """{معامل الاستيراد: مسار الملف} لملفات HansaWorld في المجلد (xlsx؛ يتجاهل ملفات ~$ المؤقتة)."""
+    import glob
+    paths = [p for p in sorted(glob.glob(os.path.join(folder, "*.xls*"))) if not os.path.basename(p).startswith("~$")]
+    if not paths:
+        raise UserError(f"لا توجد ملفات إكسيل في المجلد: {folder}")
+    return match_hansa_sources([(p, p) for p in paths])[0]
 
 
 def stale_pl_reference_warning(conn, as_of):

@@ -184,11 +184,35 @@ def test_import_page_hansa_tab_detects_files(erp, hw_folder):
     at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
     at.session_state["last_seen"] = time.time()
     at.session_state["nav"] = "import"
+    at.session_state["hw_src"] = "folder"
     at.session_state["hw_folder"] = folder
     at.run()
     assert not at.exception, [e.message for e in at.exception]
-    assert any("الملفات الثمانية" in t.label for t in at.tabs)
+    assert at.tabs[0].label == "🔁 رفع ملفات HansaWorld الثمانية"          # أول تبويب في مركز الاستيراد
     assert any(b.label == "🔍 معاينة بدون حفظ" and not b.disabled for b in at.button)
     at.button(key="hw_dry").click().run()
     assert not at.exception, [e.message for e in at.exception]
     assert any("نتيجة المعاينة" in m.value for m in at.markdown)
+
+
+def test_uploaded_files_detected_and_imported(erp, hw_folder):
+    """الملفات المرفوعة من المتصفح (BytesIO بأسمائها) تُطابق تلقائياً وتُستورد مثل المجلد — معاً أو المتاح منها."""
+    import io
+    F = erp
+    _folder, f = hw_folder
+    items = [(os.path.basename(p), io.BytesIO(open(p, "rb").read())) for p in f.values()]
+    items.append(("ملاحظات.xlsx", io.BytesIO(open(f["balance"], "rb").read())))   # ملف إضافي بنفس شيت الميزان
+    files, names, unknown = H.match_hansa_sources(items)
+    assert set(files) == set(f) and names["ledger"] == "دفتر استاذ.xlsx" and unknown == ["ملاحظات.xlsx"]
+    out = H.run_hansa_import(dry_run=True, **files)            # معاينة بدون حفظ
+    assert out["dry_run"] and out["stats"]["vouchers_bank_matched"] == 2
+    with F.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM cash_transactions").fetchone()[0] == 0
+    for src in files.values():
+        src.seek(0)
+    out = H.run_hansa_import(**files)
+    assert _gl(F, "11111") == pytest.approx(2700.0) and H.clearing_statement()[2] == pytest.approx(0.0, abs=0.01)
+    # الملفات المتاحة فقط (بدون دفتر الأستاذ): تُستورد والسندات تذهب للوسيط، بلا تكرار لما سبق
+    part = {k: io.BytesIO(open(f[k], "rb").read()) for k in ("customers", "suppliers")}
+    again = H.run_hansa_import(**part)
+    assert not again["stats"].get("receipts") and again["stats"]["skipped_existing"] > 0
