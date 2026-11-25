@@ -540,6 +540,22 @@ img, svg, canvas {{ max-width:100%; }}
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
+# طبقة التصميم ثلاثي الأبعاد (ملف مستقل يُحمَّل بعد التنسيق الأساسي فيتقدّم عليه). تُقرأ من جديد عند تغيّر الملف.
+UI_CSS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "elhagry_3d.css")
+UI_VERSION = "واجهة 3D v2"
+
+
+@functools.lru_cache(maxsize=4)
+def _ui_css(mtime):
+    with open(UI_CSS_FILE, encoding="utf-8") as fh:
+        return fh.read()
+
+
+try:
+    st.html(f"<style>{_ui_css(os.path.getmtime(UI_CSS_FILE))}</style>")
+except OSError:
+    pass
+
 
 # ============================================================
 # أدوات مساعدة
@@ -2598,6 +2614,217 @@ def page_ledger():
 
 
 # ============================================================
+# 📑 القوائم المالية الخمس وفق المعايير الدولية (IFRS / IAS)
+# ============================================================
+FS_ICONS = {"sfp": "🏛️", "pl": "📈", "cf": "💧", "soce": "🧾", "notes": "📝"}
+FS_TABS = {"sfp": "🏛️ المركز المالي", "pl": "📈 الدخل والدخل الشامل", "cf": "💧 التدفقات النقدية",
+           "soce": "🧾 التغيرات في حقوق الملكية", "notes": "📝 الإيضاحات والسياسات"}
+
+
+def _fs_num(v):
+    """رقم بأسلوب القوائم المالية: السالب بين قوسين."""
+    if v is None:
+        return ""
+    if abs(v) < 0.005:
+        return "-"
+    return f"({abs(v):,.2f})" if v < 0 else f"{v:,.2f}"
+
+
+def _fs_cell(v):
+    return f'<td class="v{" neg" if v is not None and v < -0.004 else ""}">{_fs_num(v)}</td>'
+
+
+def _fs_badge(ok, yes, no):
+    return f'<span class="fz-badge {"ok" if ok else "bad"}">{html.escape(yes if ok else no)}</span>'
+
+
+def _fs_head(key, checks_html=""):
+    _, ar, en, std, desc = F.STATEMENT_INFO[key]
+    st.markdown(f'<div class="fz-fs-head"><div class="ar">{FS_ICONS[key]} {html.escape(ar)}</div>'
+                f'<div class="en">{html.escape(en)}</div><span class="std">{html.escape(std)}</span>'
+                f'<div class="desc">{html.escape(desc)}</div>'
+                + (f'<div class="chk">{checks_html}</div>' if checks_html else "") + "</div>", unsafe_allow_html=True)
+
+
+def _fs_table(lines, cur_h, pri_h=None):
+    """قائمة (المركز المالي / الدخل / التدفقات) كجدول HTML: البند بالعربي والإنجليزي، الإيضاح، الحالية، المقارنة."""
+    th = (f'<tr><th>البند <span style="opacity:.75;font-weight:600">/ Line item</span></th><th>إيضاح</th>'
+          f'<th class="v">{html.escape(cur_h)}</th>' + (f'<th class="v">{html.escape(pri_h)}</th>' if pri_h else "") + "</tr>")
+    out = [f'<div class="fz-fs-wrap"><table class="fz-fs"><thead>{th}</thead><tbody>']
+    for ln in lines:
+        style = ln["style"]
+        if style == "item" and ln.get("cats") is not None and abs(ln["cur"] or 0) < 0.005 and abs(ln.get("pri") or 0) < 0.005 \
+                and ln.get("cats"):
+            continue   # بند بلا رصيد في الفترتين
+        label = f'{html.escape(ln["label"])}<span class="en">{html.escape(ln["en"])}</span>'
+        note = f'<span>{ln["note"]}</span>' if ln.get("note") else ""
+        if style in ("head", "subhead"):
+            out.append(f'<tr class="{style}"><td colspan="{4 if pri_h else 3}">{label}</td></tr>')
+            continue
+        out.append(f'<tr class="{style}"><td>{label}</td><td class="n">{note}</td>{_fs_cell(ln["cur"])}'
+                   + (_fs_cell(ln.get("pri")) if pri_h else "") + "</tr>")
+    out.append("</tbody></table></div>")
+    st.markdown("".join(out), unsafe_allow_html=True)
+
+
+def _fs_accounts(fs, key, d1, d2):
+    """تفاصيل حسابات بنود القائمة + 👁️ لفتح كشف الحساب في نافذة المعاينة دون مغادرة الصفحة."""
+    notes = [n for n in fs["notes"] if n["stmt"] == key]
+    rows, steps = [], []
+    for nt in notes:
+        for code, name, cur, pri in nt["rows"]:
+            rows.append((nt["no"], nt["title"], code, name, cur, pri))
+            steps.append({"t": "account", "code": code, "a": d1, "b": d2})
+    if not rows:
+        st.caption("لا توجد حسابات بأرصدة في هذه القائمة للفترة المختارة.")
+        return
+    df = pd.DataFrame(rows, columns=["إيضاح", "البند", "رقم الحساب", "اسم الحساب", "الفترة الحالية", "المقارنة"])
+    table(df, money_cols=["الفترة الحالية", "المقارنة"], height=min(460, 60 + 35 * len(df)), quick_view=steps,
+          qv_key=f"fs_acc_{key}")
+
+
+def _fs_export(fs, key, d1, d2):
+    rep = F.statement_report(fs, key)
+    c1, c2 = st.columns(2)
+    with c1:
+        download_on_demand("Excel", f"fsx_{key}_{d1}_{d2}", F.export_report_xlsx, ".xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"ifrs_{key}_{d2}.xlsx", rep)
+    with c2:
+        download_on_demand("PDF", f"fsp_{key}_{d1}_{d2}", F.build_report_pdf, ".pdf", "application/pdf",
+                           f"ifrs_{key}_{d2}.pdf", rep)
+
+
+def _fs_overview(fs):
+    ch = fs["checks"]
+    kpi = {
+        "sfp": ("إجمالي الأصول", money(ch["total_assets"]), "ok" if ch["balanced"] else "bad"),
+        "pl": ("صافي ربح الفترة", _fs_num(ch["profit"]), "ok" if ch["profit"] >= 0 else "bad"),
+        "cf": ("صافي التغير في النقد", _fs_num(ch["cash"]["net"]), "ok" if ch["cash_reconciled"] else "bad"),
+        "soce": ("حقوق الملكية في النهاية", _fs_num(ch["equity"]), "ok" if ch["equity_reconciled"] else "bad"),
+        "notes": ("عدد الإيضاحات", f"{len(fs['policies']) + len(fs['notes'])}", ""),
+    }
+    cards = []
+    for key, ar, en, std, desc in F.STATEMENTS:
+        k, v, tone = kpi[key]
+        cards.append(f'<div class="fz-fs-card"><div class="ic">{FS_ICONS[key]}</div><div class="ar">{html.escape(ar)}</div>'
+                     f'<div class="en">{html.escape(en)}</div><span class="std">{html.escape(std)}</span>'
+                     f'<div class="desc">{html.escape(desc)}</div>'
+                     f'<div class="kpi"><span class="k">{html.escape(k)}</span><span class="v {tone}">{html.escape(v)}</span>'
+                     f'</div></div>')
+    st.markdown(f'<div class="fz-fs-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def page_ifrs():
+    header("📑 القوائم المالية الخمس (IFRS / IAS)")
+    st.caption("قوائم مالية كاملة وفق المعايير الدولية للتقرير المالي المعتمدة في المملكة العربية السعودية (SOCPA)، "
+               "محسوبة لحظياً من الدفتر العام (القيود اليدوية + الترحيل الآلي لكل المستندات). "
+               "المقارنة: الفترة المماثلة من السنة السابقة، وللمركز المالي نهاية اليوم السابق لبداية الفترة.")
+    d1, d2 = date_range("ifrs", start=date(date.today().year, 1, 1))
+    if d1 > d2:
+        return
+    ok, fs = run_safe(F.ifrs_statements, d1, d2)
+    if not ok:
+        return
+    ch = fs["checks"]
+    _fs_overview(fs)
+    tabs = st.tabs([FS_TABS[k] for k, *_ in F.STATEMENTS])
+    pa, pb = fs["prior"]
+    with tabs[0]:
+        _fs_head("sfp", _fs_badge(ch["balanced"], "متوازنة ✓ الأصول = حقوق الملكية + المطلوبات",
+                                  "غير متوازنة ⚠ راجع حالة الترحيل ومطابقة الدفتر العام"))
+        _fs_table(fs["sfp"], f"في {d2}", f"في {fs['prior_position']}")
+        with st.expander("👁️ حسابات بنود المركز المالي (انقر العين لكشف الحساب)"):
+            _fs_accounts(fs, "sfp", "0000-01-01", d2)
+        _fs_export(fs, "sfp", d1, d2)
+    with tabs[1]:
+        _fs_head("pl", _fs_badge(True, "العرض حسب الوظيفة (IAS 1.103)", ""))
+        _fs_table(fs["pl"], f"من {d1} إلى {d2}", f"من {pa} إلى {pb}")
+        with st.expander("👁️ حسابات بنود الربح أو الخسارة (انقر العين لكشف الحساب)"):
+            _fs_accounts(fs, "pl", d1, d2)
+        _fs_export(fs, "pl", d1, d2)
+    with tabs[2]:
+        _fs_head("cf", _fs_badge(ch["cash_reconciled"], "مطابقة ✓ صافي التغير = حركة حسابات النقدية في الدفتر",
+                                 "غير مطابقة ⚠ راجع تصنيف الحسابات"))
+        _fs_table(fs["cf"], f"من {d1} إلى {d2}")
+        st.caption("الطريقة غير المباشرة (IAS 7.18b): يبدأ من الربح قبل الزكاة ويُسوّى بالبنود غير النقدية والتغير في "
+                   "رأس المال العامل. النقد وما في حكمه = حسابات فرع النقدية بالصندوق والبنوك في الدليل.")
+        _fs_export(fs, "cf", d1, d2)
+    with tabs[3]:
+        _fs_head("soce", _fs_badge(ch["equity_reconciled"], "مطابقة ✓ رصيد النهاية = حقوق الملكية في المركز المالي",
+                                   "غير مطابقة ⚠"))
+        heads = "".join(f'<th class="v">{html.escape(c)}</th>' for c in fs["soce_cols"])
+        body = []
+        for r in fs["soce"]:
+            body.append(f'<tr class="{r["style"]}"><td>{html.escape(r["label"])}<span class="en">{html.escape(r["en"])}</span>'
+                        f'</td>{"".join(_fs_cell(v) for v in r["vals"])}</tr>')
+        st.markdown(f'<div class="fz-fs-wrap"><table class="fz-fs soce"><thead><tr><th>البيان / Description</th>{heads}'
+                    f'</tr></thead><tbody>{"".join(body)}</tbody></table></div>', unsafe_allow_html=True)
+        st.caption("الأرباح المبقاة في بداية الفترة تشمل أرباح الفترات السابقة غير المقفلة بعد في الدفتر العام.")
+        _fs_export(fs, "soce", d1, d2)
+    with tabs[4]:
+        _fs_head("notes")
+        n1, n2, n3, n4 = st.tabs(["📘 السياسات المحاسبية", "🔢 إيضاحات البنود", "⚖️ ميزان المراجعة", "📜 كشف حساب"])
+        with n1:
+            for i, (title, std_, paras) in enumerate(fs["policies"], 1):
+                items = "".join(f"<li>{html.escape(p)}</li>" for p in paras)
+                st.markdown(f'<div class="fz-policy"><span class="t">{i}. {html.escape(title)}</span>'
+                            f'<span class="s">{html.escape(std_)}</span><ul>{items}</ul></div>', unsafe_allow_html=True)
+        with n2:
+            if not fs["notes"]:
+                st.caption("لا توجد بنود بأرصدة للفترة المختارة.")
+            for nt in fs["notes"]:
+                with st.expander(f"إيضاح {nt['no']}: {nt['title']} — {_fs_num(nt['cur'])} ر.س"):
+                    steps = [{"t": "account", "code": c, "a": "0000-01-01" if nt["stmt"] == "sfp" else d1, "b": d2}
+                             for c, *_ in nt["rows"]]
+                    table(pd.DataFrame(nt["rows"], columns=["رقم الحساب", "اسم الحساب", "الفترة الحالية", "المقارنة"]),
+                          money_cols=["الفترة الحالية", "المقارنة"], height=min(380, 60 + 35 * len(nt["rows"])),
+                          quick_view=steps, qv_key=f"fs_note_{nt['no']}")
+            with st.expander("🗂️ ملحق: تصنيف كل حساب إلى بنود القوائم (للمراجعة)"):
+                table(pd.DataFrame(fs["mapping"], columns=["رقم الحساب", "اسم الحساب", "البند في القوائم المالية"]),
+                      height=380, quick_view=[{"t": "account", "code": c, "a": d1, "b": d2} for c, *_ in fs["mapping"]],
+                      qv_key="fs_mapping")
+                st.caption("التصنيف ببادئة كود الحساب في الدليل (وحقوق الملكية والزكاة بالاسم). لدليل مختلف يمكن تعديل "
+                           f"البادئات من الإعداد «{F.IFRS_MAP_SETTING}».")
+            _fs_export(fs, "notes", d1, d2)
+        with n3:
+            ok, rep = run_safe(F.run_report, "gl_tb", dict(d_from=d1, d_to=d2))
+            if ok:
+                render_report(rep, f"ifrs_tb_{d1}_{d2}")
+        with n4:
+            with F.db() as conn:
+                accs = conn.execute("SELECT account_code, account_name FROM chart_of_accounts ORDER BY account_code").fetchall()
+            names = dict(accs)
+            code = st.selectbox("الحساب", list(names), index=None, format_func=lambda c: f"{c} - {names[c]}",
+                                key="ifrs_stmt_acc", placeholder="اختر حساباً لعرض كشفه من الدفتر العام")
+            if code:
+                _account_statement_view(code, d1, d2, f"ifrs_{code}")
+
+
+def _account_statement_view(code, d1, d2, key):
+    """كشف حساب من الدفتر العام (يشمل فروع الحساب التجميعي) مع التصدير."""
+    ok, s = run_safe(F.gl_account_statement, code, d1, d2)
+    if not ok:
+        return
+    m = st.columns(4)
+    m[0].metric("رصيد أول المدة", _fs_num(s["opening"]))
+    m[1].metric("حركة مدين", money(s["debit"]))
+    m[2].metric("حركة دائن", money(s["credit"]))
+    m[3].metric("رصيد آخر المدة", _fs_num(s["closing"]))
+    cols = ["التاريخ", "المرجع", "المصدر", "الحساب", "البيان", "مدين", "دائن", "الرصيد"]
+    table(pd.DataFrame(s["rows"], columns=cols), money_cols=["مدين", "دائن", "الرصيد"], height=min(460, 60 + 35 * len(s["rows"])))
+    rep = F.Report(f"كشف حساب {s['code']} - {s['name']}", [(c, "m" if c in ("مدين", "دائن", "الرصيد") else "t") for c in cols],
+                   s["rows"], ("الإجمالي", "", "", "", "", s["debit"], s["credit"], s["closing"]),
+                   [f"رصيد أول المدة: {_fs_num(s['opening'])}"], f"من {d1} إلى {d2}")
+    c1, c2 = st.columns(2)
+    with c1:
+        download_on_demand("Excel", f"acx_{key}_{d1}_{d2}", F.export_report_xlsx, ".xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"account_{code}.xlsx", rep)
+    with c2:
+        download_on_demand("PDF", f"acp_{key}_{d1}_{d2}", F.build_report_pdf, ".pdf", "application/pdf",
+                           f"account_{code}.pdf", rep)
+
+
+# ============================================================
 # 🧭 التخطيط المالي: التدفق النقدي، الموازنة، العمولات، الائتمان
 # ============================================================
 def page_planning():
@@ -3487,6 +3714,8 @@ def _step_label(step):
             return f"{'العميل' if step['role'] == 'customer' else 'المورد'} {step['code']}"
         if t == "item":
             return f"صنف {step['code']}"
+        if t == "account":
+            return f"حساب {step['code']}"
     except Exception:  # noqa: BLE001
         pass
     return "تفاصيل"
@@ -3505,6 +3734,8 @@ def _step_allowed(step):
         return can("customers" if step["role"] == "customer" else "suppliers") or can_fin(step["role"])
     if t == "item":
         return can("inventory")
+    if t == "account":
+        return can("ledger")
     return False
 
 
@@ -3931,7 +4162,18 @@ def _qv_item(step):
                            f"الرصيد في نهاية الفترة: {final:,.3f}")
 
 
-QV_RENDER = {"journal": _qv_journal, "order": _qv_order, "deliver": _qv_deliver, "ful": _qv_ful, "review": _qv_review,
+def _qv_account(step):
+    """👁️ كشف حساب من الدفتر العام داخل النافذة (من بنود القوائم المالية وإيضاحاتها)."""
+    code, a, b = step["code"], step.get("a") or "0000-01-01", step.get("b") or date.today().isoformat()
+    with F.db() as conn:
+        r = conn.execute("SELECT account_name, account_type FROM chart_of_accounts WHERE account_code=?", (code,)).fetchone()
+    name, typ = (r or (code, ""))
+    _qv_head(f"حساب {code} — {name}", f"كشف حساب من الدفتر العام • من {a if a != '0000-01-01' else 'البداية'} إلى {b}",
+             [(typ, "info")])
+    _account_statement_view(code, a, b, f"qv_{code}")
+
+
+QV_RENDER = {"account": _qv_account, "journal": _qv_journal, "order": _qv_order, "deliver": _qv_deliver, "ful": _qv_ful, "review": _qv_review,
              "invoice": _qv_invoice, "partner": _qv_partner, "item": _qv_item}
 
 
@@ -4007,15 +4249,17 @@ PAGES = [
     ("reports", "📊 التقارير", page_reports),
     ("journal", "📓 القيود اليومية", page_journal),
     ("ledger", "📚 الدفتر العام والقوائم المالية", page_ledger),
+    ("ifrs", "📑 القوائم المالية (IFRS)", page_ifrs),
     ("planning", "🧭 التخطيط المالي والائتمان", page_planning),
     ("coa", "🗂️ دليل الحسابات", page_coa),
     ("company", "⚙️ الإعدادات", page_settings),
     ("users", "👤 المستخدمون والصلاحيات", page_users),
     ("audit", "🛡️ سجل التدقيق والرقابة", page_audit),
 ]
+PAGE_PERM = {"ifrs": "ledger"}   # صفحات تستخدم صلاحية صفحة أخرى (القوائم المالية = صلاحية الدفتر العام)
 NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخزون", ["import", "customers", "suppliers", "reps", "inventory"]),
               ("العمليات", ["sales", "purchase", "cash"]),
-              ("الحسابات", ["statement", "discounts", "income", "reports", "journal", "ledger", "coa"]),
+              ("الحسابات", ["statement", "discounts", "income", "reports", "journal", "ledger", "ifrs", "coa"]),
               ("التخطيط", ["planning"]),
               ("الإدارة", ["company", "users", "audit"])]
 
@@ -4036,7 +4280,7 @@ def main():
     st.session_state["_tbl_seq"] = 0   # مفاتيح حاويات الجداول ثابتة بين التحديثات
     keep_state_alive()                 # الفلاتر والطرف وبيانات السند لا تضيع عند التنقل بين الشاشات
     F.set_current_user(u["username"], "web", u)   # اسم المستخدم في سجل التدقيق لكل عملية في هذه الجلسة
-    allowed = {k: (t, fn) for k, t, fn in PAGES if can(k)}
+    allowed = {k: (t, fn) for k, t, fn in PAGES if can(PAGE_PERM.get(k, k))}
     current = st.session_state.get("nav")
     if current not in allowed:
         current = next(iter(allowed), None)
@@ -4061,7 +4305,7 @@ def main():
         if st.button("🚪 تسجيل الخروج", width="stretch", key="logout_btn"):
             st.session_state.clear()
             st.rerun()
-        st.caption(f"© {F.BRAND_FULL}")
+        st.caption(f"© {F.BRAND_FULL} • {UI_VERSION}")
     if current:
         allowed[current][1]()
     if _chain().get("open"):      # المعاينة السريعة تبقى مفتوحة عبر التحديثات حتى يغلقها المستخدم

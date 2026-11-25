@@ -7,7 +7,7 @@ textColor = "#0f172a"
 
 [server]
 maxUploadSize = 50
-runOnSave = false
+runOnSave = true
 
 [browser]
 gatherUsageStats = false

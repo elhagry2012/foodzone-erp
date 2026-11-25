@@ -11,7 +11,7 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 
 APP = os.path.join(ROOT, "streamlit_app.py")
 PAGES = ["dashboard", "customers", "suppliers", "reps", "import", "inventory", "sales", "purchase", "statement",
-         "discounts", "income", "reports", "journal", "ledger", "planning", "coa", "company", "users", "audit", "cash"]
+         "discounts", "income", "reports", "journal", "ledger", "ifrs", "planning", "coa", "company", "users", "audit", "cash"]
 
 
 @pytest.fixture

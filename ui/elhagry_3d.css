@@ -1,0 +1,396 @@
+/* ==========================================================================
+   نظام الحاجري المالي — طبقة التصميم ثلاثي الأبعاد (الإصدار 2)
+   تُحمَّل بعد التنسيق الأساسي في streamlit_app.py فتتقدّم عليه. ملف مستقل: أي تعديل هنا يظهر بعد
+   حفظ الملف وتحديث الصفحة (Rerun) دون لمس كود البرنامج.
+   الأقسام: 1) المتغيرات  2) البطاقات والأقسام  3) الأزرار  4) الفلاتر والحقول (Slices)
+            5) التبويبات والمحددات  6) العناوين والجداول  7) القوائم المالية IFRS  8) الشاشات الصغيرة
+   ========================================================================== */
+
+/* ---------- 1) المتغيرات */
+:root {
+  --e3-navy: #0b1e3f;
+  --e3-navy-2: #13306b;
+  --e3-royal: #1e40af;
+  --e3-royal-2: #2f5fd0;
+  --e3-gold: #e2b85c;
+  --e3-gold-lt: #f3d78b;
+  --e3-ink: #0b1324;
+  --e3-ink-2: #1f2a44;
+  --e3-muted: #51607a;
+  --e3-edge: #b8c4da;          /* الحافة السفلية للأزرار والبطاقات (سُمك ثلاثي الأبعاد) */
+  --e3-edge-dk: #8d9dbd;
+  --e3-card: linear-gradient(160deg, #ffffff 0%, #f6f8fc 55%, #edf1f8 100%);
+  --e3-raise:
+    0 1px 0 rgba(255,255,255,.95) inset,
+    0 -2px 0 rgba(15,23,42,.05) inset,
+    0 1px 2px rgba(15,23,42,.08),
+    0 4px 8px -2px rgba(15,23,42,.10),
+    0 14px 24px -10px rgba(15,23,42,.22),
+    0 30px 48px -24px rgba(11,30,63,.38);
+  --e3-raise-hi:
+    0 1px 0 rgba(255,255,255,.95) inset,
+    0 -2px 0 rgba(15,23,42,.05) inset,
+    0 2px 4px rgba(15,23,42,.10),
+    0 10px 18px -6px rgba(15,23,42,.18),
+    0 26px 42px -14px rgba(11,30,63,.36),
+    0 52px 72px -36px rgba(11,30,63,.50);
+  --e3-well: inset 0 2px 5px rgba(15,23,42,.10), inset 0 1px 1px rgba(15,23,42,.06), 0 1px 0 rgba(255,255,255,.9);
+  --e3-primary: linear-gradient(180deg, #3a6be0 0%, #1e40af 52%, #142f86 100%);
+  --e3-ease: cubic-bezier(.2,.8,.2,1);
+  --e3-font-head: 'Cairo', 'IBM Plex Sans Arabic', 'Segoe UI', Tahoma, sans-serif;
+}
+
+/* ---------- 2) البطاقات والأقسام: عمق حقيقي متعدد الطبقات + رفع سلس عند التمرير */
+[data-testid="stMain"] [data-testid="stMetric"],
+[data-testid="stMain"] [data-testid="stForm"],
+[data-testid="stMain"] [data-testid="stExpander"],
+[data-testid="stMain"] .fz-card,
+[data-testid="stMain"] .fz-step,
+[data-testid="stMain"] .fz-fact {
+  background: var(--e3-card) !important;
+  border: 1px solid rgba(148,163,184,.55) !important;
+  border-top-color: rgba(255,255,255,.95) !important;
+  border-bottom: 3px solid var(--e3-edge) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--e3-raise) !important;
+  transition: transform .28s var(--e3-ease), box-shadow .28s var(--e3-ease), border-color .2s ease !important;
+  will-change: transform;
+}
+[data-testid="stMain"] [data-testid="stMetric"]:hover,
+[data-testid="stMain"] .fz-card:hover,
+[data-testid="stMain"] .fz-step:hover,
+[data-testid="stMain"] [data-testid="stExpander"]:hover {
+  transform: perspective(900px) translateY(-6px) rotateX(2deg);
+  box-shadow: var(--e3-raise-hi) !important;
+  border-bottom-color: var(--e3-gold) !important;
+}
+[data-testid="stMain"] [data-testid="stForm"] { padding: 22px 24px !important; }
+[data-testid="stMain"] [data-testid="stMetric"] { padding: 16px 20px 14px !important; }
+[data-testid="stMain"] [data-testid="stMetric"]::before { height: 5px !important; }
+[data-testid="stMetricLabel"] p { font-weight: 700 !important; color: var(--e3-muted) !important; font-size: .9rem !important; }
+[data-testid="stMetricValue"] { font-weight: 800 !important; color: var(--e3-ink) !important; font-size: 1.55rem !important; }
+[data-testid="stMain"] [data-testid="stExpander"] summary {
+  font-family: var(--e3-font-head); font-weight: 800 !important; color: var(--e3-navy);
+  background: linear-gradient(180deg, #ffffff 0%, #f1f5fb 100%); border-radius: 18px;
+}
+[data-testid="stMain"] [data-testid="stExpander"] summary:hover { color: var(--e3-royal); }
+[data-testid="stMain"] [data-testid="stDataFrame"] {
+  border-radius: 18px !important; border: 1px solid rgba(148,163,184,.55) !important;
+  border-bottom: 3px solid var(--e3-edge) !important; box-shadow: var(--e3-raise) !important;
+}
+[data-testid="stMain"] .fz-header {
+  border-bottom: 4px solid #071431 !important;
+  box-shadow: 0 1px 0 rgba(255,255,255,.3) inset, 0 -3px 0 rgba(0,0,0,.2) inset, 0 14px 22px -10px rgba(11,30,63,.55),
+              0 34px 56px -26px rgba(11,30,63,.8) !important;
+}
+
+/* ---------- 3) الأزرار: أزرار بارزة بحافة سفلية سميكة، خط عريض، وضغطة حقيقية */
+[data-testid="stMain"] button[data-testid="stBaseButton-secondary"],
+[data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"],
+[role="dialog"] button[data-testid="stBaseButton-secondary"] {
+  font-family: var(--e3-font-head) !important;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f4fa 60%, #e6ebf5 100%) !important;
+  color: var(--e3-navy) !important;
+  border: 1.5px solid var(--e3-edge) !important;
+  border-bottom: 4px solid var(--e3-edge-dk) !important;
+  border-radius: 14px !important;
+  min-height: 46px !important;
+  padding: 6px 18px !important;
+  box-shadow: 0 1px 0 #fff inset, 0 3px 6px -2px rgba(15,23,42,.14), 0 12px 20px -12px rgba(11,30,63,.45) !important;
+  transition: transform .16s var(--e3-ease), box-shadow .16s var(--e3-ease), border-color .16s ease, background .16s ease !important;
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton-secondary"] p,
+[role="dialog"] button[data-testid="stBaseButton-secondary"] p {
+  font-weight: 800 !important; font-size: .98rem !important; color: var(--e3-navy) !important; text-shadow: 0 1px 0 #fff;
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton-secondary"]:hover,
+[role="dialog"] button[data-testid="stBaseButton-secondary"]:hover {
+  transform: translateY(-3px);
+  border-color: var(--e3-gold) !important;
+  border-bottom-color: #b88f35 !important;
+  background: linear-gradient(180deg, #ffffff 0%, #fdf8ea 100%) !important;
+  box-shadow: 0 1px 0 #fff inset, 0 0 0 3px rgba(226,184,92,.22), 0 18px 28px -14px rgba(11,30,63,.55) !important;
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton-secondary"]:active,
+[role="dialog"] button[data-testid="stBaseButton-secondary"]:active {
+  transform: translateY(2px); border-bottom-width: 2px !important;
+  box-shadow: 0 1px 2px rgba(15,23,42,.2) inset !important;
+}
+[data-testid="stMain"] button[data-testid="stBaseButton-primary"],
+[data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"],
+[role="dialog"] button[data-testid="stBaseButton-primary"],
+.stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"] {
+  font-family: var(--e3-font-head) !important;
+  background: var(--e3-primary) !important;
+  color: #fff !important;
+  border: 1.5px solid #0f2a73 !important;
+  border-bottom: 4px solid #071431 !important;
+  border-radius: 14px !important;
+  min-height: 48px !important;
+  padding: 6px 20px !important;
+  box-shadow: 0 1px 0 rgba(255,255,255,.4) inset, 0 0 0 1px rgba(243,215,139,.25) inset,
+              0 6px 12px -4px rgba(11,30,63,.5), 0 18px 30px -14px rgba(30,64,175,.75) !important;
+  transition: transform .16s var(--e3-ease), box-shadow .16s var(--e3-ease), filter .16s ease !important;
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton-primary"] p,
+[role="dialog"] button[data-testid="stBaseButton-primary"] p,
+.stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"] p {
+  color: #fff !important; font-weight: 800 !important; font-size: 1rem !important; text-shadow: 0 1px 1px rgba(0,0,0,.35);
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton-primary"]:hover,
+[role="dialog"] button[data-testid="stBaseButton-primary"]:hover,
+.stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+  transform: translateY(-3px); filter: brightness(1.08) saturate(1.05);
+  box-shadow: 0 1px 0 rgba(255,255,255,.4) inset, 0 0 0 3px rgba(226,184,92,.45),
+              0 22px 34px -14px rgba(30,64,175,.85) !important;
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton-primary"]:active,
+[role="dialog"] button[data-testid="stBaseButton-primary"]:active {
+  transform: translateY(2px); border-bottom-width: 2px !important; filter: brightness(.96);
+}
+[data-testid="stMain"] button[data-testid^="stBaseButton"]:disabled {
+  opacity: .5 !important; transform: none !important; filter: grayscale(.4);
+}
+[data-testid="stMain"] button[data-testid="stBaseButton-tertiary"] p { font-weight: 800 !important; }
+/* أزرار الشريط الجانبي: حافة ذهبية خفيفة وضغطة */
+[data-testid="stSidebar"] [class*="st-key-nav_btn_"] button p { font-weight: 700 !important; font-size: .95rem !important; }
+[data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] {
+  border-bottom: 3px solid #071431 !important;
+  box-shadow: 0 1px 0 rgba(255,255,255,.3) inset, 0 0 0 1px rgba(243,215,139,.4) inset, 0 12px 22px -10px rgba(0,0,0,.8) !important;
+}
+
+/* ---------- 4) الفلاتر والحقول (Slices): أحواض غائرة مريحة للعين وعناوين عريضة بعلامة ذهبية */
+[data-testid="stMain"] [data-testid="stWidgetLabel"] p,
+[role="dialog"] [data-testid="stWidgetLabel"] p {
+  font-family: var(--e3-font-head); font-weight: 800 !important; color: var(--e3-navy) !important; font-size: .93rem !important;
+}
+[data-testid="stMain"] [data-testid="stWidgetLabel"] p::before {
+  content: ""; display: inline-block; width: 4px; height: 14px; border-radius: 4px; margin-left: 7px; vertical-align: -1px;
+  background: linear-gradient(180deg, var(--e3-gold-lt), var(--e3-gold));
+}
+[data-testid="stMain"] [data-testid="stCheckbox"] [data-testid="stWidgetLabel"] p::before,
+[data-testid="stMain"] [data-testid="stToggle"] [data-testid="stWidgetLabel"] p::before { display: none; }
+[data-testid="stMain"] [data-testid="stTextInputRootElement"],
+[data-testid="stMain"] [data-testid="stNumberInputContainer"],
+[data-testid="stMain"] [data-testid="stDateInputField"],
+[data-testid="stMain"] [data-testid="stSelectbox"] [role="group"],
+[data-testid="stMain"] [data-testid="stMultiSelect"] [role="group"],
+[data-testid="stMain"] [data-testid="stTextArea"] textarea,
+[role="dialog"] [data-testid="stTextInputRootElement"],
+[role="dialog"] [data-testid="stNumberInputContainer"],
+[role="dialog"] [data-testid="stSelectbox"] [role="group"] {
+  background: linear-gradient(180deg, #eef2f8 0%, #ffffff 70%) !important;
+  border: 1.5px solid #bfcbe0 !important;
+  border-radius: 14px !important;
+  min-height: 46px;
+  box-shadow: var(--e3-well) !important;
+  transition: border-color .16s ease, box-shadow .16s ease, background .16s ease !important;
+}
+[data-testid="stMain"] [data-testid="stSelectbox"] input,
+[data-testid="stMain"] [data-testid="stTextInputRootElement"] input,
+[data-testid="stMain"] [data-testid="stDateInputField"] input,
+[data-testid="stMain"] [data-testid="stNumberInputContainer"] input {
+  font-weight: 700 !important; color: var(--e3-ink) !important; font-size: .97rem !important;
+}
+[data-testid="stMain"] [data-testid="stTextInputRootElement"]:hover,
+[data-testid="stMain"] [data-testid="stSelectbox"] [role="group"]:hover,
+[data-testid="stMain"] [data-testid="stDateInputField"]:hover,
+[data-testid="stMain"] [data-testid="stMultiSelect"] [role="group"]:hover {
+  border-color: #8fa4c8 !important;
+}
+[data-testid="stMain"] [data-testid="stTextInputRootElement"]:focus-within,
+[data-testid="stMain"] [data-testid="stNumberInputContainer"]:focus-within,
+[data-testid="stMain"] [data-testid="stDateInputField"]:focus-within,
+[data-testid="stMain"] [data-testid="stSelectbox"] [role="group"]:focus-within,
+[data-testid="stMain"] [data-testid="stMultiSelect"] [role="group"]:focus-within {
+  border-color: var(--e3-gold) !important; background: #fff !important;
+  box-shadow: 0 0 0 4px rgba(226,184,92,.28), inset 0 1px 2px rgba(15,23,42,.06) !important;
+}
+/* شرائح الاختيار المتعدد داخل الفلتر */
+[data-testid="stMain"] [data-testid="stMultiSelect"] span[data-baseweb="tag"],
+[data-testid="stMain"] [data-testid="stMultiSelect"] [role="group"] span[class*="Tag"] {
+  background: var(--e3-primary) !important; color: #fff !important; font-weight: 700; border-radius: 10px !important;
+  box-shadow: 0 3px 6px -2px rgba(11,30,63,.5);
+}
+
+/* ---------- 5) التبويبات والمحددات: حوض غائر وتبويب نشط بارز */
+[data-testid="stMain"] [data-testid="stTabs"] [role="tablist"],
+[role="dialog"] [data-testid="stTabs"] [role="tablist"] {
+  gap: 8px !important; padding: 8px !important; border-radius: 18px !important;
+  background: linear-gradient(180deg, #e3e9f3 0%, #eef2f8 100%) !important;
+  border: 1px solid #ccd6e6 !important;
+  box-shadow: inset 0 3px 6px rgba(15,23,42,.10), inset 0 1px 1px rgba(15,23,42,.08), 0 1px 0 #fff !important;
+}
+[data-testid="stMain"] [data-testid="stTab"],
+[role="dialog"] [data-testid="stTab"] {
+  border-radius: 13px !important; padding: 9px 18px !important;
+  background: linear-gradient(180deg, #ffffff 0%, #f3f6fb 100%) !important;
+  border: 1px solid #d3dceb !important; border-bottom: 3px solid #c3cee2 !important;
+  box-shadow: 0 4px 8px -4px rgba(15,23,42,.2) !important;
+  transition: transform .16s var(--e3-ease), box-shadow .16s var(--e3-ease) !important;
+}
+[data-testid="stMain"] [data-testid="stTab"] p, [role="dialog"] [data-testid="stTab"] p {
+  font-family: var(--e3-font-head); font-weight: 800 !important; color: var(--e3-ink-2) !important; font-size: .95rem !important;
+}
+[data-testid="stMain"] [data-testid="stTab"]:hover, [role="dialog"] [data-testid="stTab"]:hover {
+  transform: translateY(-2px); box-shadow: 0 10px 16px -8px rgba(11,30,63,.4) !important;
+}
+[data-testid="stMain"] [data-testid="stTab"][aria-selected="true"],
+[role="dialog"] [data-testid="stTab"][aria-selected="true"] {
+  background: var(--e3-primary) !important; border-color: #0f2a73 !important; border-bottom: 3px solid var(--e3-gold) !important;
+  box-shadow: 0 1px 0 rgba(255,255,255,.35) inset, 0 12px 20px -10px rgba(30,64,175,.85) !important;
+  transform: translateY(-2px);
+}
+[data-testid="stMain"] [data-testid="stTab"][aria-selected="true"] p,
+[role="dialog"] [data-testid="stTab"][aria-selected="true"] p { color: #fff !important; text-shadow: 0 1px 1px rgba(0,0,0,.3); }
+[data-testid="stMain"] [data-baseweb="tab-highlight"], [data-testid="stMain"] [data-baseweb="tab-border"] { display: none !important; }
+/* المحدد المجزأ والحبوب (segmented control / pills) */
+[data-testid="stMain"] [data-testid="stButtonGroup"] button {
+  font-family: var(--e3-font-head) !important; border-radius: 12px !important; min-height: 42px;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f4fa 100%) !important;
+  border: 1.5px solid var(--e3-edge) !important; border-bottom: 3px solid var(--e3-edge-dk) !important;
+}
+[data-testid="stMain"] [data-testid="stButtonGroup"] button p { font-weight: 800 !important; color: var(--e3-navy) !important; }
+[data-testid="stMain"] [data-testid="stButtonGroup"] button[aria-pressed="true"],
+[data-testid="stMain"] [data-testid="stButtonGroup"] button[aria-checked="true"],
+[data-testid="stMain"] [data-testid="stButtonGroup"] button[kind*="Active"] {
+  background: var(--e3-primary) !important; border-color: #0f2a73 !important; border-bottom-color: var(--e3-gold) !important;
+}
+[data-testid="stMain"] [data-testid="stButtonGroup"] button[aria-pressed="true"] p,
+[data-testid="stMain"] [data-testid="stButtonGroup"] button[aria-checked="true"] p,
+[data-testid="stMain"] [data-testid="stButtonGroup"] button[kind*="Active"] p { color: #fff !important; }
+/* محدد الأقسام (راديو كحبوب) */
+[data-testid="stMain"] [data-testid="stRadioOption"] {
+  border: 1.5px solid var(--e3-edge) !important; border-bottom: 3px solid var(--e3-edge-dk) !important;
+  border-radius: 13px !important; background: linear-gradient(180deg, #ffffff 0%, #f1f4fa 100%) !important;
+}
+[data-testid="stMain"] [data-testid="stRadioOption"] p { font-weight: 800 !important; color: var(--e3-navy); }
+[data-testid="stMain"] [data-testid="stRadioOption"]:has(input:checked) {
+  background: var(--e3-primary) !important; border-color: #0f2a73 !important; border-bottom-color: var(--e3-gold) !important;
+}
+
+/* ---------- 6) العناوين والجداول */
+[data-testid="stMain"] h3 {
+  font-family: var(--e3-font-head); font-weight: 800 !important; color: var(--e3-navy) !important;
+  padding-bottom: 6px; margin-bottom: 8px;
+  background: linear-gradient(270deg, var(--e3-gold) 0, var(--e3-gold) 72px, rgba(226,184,92,0) 260px) bottom right / 100% 3px no-repeat;
+}
+[data-testid="stMain"] .fz-income {
+  border-bottom: 4px solid var(--e3-edge) !important; box-shadow: var(--e3-raise) !important; border-radius: 20px !important;
+}
+
+/* ---------- 7) القوائم المالية الخمس (IFRS / IAS) */
+.fz-fs-grid {
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin: 4px 0 18px; align-items: stretch;
+}
+@media (max-width: 1180px) { .fz-fs-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.fz-fs-card {
+  position: relative; overflow: hidden; border-radius: 22px; padding: 16px 16px 14px; direction: rtl;
+  background: var(--e3-card); border: 1px solid rgba(148,163,184,.55); border-top-color: #fff;
+  border-bottom: 4px solid var(--e3-edge); box-shadow: var(--e3-raise);
+  transition: transform .3s var(--e3-ease), box-shadow .3s var(--e3-ease), border-color .2s ease;
+  display: flex; flex-direction: column; align-items: flex-start;
+}
+.fz-fs-card > div { width: 100%; }
+.fz-fs-card::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 6px;
+  background: linear-gradient(90deg, var(--e3-navy) 0%, var(--e3-royal) 55%, var(--e3-gold) 100%);
+}
+.fz-fs-card:hover {
+  transform: perspective(900px) translateY(-8px) rotateX(3deg); box-shadow: var(--e3-raise-hi); border-bottom-color: var(--e3-gold);
+}
+.fz-fs-card .ic { font-size: 1.6rem; line-height: 1; filter: drop-shadow(0 4px 6px rgba(11,30,63,.25)); }
+.fz-fs-card .ar { font-family: var(--e3-font-head); font-weight: 800; color: var(--e3-navy); font-size: 1.02rem; margin-top: 8px; line-height: 1.35; }
+.fz-fs-card .en { font-family: 'Inter', sans-serif; font-weight: 700; color: var(--e3-royal); font-size: .78rem; direction: ltr; text-align: right; margin-top: 3px; }
+.fz-fs-card .std {
+  display: inline-block; margin-top: 8px; padding: 3px 10px; border-radius: 999px; font-family: 'Inter', sans-serif;
+  font-weight: 800; font-size: .72rem; color: #3b2a05; background: linear-gradient(135deg, #f8e3ae 0%, #e2b85c 100%);
+  box-shadow: 0 3px 6px -2px rgba(154,116,40,.6), 0 1px 0 rgba(255,255,255,.6) inset; direction: ltr;
+}
+.fz-fs-card .desc { color: var(--e3-muted); font-size: .76rem; margin: 8px 0 10px; line-height: 1.55; }
+.fz-fs-card .kpi { margin-top: auto; padding-top: 8px; border-top: 1px dashed #cfd8e6; display: flex; justify-content: space-between; gap: 6px; }
+.fz-fs-card .kpi .k { color: var(--e3-muted); font-size: .76rem; font-weight: 700; }
+.fz-fs-card .kpi .v { font-family: 'Inter', sans-serif; font-weight: 800; color: var(--e3-ink); direction: ltr; font-variant-numeric: tabular-nums; }
+.fz-fs-card .kpi .v.ok { color: #15803d; } .fz-fs-card .kpi .v.bad { color: #b91c1c; }
+
+.fz-fs-head {
+  position: relative; overflow: hidden; border-radius: 22px; padding: 16px 22px; margin: 6px 0 14px; color: #fff; direction: rtl;
+  background: linear-gradient(120deg, #081530 0%, var(--e3-navy) 40%, var(--e3-royal) 85%, var(--e3-royal-2) 100%);
+  border: 1px solid rgba(243,215,139,.3); border-bottom: 4px solid #071431;
+  box-shadow: 0 1px 0 rgba(255,255,255,.25) inset, 0 16px 28px -14px rgba(11,30,63,.8);
+}
+.fz-fs-head::after {
+  content: ""; position: absolute; width: 220px; height: 220px; left: -70px; top: -120px; border-radius: 50%;
+  background: rgba(243,215,139,.14);
+}
+.fz-fs-head .ar { font-family: var(--e3-font-head); font-weight: 800; font-size: 1.35rem; }
+.fz-fs-head .en { font-family: 'Inter', sans-serif; font-weight: 700; color: var(--e3-gold-lt); letter-spacing: .3px; margin-top: 2px; }
+.fz-fs-head .std {
+  display: inline-block; margin-top: 8px; padding: 3px 12px; border-radius: 999px; font-family: 'Inter', sans-serif;
+  font-weight: 800; font-size: .78rem; color: #3b2a05; background: linear-gradient(135deg, #f8e3ae 0%, #e2b85c 100%);
+}
+.fz-fs-head .desc { margin-top: 8px; color: #dfe7f5; font-size: .88rem; line-height: 1.6; max-width: 920px; }
+.fz-fs-head .chk { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+.fz-fs-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 20px; margin-bottom: 10px; }
+table.fz-fs {
+  width: 100%; min-width: 640px; border-collapse: separate; border-spacing: 0; direction: rtl; background: #fff;
+  border-radius: 20px; overflow: hidden; border: 1px solid rgba(148,163,184,.55); border-bottom: 4px solid var(--e3-edge);
+  box-shadow: var(--e3-raise); font-size: .95rem;
+}
+table.fz-fs th {
+  background: linear-gradient(180deg, #13306b 0%, #0b1e3f 100%); color: #fff; font-family: var(--e3-font-head);
+  font-weight: 800; padding: 10px 14px; text-align: right; border-bottom: 3px solid var(--e3-gold); white-space: nowrap;
+}
+table.fz-fs th.v, table.fz-fs td.v { text-align: left; direction: ltr; }
+table.fz-fs td { padding: 8px 14px; border-bottom: 1px solid #e7ecf4; vertical-align: top; }
+table.fz-fs td .en { display: block; color: #7a879c; font-family: 'Inter', sans-serif; font-size: .74rem; font-weight: 600; direction: ltr; text-align: right; }
+table.fz-fs td.v { font-family: 'Inter', sans-serif; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--e3-ink); }
+table.fz-fs td.v.neg { color: #b91c1c; }
+table.fz-fs td.n { text-align: center; width: 64px; }
+table.fz-fs td.n span {
+  display: inline-block; min-width: 26px; padding: 1px 7px; border-radius: 999px; font-weight: 800; font-size: .78rem;
+  background: #eef3ff; color: var(--e3-royal); border: 1px solid #c7d5f0;
+}
+table.fz-fs tr:hover td { background: #f5f8ff; }
+table.fz-fs tr.head td {
+  font-family: var(--e3-font-head); font-weight: 800; color: #fff; font-size: 1rem;
+  background: linear-gradient(90deg, var(--e3-royal) 0%, var(--e3-navy) 100%);
+}
+table.fz-fs tr.head td .en { color: var(--e3-gold-lt); }
+table.fz-fs tr.subhead td { font-family: var(--e3-font-head); font-weight: 800; color: var(--e3-royal); background: #f3f6fc; }
+table.fz-fs tr.item td:first-child { padding-right: 28px; }
+table.fz-fs tr.sub td { font-weight: 800; background: linear-gradient(90deg, #eef3ff, #fbf6e9); color: var(--e3-navy); border-top: 1.5px solid #c9d4e8; }
+table.fz-fs tr.grand td {
+  font-family: var(--e3-font-head); font-weight: 800; font-size: 1.02rem; color: var(--e3-navy);
+  background: linear-gradient(90deg, #fdf3d6 0%, #f8e3ae 100%); border-top: 2px solid var(--e3-gold); border-bottom: 3px double var(--e3-gold);
+}
+table.fz-fs.soce td.v { min-width: 110px; }
+
+.fz-policy {
+  border-radius: 18px; padding: 14px 18px; margin-bottom: 12px; background: var(--e3-card);
+  border: 1px solid rgba(148,163,184,.55); border-bottom: 3px solid var(--e3-edge); box-shadow: var(--e3-raise);
+  border-right: 5px solid var(--e3-gold);
+}
+.fz-policy .t { font-family: var(--e3-font-head); font-weight: 800; color: var(--e3-navy); font-size: 1.02rem; }
+.fz-policy .s {
+  display: inline-block; margin-right: 8px; padding: 1px 10px; border-radius: 999px; font-family: 'Inter', sans-serif;
+  font-weight: 800; font-size: .72rem; color: #3b2a05; background: linear-gradient(135deg, #f8e3ae 0%, #e2b85c 100%); direction: ltr;
+}
+.fz-policy ul { margin: 8px 0 0; padding-right: 18px; }
+.fz-policy li { color: var(--e3-ink-2); line-height: 1.75; }
+
+/* ---------- 8) الشاشات الصغيرة: بدون إمالة، ومساحات لمس مريحة */
+@media (max-width: 640px) {
+  [data-testid="stMain"] [data-testid="stMetric"]:hover, [data-testid="stMain"] .fz-card:hover,
+  [data-testid="stMain"] [data-testid="stExpander"]:hover, .fz-fs-card:hover { transform: none; }
+  .fz-fs-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .fz-fs-card { padding: 12px; }
+  .fz-fs-card .desc { display: none; }
+  .fz-fs-head { padding: 12px 14px; }
+  .fz-fs-head .ar { font-size: 1.1rem; }
+  table.fz-fs { font-size: .86rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

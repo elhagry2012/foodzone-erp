@@ -9,6 +9,7 @@ elhagry_core — المحرك المحاسبي لنظام الحاجري الم�
     planning  توقع التدفق النقدي، الموازنة التقديرية مقابل الفعلي، عمولات المناديب
     controls  الأدوار والصلاحيات، مرفقات استلام المخزن، تسوية الدفعات المقدمة، تقرير الفواتير المفتوحة
     hansa_import  مستورد HansaWorld (العملاء، الموردون، حركات وتكلفة الأصناف) + تقرير المطابقة
+    ifrs      القوائم المالية الخمس وفق IFRS / IAS (المركز المالي، الدخل، التدفقات، حقوق الملكية، الإيضاحات)
     audit     سجل التدقيق والرقابة الداخلية (غير قابل للتعديل أو الحذف)
 
 الاستخدام:
@@ -21,6 +22,9 @@ from .ledger import *  # noqa: F401,F403
 from .credit import *  # noqa: F401,F403
 from .planning import *  # noqa: F401,F403
 from .controls import *  # noqa: F401,F403
+from .ifrs import (ifrs_statements, statement_report, ifrs_map, STATEMENTS, STATEMENT_INFO,  # noqa: F401
+                   IFRS_MAP_SETTING)   # القوائم المالية الخمس (IFRS / IAS)
+from . import ifrs  # noqa: F401
 from . import hansa_import  # noqa: F401   (مستورد HansaWorld: جداول الترحيل + تقرير المطابقة)
 from .audit import *  # noqa: F401,F403   (آخر وحدة: مشغلات التدقيق تُنشأ بعد كل الجداول)
 from . import audit, ledger, credit, planning, controls  # noqa: F401
