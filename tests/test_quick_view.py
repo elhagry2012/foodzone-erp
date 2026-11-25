@@ -15,7 +15,7 @@ D = "2026-03-10"
 
 def _at(F, page, chain=None, **state):
     at = st_testing.AppTest.from_file(APP, default_timeout=120)
-    at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["FOODZONE_ADMIN_PASSWORD"])
+    at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
     at.session_state["last_seen"] = time.time()
     at.session_state["nav"] = page
     if chain:
@@ -155,3 +155,59 @@ def test_main_tables_have_eye_column(world):
                         ("inventory", {}), ("customers", {})):
         at = _at(F, page, **state)
         assert any("👁️" in list(df.value.columns) for df in at.dataframe), page
+
+
+def test_journal_cannot_be_reversed_twice(world):
+    """بعد عكس القيد والرجوع إليه: لا يظهر زر العكس مرة ثانية، والمحرك يرفض العكس الثاني."""
+    F = world["F"]
+    with F.db() as conn:
+        accs = [r[0] for r in conn.execute("SELECT account_code FROM chart_of_accounts WHERE COALESCE(is_group,0)=0 "
+                                           "ORDER BY account_code LIMIT 2")]
+    eid, _ = F.save_journal(D, "قيد اختبار", [(accs[0], "أ", 500.0, 0.0, ""), (accs[1], "ب", 0.0, 500.0, "")])
+    at = _at(F, "journal", chain=[{"t": "journal", "id": eid}])
+    next(c for c in at.checkbox if "jv_rev_ok" in (c.key or "")).check().run()
+    _btn(at, "قيد عكسي").click().run()
+    _ok(at)
+    rev_id = _top(at)["id"]
+    _btn(at, "رجوع للخطوة السابقة").click().run()
+    _ok(at)
+    assert _top(at) == {"t": "journal", "id": eid}
+    assert not [c for c in at.checkbox if "jv_rev_ok" in (c.key or "")]
+    assert not [b for b in at.button if (b.label or "") == "↩️ قيد عكسي"]
+    assert any(f"القيد العكسي #{rev_id}" in (b.label or "") for b in at.button)
+    with pytest.raises(F.UserError):
+        F.reverse_journal(eid, D)
+    with F.db() as conn:
+        n = conn.execute("SELECT COUNT(*) FROM journal_entries WHERE description LIKE ?", (f"قيد عكسي للقيد رقم {eid}%",)).fetchone()[0]
+    assert n == 1
+
+
+def test_partner_full_statement_button_navigates(world):
+    """زر «فتح الكشف الكامل» داخل النافذة يغلقها وينتقل لصفحة كشف الحساب على الطرف نفسه."""
+    F, cust, supp = world["F"], world["cust"], world["supp"]
+    buy(F, supp, "ELH-T1", 50, 10)
+    sell(F, cust, "ELH-T1", 5, 20, d=D)
+    at = _at(F, "customers", chain=[{"t": "partner", "role": "customer", "code": cust[0]}])
+    _btn(at, "فتح الكشف الكامل").click().run()
+    _ok(at)
+    assert at.session_state["nav"] == "statement"
+    assert not at.session_state["fz_chain"]["open"]
+    assert at.session_state["stmt_party"] == cust[0]
+
+
+def test_invoice_quick_view_hides_remaining_without_fin_permission(world):
+    F, cust, supp = world["F"], world["cust"], world["supp"]
+    buy(F, supp, "ELH-T1", 50, 10)
+    inv_id = sell(F, cust, "ELH-T1", 5, 20, d=D)[0]
+    at = _at(F, "sales", chain=[{"t": "invoice", "k": "sales", "id": inv_id}])
+    assert any("المتبقي" in (m.value or "") or "مسددة" in (m.value or "") for m in at.markdown) or \
+        any(mt.label == "المتبقي" for mt in at.metric)
+    user = dict(at.session_state["user"])
+    user["is_admin"] = False
+    user["perms"] = {"sales", "sales.invoices", "sales.orders"}   # صفحة المبيعات بصلاحية تفصيلية لا تشمل sales.customer_fin
+    assert not F.user_can_fin(user, "customer")
+    at.session_state["user"] = user
+    at.run()
+    _ok(at)
+    assert not any("المتبقي" in (m.value or "") for m in at.markdown)
+    assert not any(mt.label in ("المتبقي", "المسدد") for mt in at.metric)

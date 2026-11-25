@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-foodzone_core — المحرك المحاسبي لنظام فود زون (بدون أي واجهة).
+elhagry_core — المحرك المحاسبي لنظام الحاجري المالي (بدون أي واجهة).
 
 الوحدات:
     engine    المحرك الأساسي: قاعدة البيانات، الدورة المستندية، المخزون، الشركاء، التقارير، PDF/Excel
@@ -12,7 +12,7 @@ foodzone_core — المحرك المحاسبي لنظام فود زون (بدو
     audit     سجل التدقيق والرقابة الداخلية (غير قابل للتعديل أو الحذف)
 
 الاستخدام:
-    import foodzone_core as F
+    import elhagry_core as F
     F.init_db(); F.run_report("gl_tb", {...})
 """
 from .engine import *  # noqa: F401,F403

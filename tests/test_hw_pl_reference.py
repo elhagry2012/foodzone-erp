@@ -56,7 +56,7 @@ def _write_pl_xlsx(tmp_path):
 
 @pytest.fixture
 def hw(erp, tmp_path):
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     H.run_hansa_import(**_write_hw_files(tmp_path), balance=_write_tb(tmp_path), tb_as_of="2025-09-30")
     return erp, H, tmp_path
 
@@ -102,7 +102,7 @@ def test_cogs_adjusted_to_hansaworld_ledger_per_period(hw):
 
 def test_aggregate_per_period_with_other_income_and_dashboard(hw):
     F, H, tmp = hw
-    from foodzone_core import ledger as L
+    from elhagry_core import ledger as L
     path = tmp / "pl.txt"
     path.write_text(PL_TEXT, encoding="utf-8")
     H.import_pl_reference(str(path))
@@ -144,7 +144,7 @@ def test_aggregate_per_period_with_other_income_and_dashboard(hw):
 def test_no_cogs_adjustment_when_tb_lacks_cogs_accounts(erp, tmp_path):
     """ميزان بلا حسابات تكلفة (مثل ملف الاختبار القديم) ← يبقى الجرد الدوري كما هو."""
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     from test_hansa_alloc_reset import _write_tb as tb_old
     H.run_hansa_import(**_write_hw_files(tmp_path), balance=tb_old(tmp_path), tb_as_of="2025-09-30")
     with F.db() as conn:

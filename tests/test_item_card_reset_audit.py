@@ -27,7 +27,7 @@ def test_item_card_shows_each_system_move_with_ref_and_party(world):
 
 def test_item_card_includes_hansaworld_history_without_double_counting(erp, tmp_path):
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     H.run_hansa_import(**_write_hw_files(tmp_path))
     card = F.item_card("100001", "1900-01-01", "2099-12-31")
     assert card["has_hw"] and card["opening"] == 0
@@ -50,7 +50,7 @@ def test_item_card_includes_hansaworld_history_without_double_counting(erp, tmp_
 
 def test_dashboard_matches_income_figures(erp, tmp_path):
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     H.run_hansa_import(**_write_hw_files(tmp_path), balance=_write_tb(tmp_path), tb_as_of="2025-09-30")
     H.post_tb_expense_aggregate()
     m = F.fetch_dashboard_metrics()
@@ -65,7 +65,7 @@ def test_dashboard_matches_income_figures(erp, tmp_path):
 
 def test_reset_can_clear_audit_log(world):
     F, cust, supp = world["F"], world["cust"], world["supp"]
-    from foodzone_core import audit as A
+    from elhagry_core import audit as A
     buy(F, supp, "ELH-T1", 10, 10)
     sell(F, cust, "ELH-T1", 2, 100)
     res = F.reset_transactions("2026")                      # بدون مسح: السجل يحتفظ بحذف المستندات وحدث التصفير

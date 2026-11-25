@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-واجهة الويب لنظام فود زون | Food Zone ERP (Streamlit) - تعمل محلياً وعلى Streamlit Cloud.
+واجهة الويب لنظام الحاجري المالي | ELHAGRY Financial Systems (Streamlit) - تعمل محلياً وعلى Streamlit Cloud.
 
 التشغيل محلياً:
     pip install -r requirements.txt
     streamlit run streamlit_app.py
 
-تستخدم نفس المحرك المحاسبي (الحزمة foodzone_core) وقاعدة البيانات والصلاحيات التي تستخدمها واجهة سطح المكتب
+تستخدم نفس المحرك المحاسبي (الحزمة elhagry_core) وقاعدة البيانات والصلاحيات التي تستخدمها واجهة سطح المكتب
 (python foodzone_erp.py). التصميم متجاوب بالكامل: موبايل، تابلت، لابتوب.
 """
 import base64
@@ -26,22 +26,24 @@ from PIL import Image
 
 
 def _secrets_to_env():
-    """Streamlit Secrets ← متغيرات البيئة قبل تحميل المحرك (FOODZONE_DB، FOODZONE_ADMIN_USER، كلمات المرور…)."""
+    """Streamlit Secrets ← متغيرات البيئة قبل تحميل المحرك (ELHAGRY_DB، ELHAGRY_ADMIN_USER، كلمات المرور…)."""
     try:
         for k, v in st.secrets.items():
-            if str(k).startswith("FOODZONE_") and isinstance(v, (str, int, float)):
+            if str(k).startswith("ELHAGRY_") and isinstance(v, (str, int, float)):
                 os.environ.setdefault(str(k), str(v))
     except Exception:  # noqa: BLE001  لا يوجد secrets.toml
         pass
 
 
 _secrets_to_env()
-import foodzone_core as F  # noqa: E402
+import elhagry_core as F  # noqa: E402
 
 APP_TITLE = F.BRAND_FULL
 SESSION_TIMEOUT_MIN = 30
-# هوية Food Zone (من الشعار): أحمر عميق + ذهبي + بني إسبريسو
-RED, RED_DK, GOLD, GOLD_LT, ESPRESSO, ESPRESSO2 = "#c81e1e", "#7f1d1d", "#d4a017", "#fcd34d", "#1f120c", "#2b1810"
+# هوية منتج الحاجري (من الشعار elhagry.png): كحلي عميق + أزرق ملكي + ذهبي
+NAVY, NAVY2, ROYAL, GOLD, GOLD_LT = "#0b1e3f", "#13306b", "#1e40af", "#e2b85c", "#f3d78b"
+# أسماء ألوان الرسوم البيانية
+RED, RED_DK = ROYAL, NAVY
 ON_STREAMLIT_CLOUD = os.path.isdir("/mount/src") or bool(os.environ.get("STREAMLIT_SHARING_MODE"))
 
 
@@ -60,41 +62,70 @@ def boot():
 
 @st.cache_resource
 def logo_image():
-    """شعار Food Zone الرسمي (foodzone_logo.jpg)."""
+    """شعار منتج الحاجري (elhagry.png) مقتطعاً من تصميمه، مع لون خلفيته."""
     path = F.find_logo_file()
     if not path:
-        return None
+        return None, NAVY
     try:
-        return Image.open(path).convert("RGB")
+        return F.extract_logo_image(Image.open(path))
     except Exception:  # noqa: BLE001
-        return None
+        return None, NAVY
 
 
 @st.cache_resource
 def logo_data_uri(max_w=360):
-    im = logo_image()
+    im, bg = logo_image()
     if im is None:
         return None
-    im = im.copy()
-    im.thumbnail((max_w * 2, max_w * 2))   # دقة مضاعفة للشاشات عالية الكثافة
+    im = im.copy().convert("RGBA")
+    im.thumbnail((max_w, max_w))
+    try:  # إزالة لون خلفية الشعار (يصبح شفافاً بحواف ناعمة)
+        br, bgg, bb = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
+        px = im.load()
+        for y in range(im.height):
+            for x in range(im.width):
+                r, g, b, a = px[x, y]
+                d = max(abs(r - br), abs(g - bgg), abs(b - bb))
+                if d < 60:
+                    px[x, y] = (r, g, b, int(a * max(0, d - 14) / 46))
+    except (ValueError, TypeError):
+        pass
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+@st.cache_resource
+def client_logo_uri(path, mtime, max_w=200):
+    """شعار الشركة العميلة (من مجلد بياناتها) لبطاقة «الشركة» — مستقل عن هوية المنتج."""
+    try:
+        im = Image.open(path).convert("RGB")
+    except Exception:  # noqa: BLE001
+        return None
+    im.thumbnail((max_w * 2, max_w * 2))
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=88)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-@st.cache_resource
-def page_icon_image():
-    """أيقونة التبويب: رمز الشعار (الجزء الأيسر المربع من الصورة)."""
-    im = logo_image()
-    if im is None:
-        return None
-    side = min(im.height, int(im.width * 0.4))
-    return im.crop((0, (im.height - side) // 2, side, (im.height + side) // 2)).resize((128, 128))
+def client_card_html():
+    """بطاقة الشركة العاملة على النظام: اسمها من «بيانات الشركة» وشعارها من مجلد بياناتها."""
+    try:
+        name = F.company_info().get("company_name") or ""
+    except Exception:  # noqa: BLE001
+        name = ""
+    path = F.find_company_logo()
+    uri = client_logo_uri(path, os.path.getmtime(path)) if path else None
+    if not (name or uri):
+        return ""
+    img = f'<img src="{uri}" alt="{html.escape(name)}"/>' if uri else ""
+    return (f'<div class="fz-client">{img}<div><div class="k">الشركة</div>'
+            f'<div class="n">{html.escape(name)}</div></div></div>')
 
 
 def page_icon():
-    im = page_icon_image()
-    return im if im is not None else "🍽️"
+    im, _ = logo_image()
+    return im if im is not None else "📊"
 
 
 st.set_page_config(page_title=APP_TITLE, page_icon=page_icon(), layout="wide", initial_sidebar_state="auto")
@@ -103,20 +134,20 @@ CSS = f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Inter:wght@500;600;700&display=swap');
 :root {{
-  /* هوية Food Zone: أحمر عميق + ذهبي + بني إسبريسو (من الشعار) */
-  --red:{RED}; --red-dk:{RED_DK}; --gold:{GOLD}; --gold-lt:{GOLD_LT}; --espresso:{ESPRESSO}; --espresso2:{ESPRESSO2};
-  --ink:#1a1410; --ink-2:#3b2f28; --muted:#6b5a50; --line:rgba(91,58,41,.16); --line-strong:rgba(91,58,41,.28);
-  --surface:#ffffff; --surface-2:#fbf8f4; --page:#f5efe8;
-  --ok:#15803d; --ok-bg:#dcfce7; --bad:#b91c1c; --bad-bg:#fee2e2; --warn:#a16207; --warn-bg:#fef3c7; --info:#7c2d12; --info-bg:#fdf2e9;
+  /* هوية منتج الحاجري: كحلي عميق + أزرق ملكي + ذهبي (من الشعار) */
+  --red:{ROYAL}; --red-dk:{NAVY}; --gold:{GOLD}; --gold-lt:{GOLD_LT}; --espresso:{NAVY}; --espresso2:{NAVY2};
+  --ink:#0f172a; --ink-2:#1e293b; --muted:#5b6b82; --line:rgba(51,65,85,.16); --line-strong:rgba(51,65,85,.28);
+  --surface:#ffffff; --surface-2:#f8fafc; --page:#f1f4f9;
+  --ok:#15803d; --ok-bg:#dcfce7; --bad:#b91c1c; --bad-bg:#fee2e2; --warn:#a16207; --warn-bg:#fef3c7; --info:#1e3a8a; --info-bg:#eef3ff;
   /* ظلال متدرجة متعددة الطبقات (إحساس 3D) */
-  --sh-1:0 1px 0 rgba(255,255,255,.9) inset, 0 1px 2px rgba(31,18,12,.06), 0 3px 6px -2px rgba(31,18,12,.08),
-         0 10px 20px -8px rgba(31,18,12,.14), 0 22px 40px -22px rgba(31,18,12,.30);
-  --sh-2:0 1px 0 rgba(255,255,255,.9) inset, 0 2px 4px rgba(31,18,12,.07), 0 8px 16px -4px rgba(31,18,12,.12),
-         0 22px 38px -12px rgba(31,18,12,.24), 0 40px 70px -30px rgba(127,29,29,.35);
-  --sh-red:0 1px 0 rgba(255,255,255,.28) inset, 0 -2px 0 rgba(0,0,0,.18) inset, 0 6px 12px -4px rgba(127,29,29,.45),
-           0 16px 28px -14px rgba(200,30,30,.65);
-  --grad:linear-gradient(135deg, #e23b2e 0%, {RED} 45%, {RED_DK} 100%);
-  --grad-gold:linear-gradient(135deg, #fde68a 0%, {GOLD} 55%, #92610b 100%);
+  --sh-1:0 1px 0 rgba(255,255,255,.9) inset, 0 1px 2px rgba(15,23,42,.06), 0 3px 6px -2px rgba(15,23,42,.08),
+         0 10px 20px -8px rgba(15,23,42,.14), 0 22px 40px -22px rgba(15,23,42,.30);
+  --sh-2:0 1px 0 rgba(255,255,255,.9) inset, 0 2px 4px rgba(15,23,42,.07), 0 8px 16px -4px rgba(15,23,42,.12),
+         0 22px 38px -12px rgba(15,23,42,.24), 0 40px 70px -30px rgba(11,30,63,.35);
+  --sh-red:0 1px 0 rgba(255,255,255,.28) inset, 0 -2px 0 rgba(0,0,0,.18) inset, 0 6px 12px -4px rgba(11,30,63,.45),
+           0 16px 28px -14px rgba(30,64,175,.65);
+  --grad:linear-gradient(135deg, #2f5fd0 0%, {ROYAL} 45%, {NAVY} 100%);
+  --grad-gold:linear-gradient(135deg, #f8e3ae 0%, {GOLD} 55%, #9a7428 100%);
   --font:'IBM Plex Sans Arabic','Cairo','Segoe UI',Tahoma,sans-serif;
   --font-head:'Cairo','IBM Plex Sans Arabic','Segoe UI',Tahoma,sans-serif;
   --font-num:'Inter','IBM Plex Sans Arabic','Segoe UI',sans-serif;
@@ -127,8 +158,8 @@ html, body, .stApp, [data-testid="stSidebar"], button, input, textarea, select, 
 .stApp {{
   direction:rtl; color:var(--ink);
   background:
-    radial-gradient(1100px 520px at 105% -8%, rgba(200,30,30,.10) 0%, transparent 60%),
-    radial-gradient(900px 480px at -8% 108%, rgba(212,160,23,.13) 0%, transparent 58%),
+    radial-gradient(1100px 520px at 105% -8%, rgba(30,64,175,.10) 0%, transparent 60%),
+    radial-gradient(900px 480px at -8% 108%, rgba(226,184,92,.13) 0%, transparent 58%),
     var(--page);
 }}
 p, li, label, .stMarkdown {{ color:var(--ink); line-height:1.65; }}
@@ -144,26 +175,25 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 
 /* ---------- الشريط الجانبي */
 [data-testid="stSidebar"] {{
-  background:linear-gradient(185deg, #2b1810 0%, {ESPRESSO} 50%, #140b07 100%);
-  box-shadow:-12px 0 38px rgba(20,11,7,.45), inset 1px 0 0 rgba(252,211,77,.08); border-left:1px solid rgba(252,211,77,.10);
+  background:linear-gradient(185deg, #13306b 0%, {NAVY} 50%, #060f22 100%);
+  box-shadow:-12px 0 38px rgba(8,15,35,.45), inset 1px 0 0 rgba(243,215,139,.08); border-left:1px solid rgba(243,215,139,.10);
 }}
 [data-testid="stSidebar"] > div {{ direction:rtl; text-align:right; }}
-[data-testid="stSidebar"] * {{ color:#f3e7dc; }}
+[data-testid="stSidebar"] * {{ color:#e3e9f3; }}
 [data-testid="stSidebar"] .stButton > button {{
-  background:rgba(255,255,255,.05); border:1px solid rgba(252,211,77,.16); color:#f3e7dc !important;
+  background:rgba(255,255,255,.05); border:1px solid rgba(243,215,139,.16); color:#e3e9f3 !important;
 }}
 [data-testid="stSidebar"] .stButton > button:hover {{ background:rgba(239,68,68,.18); border-color:rgba(239,68,68,.5); }}
 .fz-side-brand {{
   text-align:center; border-radius:18px; padding:10px 10px 12px; margin:4px 0 12px;
-  background:linear-gradient(160deg, #3a2116 0%, #1c0f0a 100%);
-  box-shadow:0 18px 34px -18px rgba(0,0,0,.85), inset 0 0 0 1px rgba(252,211,77,.22), inset 0 1px 0 rgba(255,255,255,.08);
+  background:linear-gradient(160deg, #13306b 0%, #0b1e3f 100%);
+  box-shadow:0 18px 34px -18px rgba(0,0,0,.85), inset 0 0 0 1px rgba(243,215,139,.22), inset 0 1px 0 rgba(255,255,255,.08);
 }}
-.fz-side-brand img {{ width:100%; max-width:230px; border-radius:12px;
-  box-shadow:0 10px 22px -10px rgba(0,0,0,.8), 0 0 0 1px rgba(252,211,77,.25); }}
+.fz-side-brand img {{ width:62%; max-width:170px; filter:drop-shadow(0 10px 18px rgba(226,184,92,.25)); }}
 .fz-side-brand .ar {{ color:#fff !important; font-family:var(--font-head); font-weight:800; font-size:1.05rem; margin-top:8px; }}
 .fz-side-brand .en {{ color:{GOLD_LT} !important; letter-spacing:3px; font-size:.68rem; font-weight:700; font-family:var(--font-num); }}
 .fz-user-chip {{
-  display:flex; align-items:center; gap:10px; background:rgba(255,255,255,.05); border:1px solid rgba(252,211,77,.14);
+  display:flex; align-items:center; gap:10px; background:rgba(255,255,255,.05); border:1px solid rgba(243,215,139,.14);
   border-radius:14px; padding:8px 12px; margin:6px 0 10px; box-shadow:inset 0 1px 0 rgba(255,255,255,.06);
 }}
 .fz-user-chip .av {{
@@ -173,23 +203,34 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 .fz-user-chip .n {{ font-weight:700; color:#fff !important; line-height:1.1; }}
 .fz-user-chip .r {{ font-size:.75rem; color:{GOLD_LT} !important; }}
 
+/* ---------- بطاقة الشركة العميلة (بيانات الشركة + شعارها من مجلد بياناتها) */
+.fz-client {{ display:flex; align-items:center; gap:10px; border-radius:14px; padding:8px 10px; margin:0 0 10px;
+  background:rgba(255,255,255,.06); border:1px solid rgba(243,215,139,.22); box-shadow:inset 0 1px 0 rgba(255,255,255,.06); }}
+.fz-client img {{ width:64px; height:40px; object-fit:cover; border-radius:8px; flex:none;
+  box-shadow:0 6px 14px -8px rgba(0,0,0,.8); }}
+.fz-client .k {{ font-size:.7rem; color:{GOLD_LT} !important; font-weight:700; }}
+.fz-client .n {{ font-weight:700; color:#fff !important; line-height:1.25; }}
+[data-testid="stMain"] .fz-client {{ background:#fff; border-color:var(--line); box-shadow:var(--sh-1); margin-top:12px; }}
+[data-testid="stMain"] .fz-client .k {{ color:var(--muted) !important; }}
+[data-testid="stMain"] .fz-client .n {{ color:var(--ink) !important; }}
+
 /* ---------- رأس الصفحة */
 .fz-header {{
   position:relative; overflow:hidden; display:flex; align-items:center; justify-content:space-between; gap:14px;
-  background:linear-gradient(120deg, #3a1a10 0%, {RED_DK} 38%, {RED} 78%, #e0492f 100%);
-  color:#fff; border-radius:20px; padding:18px 26px; margin-bottom:16px; border:1px solid rgba(252,211,77,.25);
-  box-shadow:0 1px 0 rgba(255,255,255,.25) inset, 0 -3px 0 rgba(0,0,0,.18) inset, 0 10px 18px -8px rgba(127,29,29,.45),
-             0 26px 48px -24px rgba(127,29,29,.75);
+  background:linear-gradient(120deg, #081530 0%, {NAVY} 38%, {ROYAL} 78%, #2f5fd0 100%);
+  color:#fff; border-radius:20px; padding:18px 26px; margin-bottom:16px; border:1px solid rgba(243,215,139,.25);
+  box-shadow:0 1px 0 rgba(255,255,255,.25) inset, 0 -3px 0 rgba(0,0,0,.18) inset, 0 10px 18px -8px rgba(11,30,63,.45),
+             0 26px 48px -24px rgba(11,30,63,.75);
 }}
 .fz-header::before, .fz-header::after {{
-  content:""; position:absolute; border-radius:50%; background:rgba(252,211,77,.12); pointer-events:none;
+  content:""; position:absolute; border-radius:50%; background:rgba(243,215,139,.12); pointer-events:none;
 }}
 .fz-header::before {{ width:240px; height:240px; left:-60px; top:-120px; }}
 .fz-header::after {{ width:160px; height:160px; left:140px; bottom:-110px; background:rgba(255,255,255,.07); }}
 .fz-header .t {{ font-family:var(--font-head); font-size:1.5rem; font-weight:800; text-shadow:0 2px 10px rgba(0,0,0,.25); }}
 .fz-header .b {{ font-size:.8rem; opacity:.92; letter-spacing:.5px; color:{GOLD_LT}; font-weight:600; }}
 .fz-header .u {{
-  background:rgba(255,255,255,.14); border:1px solid rgba(252,211,77,.35); backdrop-filter:blur(6px);
+  background:rgba(255,255,255,.14); border:1px solid rgba(243,215,139,.35); backdrop-filter:blur(6px);
   border-radius:999px; padding:6px 14px; font-size:.85rem; font-weight:700; white-space:nowrap; z-index:1;
 }}
 
@@ -218,8 +259,8 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 .fz-card {{ padding:16px 20px; margin-bottom:12px; }}
 .fz-card h4 {{ margin:0 0 6px; }}
 .fz-chip {{
-  display:inline-block; background:linear-gradient(135deg,#fff7ed,#fef3c7); color:var(--red-dk);
-  border:1px solid #f5d08a; border-radius:999px; padding:2px 10px; margin:2px; font-size:.78rem; font-weight:700;
+  display:inline-block; background:linear-gradient(135deg,#eef3ff,#fef3c7); color:var(--red-dk);
+  border:1px solid #e9d29a; border-radius:999px; padding:2px 10px; margin:2px; font-size:.78rem; font-weight:700;
 }}
 .fz-steps {{ display:flex; gap:10px; flex-wrap:wrap; }}
 .fz-step {{
@@ -237,36 +278,36 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 }}
 [data-testid="stDataFrame"]:hover {{ box-shadow:var(--sh-2); }}
 [data-testid="stForm"] {{ padding:18px 20px; }}
-[data-testid="stAlert"] {{ border-radius:14px; box-shadow:0 8px 20px -14px rgba(31,18,12,.40); font-weight:600; }}
+[data-testid="stAlert"] {{ border-radius:14px; box-shadow:0 8px 20px -14px rgba(15,23,42,.40); font-weight:600; }}
 [data-testid="stExpander"] summary {{ font-weight:700; }}
 
 /* ---------- التبويبات */
 [data-testid="stTabs"] [role="tablist"] {{
   gap:6px; background:rgba(255,255,255,.8); padding:6px; border-radius:16px; border:1px solid var(--line);
-  box-shadow:inset 0 1px 2px rgba(31,18,12,.06), 0 10px 22px -18px rgba(31,18,12,.45); flex-wrap:wrap;
+  box-shadow:inset 0 1px 2px rgba(15,23,42,.06), 0 10px 22px -18px rgba(15,23,42,.45); flex-wrap:wrap;
 }}
 [data-testid="stTab"] {{ border-radius:12px; padding:8px 16px !important; font-weight:700; height:auto; transition:all .16s; }}
-[data-testid="stTab"]:hover {{ background:#fff4ec; }}
+[data-testid="stTab"]:hover {{ background:#eef3ff; }}
 [data-testid="stTab"][aria-selected="true"] {{ background:var(--grad); box-shadow:var(--sh-red); }}
 [data-testid="stTab"][aria-selected="true"] p {{ color:#fff !important; }}
 
 /* ---------- الأزرار والحقول */
 .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {{
-  border-radius:12px; font-weight:700; background:linear-gradient(180deg,#fff 0%,#fbf6f1 100%); color:var(--red-dk);
-  border:1px solid rgba(127,29,29,.22);
-  box-shadow:0 1px 0 #fff inset, 0 -2px 0 rgba(91,58,41,.06) inset, 0 2px 0 rgba(31,18,12,.05), 0 10px 20px -14px rgba(31,18,12,.5);
+  border-radius:12px; font-weight:700; background:linear-gradient(180deg,#fff 0%,#f6f8fc 100%); color:var(--red-dk);
+  border:1px solid rgba(11,30,63,.22);
+  box-shadow:0 1px 0 #fff inset, 0 -2px 0 rgba(51,65,85,.06) inset, 0 2px 0 rgba(15,23,42,.05), 0 10px 20px -14px rgba(15,23,42,.5);
   transition:transform .16s ease, box-shadow .16s ease, border-color .16s ease;
 }}
 .stButton > button p, .stDownloadButton > button p, .stFormSubmitButton > button p {{ font-weight:700; }}
 .stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {{
   transform:translateY(-2px); border-color:var(--red); color:var(--red);
-  box-shadow:0 1px 0 #fff inset, 0 16px 26px -14px rgba(200,30,30,.55);
+  box-shadow:0 1px 0 #fff inset, 0 16px 26px -14px rgba(30,64,175,.55);
 }}
 .stButton > button:active {{ transform:translateY(0); }}
 .stButton > button[data-testid="stBaseButton-primary"],
 .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"],
 .stButton > button[kind="primary"] {{
-  background:var(--grad) !important; color:#fff !important; border:1px solid rgba(127,29,29,.6) !important;
+  background:var(--grad) !important; color:#fff !important; border:1px solid rgba(11,30,63,.6) !important;
   box-shadow:var(--sh-red);
 }}
 .stButton > button[data-testid="stBaseButton-primary"]:hover,
@@ -279,37 +320,37 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 .stButton > button:disabled {{ opacity:.55; transform:none; }}
 [data-testid="stTextInputRootElement"], [data-testid="stNumberInputContainer"], [data-testid="stDateInputField"],
 [data-testid="stSelectbox"] [role="group"], [data-testid="stMultiSelect"] [role="group"], [data-testid="stTextArea"] textarea {{
-  border-radius:12px !important; background:#fffdfb !important; border:1px solid #d9c9bc !important;
-  box-shadow:inset 0 1px 2px rgba(31,18,12,.06); transition:border-color .15s, box-shadow .15s;
+  border-radius:12px !important; background:#fbfcfe !important; border:1px solid #c7d2e3 !important;
+  box-shadow:inset 0 1px 2px rgba(15,23,42,.06); transition:border-color .15s, box-shadow .15s;
 }}
 [data-testid="stTextInputRootElement"] input, [data-testid="stNumberInputContainer"] input {{ background:transparent !important; }}
 [data-testid="stTextInputRootElement"]:focus-within, [data-testid="stNumberInputContainer"]:focus-within,
 [data-testid="stDateInputField"]:focus-within, [data-testid="stSelectbox"] [role="group"]:focus-within {{
-  border-color:var(--gold) !important; box-shadow:0 0 0 3px rgba(212,160,23,.25); background:#fff !important;
+  border-color:var(--gold) !important; box-shadow:0 0 0 3px rgba(226,184,92,.25); background:#fff !important;
 }}
 [data-testid="stWidgetLabel"] p {{ font-weight:600; color:var(--ink-2); }}
 [data-testid="stFileUploaderDropzone"] {{
-  border:2px dashed #e7b4a6; border-radius:18px; background:linear-gradient(135deg,#fff7ed 0%,#fefce8 100%);
+  border:2px dashed #a9bce0; border-radius:18px; background:linear-gradient(135deg,#eef3ff 0%,#fbf6e9 100%);
   transition:all .18s ease;
 }}
 [data-testid="stFileUploaderDropzone"]:hover {{ border-color:var(--gold); box-shadow:var(--sh-2); }}
 
 /* ---------- النافذة المنبثقة (المعاينة السريعة): خلفية معتمة ومموّهة + بطاقة عائمة ثلاثية الأبعاد */
 [data-testid="stDialog"] {{
-  background:rgba(20,11,7,.46) !important; backdrop-filter:blur(7px) saturate(115%);
+  background:rgba(8,15,35,.46) !important; backdrop-filter:blur(7px) saturate(115%);
   -webkit-backdrop-filter:blur(7px) saturate(115%);
 }}
 [data-testid="stDialog"] [role="dialog"] {{
-  direction:rtl; border-radius:24px !important; border:1px solid rgba(212,160,23,.35);
+  direction:rtl; border-radius:24px !important; border:1px solid rgba(226,184,92,.35);
   background:linear-gradient(180deg,#ffffff 0%,#fbf7f2 100%);
-  box-shadow:0 1px 0 #fff inset, 0 2px 6px rgba(20,11,7,.10), 0 18px 36px -10px rgba(20,11,7,.35),
-             0 50px 90px -30px rgba(127,29,29,.55);
+  box-shadow:0 1px 0 #fff inset, 0 2px 6px rgba(8,15,35,.10), 0 18px 36px -10px rgba(8,15,35,.35),
+             0 50px 90px -30px rgba(11,30,63,.55);
   animation:fzPop .22s cubic-bezier(.2,.9,.25,1.15);
 }}
 [data-testid="stDialog"] [role="dialog"] > div:first-child {{ border-bottom:1px solid var(--line); }}
 @keyframes fzPop {{ from {{ opacity:0; transform:translateY(14px) scale(.975); }} to {{ opacity:1; transform:none; }} }}
 .st-key-fz_crumbs {{ flex-wrap:wrap; align-items:center; row-gap:4px; padding:6px 8px; border-radius:14px;
-  background:linear-gradient(135deg,#fff7ed,#fefce8); border:1px solid #f1dcc0; box-shadow:inset 0 1px 0 #fff; }}
+  background:linear-gradient(135deg,#eef3ff,#fbf6e9); border:1px solid #dbe3f0; box-shadow:inset 0 1px 0 #fff; }}
 .st-key-fz_crumbs .stButton > button {{ min-height:32px; padding:2px 10px; font-size:.85rem; }}
 .st-key-fz_crumbs .stButton > button:disabled {{ opacity:1; }}
 .fz-crumb-sep {{ color:var(--gold); font-weight:800; font-size:1.2rem; }}
@@ -318,8 +359,8 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 .st-key-fz_resume_bar .stButton > button {{ color:var(--red) !important; }}
 .fz-qv-head {{
   position:relative; overflow:hidden; border-radius:18px; padding:14px 18px; margin:6px 0 10px; color:#fff;
-  background:linear-gradient(120deg,#3a1a10 0%,{RED_DK} 45%,{RED} 100%); border:1px solid rgba(252,211,77,.3);
-  box-shadow:0 1px 0 rgba(255,255,255,.22) inset, 0 14px 28px -16px rgba(127,29,29,.8);
+  background:linear-gradient(120deg,#081530 0%,{NAVY} 45%,{ROYAL} 100%); border:1px solid rgba(243,215,139,.3);
+  box-shadow:0 1px 0 rgba(255,255,255,.22) inset, 0 14px 28px -16px rgba(11,30,63,.8);
 }}
 .fz-qv-head .fz-qv-t {{ font-family:var(--font-head); font-size:1.3rem; font-weight:800; color:#fff; }}
 .fz-qv-head .fz-qv-s {{ color:{GOLD_LT}; font-weight:600; margin-top:2px; }}
@@ -329,7 +370,7 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 .fz-badge.ok {{ background:var(--ok-bg); color:var(--ok); border-color:#86efac; }}
 .fz-badge.bad {{ background:var(--bad-bg); color:var(--bad); border-color:#fca5a5; }}
 .fz-badge.warn {{ background:var(--warn-bg); color:var(--warn); border-color:#fcd34d; }}
-.fz-badge.info {{ background:var(--info-bg); color:var(--info); border-color:#f5c9a8; }}
+.fz-badge.info {{ background:var(--info-bg); color:var(--info); border-color:#c7d5f0; }}
 .fz-facts {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:8px; margin:4px 0 12px; }}
 .fz-fact {{ background:#fff; border:1px solid var(--line); border-radius:12px; padding:8px 12px; box-shadow:var(--sh-1); }}
 .fz-fact .k {{ display:block; color:var(--muted); font-size:.76rem; font-weight:600; }}
@@ -338,11 +379,10 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 /* ---------- شاشة الدخول */
 .fz-login-panel {{
   border-radius:26px; padding:26px 22px 22px; text-align:center; color:#fff; position:relative; overflow:hidden;
-  background:linear-gradient(160deg,#3a2116 0%,#1c0f0a 100%); border:1px solid rgba(252,211,77,.28);
-  box-shadow:0 1px 0 rgba(255,255,255,.08) inset, 0 20px 40px -18px rgba(20,11,7,.85), 0 50px 80px -40px rgba(127,29,29,.6);
+  background:linear-gradient(160deg,#13306b 0%,#0b1e3f 100%); border:1px solid rgba(243,215,139,.28);
+  box-shadow:0 1px 0 rgba(255,255,255,.08) inset, 0 20px 40px -18px rgba(8,15,35,.85), 0 50px 80px -40px rgba(11,30,63,.6);
 }}
-.fz-login-panel img {{ width:100%; max-width:440px; border-radius:16px;
-  box-shadow:0 18px 30px -14px rgba(0,0,0,.85), 0 0 0 1px rgba(252,211,77,.3); }}
+.fz-login-panel img {{ width:74%; max-width:300px; filter:drop-shadow(0 18px 28px rgba(226,184,92,.25)); }}
 .fz-login-panel .en {{ color:{GOLD_LT}; letter-spacing:4px; font-size:.78rem; font-weight:700; margin-top:12px; font-family:var(--font-num); }}
 .fz-login-panel .ar {{ color:#fff; font-family:var(--font-head); font-size:1.3rem; font-weight:800; margin-top:10px; }}
 .fz-login-title {{ font-family:var(--font-head); font-size:2.1rem; font-weight:800; color:var(--ink); margin-bottom:0; }}
@@ -351,36 +391,36 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 /* ---------- قائمة الدخل */
 .fz-income {{ width:100%; border-collapse:separate; border-spacing:0; direction:rtl; font-size:.95rem; background:#fff;
   border-radius:18px; overflow:hidden; box-shadow:var(--sh-1); border:1px solid var(--line); }}
-.fz-income td {{ padding:7px 14px; border-bottom:1px solid #f1e8df; }}
+.fz-income td {{ padding:7px 14px; border-bottom:1px solid #e8edf5; }}
 .fz-income td.v {{ text-align:left; direction:ltr; font-family:var(--font-num); font-variant-numeric:tabular-nums;
   white-space:nowrap; font-weight:600; }}
-.fz-income tr:hover td {{ background:#fff8f1; }}
-.fz-income tr.h td {{ font-weight:800; background:linear-gradient(90deg,#fff7ed,#fefce8); color:var(--red-dk); }}
+.fz-income tr:hover td {{ background:#f5f8ff; }}
+.fz-income tr.h td {{ font-weight:800; background:linear-gradient(90deg,#eef3ff,#fbf6e9); color:var(--red-dk); }}
 .fz-income tr.sec td {{ font-weight:800; color:var(--red); padding-top:14px; }}
 /* ---------- قائمة التنقل المجمعة */
-.fz-nav-h {{ color:#c9a98f !important; font-size:.72rem; font-weight:800; letter-spacing:.5px; margin:12px 6px 4px; }}
+.fz-nav-h {{ color:#8ea3c4 !important; font-size:.72rem; font-weight:800; letter-spacing:.5px; margin:12px 6px 4px; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button {{
   justify-content:flex-start; text-align:right; background:transparent !important; border:1px solid transparent !important;
-  box-shadow:none !important; color:#f3e7dc !important; padding:6px 12px; min-height:38px; border-radius:12px;
+  box-shadow:none !important; color:#e3e9f3 !important; padding:6px 12px; min-height:38px; border-radius:12px;
 }}
-[data-testid="stSidebar"] [class*="st-key-nav_btn_"] button p {{ color:#f3e7dc !important; font-weight:600; text-align:right; }}
+[data-testid="stSidebar"] [class*="st-key-nav_btn_"] button p {{ color:#e3e9f3 !important; font-weight:600; text-align:right; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button > div {{ width:100%; justify-content:flex-start !important; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] {{ margin-top:-12px; }}
 [data-testid="stSidebar"] .fz-nav-h {{ margin-bottom:12px; }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button:hover {{
-  background:rgba(252,211,77,.08) !important; border-color:rgba(252,211,77,.25) !important; transform:translateX(-3px);
+  background:rgba(243,215,139,.08) !important; border-color:rgba(243,215,139,.25) !important; transform:translateX(-3px);
 }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] {{
-  background:var(--grad) !important; box-shadow:var(--sh-red) !important; border-color:rgba(252,211,77,.35) !important;
+  background:var(--grad) !important; box-shadow:var(--sh-red) !important; border-color:rgba(243,215,139,.35) !important;
 }}
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] p {{ color:#fff !important; font-weight:800; }}
-[data-testid="stSidebar"] .st-key-nav_btn_import button {{ border:1px solid rgba(252,211,77,.45) !important; }}
+[data-testid="stSidebar"] .st-key-nav_btn_import button {{ border:1px solid rgba(243,215,139,.45) !important; }}
 [data-testid="stSidebar"] .st-key-nav_btn_import button p {{ color:{GOLD_LT} !important; }}
 [data-testid="stSidebar"] .st-key-nav_btn_import button::after {{
-  content:"Excel / CSV"; margin-right:auto; font-size:.62rem; font-weight:800; color:#1c0f0a; background:{GOLD_LT};
+  content:"Excel / CSV"; margin-right:auto; font-size:.62rem; font-weight:800; color:#0b1e3f; background:{GOLD_LT};
   border-radius:999px; padding:1px 8px; white-space:nowrap;
 }}
-[data-testid="stSidebar"] .st-key-nav_btn_discounts button p {{ color:#fdba74 !important; }}
+[data-testid="stSidebar"] .st-key-nav_btn_discounts button p {{ color:#f3d78b !important; }}
 [data-testid="stSidebar"] .st-key-logout_btn button:hover {{ background:rgba(239,68,68,.18) !important; border-color:rgba(239,68,68,.5) !important; }}
 
 /* ---------- محدد الأقسام داخل الصفحات (أزرار حبوب) */
@@ -424,7 +464,7 @@ img, svg, canvas {{ max-width:100%; }}
 .fz-card-row {{ background:#fff; border:1px solid var(--line); border-radius:14px; padding:10px 12px; margin-bottom:8px;
   box-shadow:var(--sh-1); }}
 .fz-card-row .t {{ font-weight:800; color:var(--red-dk); margin-bottom:6px; white-space:normal; word-break:break-word; }}
-.fz-kv {{ display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-top:1px dashed #f1e8df; }}
+.fz-kv {{ display:flex; justify-content:space-between; gap:10px; padding:3px 0; border-top:1px dashed #e8edf5; }}
 .fz-kv .k {{ color:var(--muted); font-size:.82rem; flex:0 0 auto; max-width:48%; }}
 .fz-kv .v {{ font-weight:700; text-align:left; white-space:normal; word-break:break-word; }}
 .fz-kv .v.n {{ direction:ltr; font-family:var(--font-num); font-variant-numeric:tabular-nums; }}
@@ -771,10 +811,11 @@ def login_page():
     show_flash()
     right, left = st.columns([5, 6], gap="large")
     with right:
-        uri = logo_data_uri(440)
-        img = f'<img src="{uri}" alt="Food Zone"/>' if uri else f'<div class="ar" style="font-size:2.4rem">{F.BRAND_AR}</div>'
+        uri = logo_data_uri(420)
+        img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else f'<div class="ar" style="font-size:2.4rem">{F.BRAND_AR}</div>'
         st.markdown(f'<div class="fz-login-panel">{img}<div class="ar">{F.BRAND_AR}</div>'
                     f'<div class="en">{F.BRAND_EN.upper()}</div></div>', unsafe_allow_html=True)
+        st.markdown(client_card_html(), unsafe_allow_html=True)
     with left:
         st.markdown(f'<div class="fz-login-title">تسجيل الدخول</div>'
                     f'<div class="fz-login-sub">أهلاً بك في {F.BRAND_AR}</div>', unsafe_allow_html=True)
@@ -969,15 +1010,18 @@ def invoice_body(kind, inv_id, on_pay=None):
     m[0].metric("قبل الضريبة", money(h[4]))
     m[1].metric("الضريبة 15%", money(h[5]))
     m[2].metric("الإجمالي", money(h[6]))
-    m[3].metric("المسدد", money(h[7]))
+    fin = can_fin("customer" if sales else "supplier")
+    if fin:
+        m[3].metric("المسدد", money(h[7]))
     show_invoice_lines(kind, inv_id)
     pre = F.invoice_payment_prefill(kind, inv_id)
     if pre["remaining"] > 0.005:
-        st.info(f"المتبقي على الفاتورة بعد المسدد والخصومات اللاحقة: {money(pre['remaining'])} ر.س")
+        if fin:
+            st.info(f"المتبقي على الفاتورة بعد المسدد والخصومات اللاحقة: {money(pre['remaining'])} ر.س")
         if can("cash") and can("cash.receipt" if sales else "cash.payment"):
             st.button(f"💳 سداد هذه الفاتورة ({money(pre['remaining'])} ر.س)", type="primary", width="stretch",
                       key=f"dlg_pay_{kind}_{inv_id}", on_click=on_pay or go_pay_invoice, args=(kind, inv_id))
-    else:
+    elif fin:
         st.success("✅ الفاتورة مسددة بالكامل.")
     b1, b2 = st.columns(2)
     if can(f"{kind}.discount"):
@@ -2343,7 +2387,7 @@ def _restore_db(data):
             conn.close()
         missing = REQUIRED_TABLES - tables
         if missing:
-            raise F.UserError("الملف ليس قاعدة بيانات نظام فود زون (جداول ناقصة: " + "، ".join(sorted(missing)) + ").")
+            raise F.UserError("الملف ليس قاعدة بيانات نظام الحاجري المالي (جداول ناقصة: " + "، ".join(sorted(missing)) + ").")
         F.backup_database("before_restore")
         src, dst = sqlite3.connect(tmp), sqlite3.connect(F.DB_FILE)
         try:
@@ -2359,7 +2403,7 @@ def _restore_db(data):
 
 
 def company_form():
-    st.caption("هذه البيانات القانونية تظهر على الفواتير الضريبية والإشعارات المطبوعة فقط؛ هوية البرنامج «نظام فود زون» منفصلة.")
+    st.caption("هذه البيانات القانونية تظهر على الفواتير الضريبية والإشعارات المطبوعة فقط؛ هوية البرنامج «نظام الحاجري المالي» منفصلة.")
     info = F.company_info()
     labels = dict(company_name="اسم المنشأة (عربي)", company_name_en="Company Name (EN)", vat_number="الرقم الضريبي",
                   cr_number="السجل التجاري", address="العنوان (عربي)", address_en="Address (EN)", bank_name="البنك",
@@ -2437,7 +2481,7 @@ def page_settings():
         st.caption(f"قاعدة البيانات النشطة: {os.path.basename(F.DB_FILE)}")
         download_on_demand("نسخة احتياطية من قاعدة البيانات", "dbbackup",
                            lambda path: _copy_db(path), ".db", "application/octet-stream",
-                           f"foodzone_backup_{date.today():%Y%m%d}.db")
+                           f"elhagry_backup_{date.today():%Y%m%d}.db")
         up = st.file_uploader("استعادة قاعدة بيانات (ملف ‎.db)", type=["db", "sqlite", "sqlite3"], key="db_restore")
         if up:
             confirm = st.checkbox("أؤكد استبدال البيانات الحالية بالملف المرفوع (تُحفظ نسخة من الحالية تلقائياً)",
@@ -3255,6 +3299,8 @@ def commissions_tab():
 # - المدخلات (الكميات، التاريخ، الملاحظات...) محفوظة في السلسلة نفسها: لا تضيع بالرجوع أو الإغلاق، ويمكن استئنافها.
 # ============================================================
 CHAIN = "fz_chain"
+CHAIN_PARKED = "fz_chain_parked"   # معاينة مغلقة بها مدخلات غير محفوظة: تبقى قابلة للاستئناف عند فتح معاينة أخرى
+CHAIN_SEQ = "fz_chain_seq"         # عدّاد متزايد دائماً حتى لا تتشارك سلسلتان مفاتيح عناصر الإدخال
 EYE_COL = "👁️"
 
 
@@ -3264,7 +3310,11 @@ def _chain():
 
 def chain_open(step):
     """يبدأ سلسلة جديدة من خطوة واحدة ويفتح النافذة (يُستدعى من callback أو قبل نهاية التشغيل)."""
-    seq = _chain().get("seq", 0) + 1
+    cur = _chain()
+    if cur and not cur.get("open") and cur.get("stack") and any(v not in (None, "", False, 0) for v in cur.get("inputs", {}).values()):
+        st.session_state[CHAIN_PARKED] = cur
+    seq = max(st.session_state.get(CHAIN_SEQ, 0), cur.get("seq", 0)) + 1
+    st.session_state[CHAIN_SEQ] = seq
     st.session_state[CHAIN] = {"stack": [step], "open": True, "inputs": {}, "seq": seq}
 
 
@@ -3308,6 +3358,22 @@ def chain_resume():
 
 def chain_discard():
     st.session_state.pop(CHAIN, None)
+
+
+def chain_resume_parked():
+    """يستأنف المعاينة السابقة المحفوظة بمدخلاتها (وتُركن الحالية المغلقة إن كان بها مدخلات)."""
+    parked = st.session_state.pop(CHAIN_PARKED, None)
+    if not parked:
+        return
+    cur = _chain()
+    if cur and not cur.get("open") and cur.get("stack") and cur.get("inputs"):
+        st.session_state[CHAIN_PARKED] = cur
+    parked["open"] = True
+    st.session_state[CHAIN] = parked
+
+
+def chain_discard_parked():
+    st.session_state.pop(CHAIN_PARKED, None)
 
 
 def _ckey(name):
@@ -3493,16 +3559,20 @@ def _qv_journal(step):
     with c2:
         if h[4]:
             st.caption("🔒 قيد آلي: يُعكس أو يُعدَّل من مستنده الأصلي فقط.")
+        elif (prev_rev := F.find_journal_reversal(eid)) is not None:
+            st.caption(f"↩️ تم عكس هذا القيد بالقيد رقم {prev_rev}.")
+            st.button(f"فتح القيد العكسي #{prev_rev}", key=f"qv_jv_revopen_{eid}", width="stretch",
+                      on_click=chain_push, args=({"t": "journal", "id": prev_rev},))
         elif U()["is_admin"] or can("modify"):
             sure = st.checkbox("تأكيد إنشاء قيد عكسي بتاريخ اليوم", key=_ckey(f"jv_rev_ok_{eid}"))
             if st.button("↩️ قيد عكسي", key=f"qv_jv_rev_{eid}", disabled=not sure, width="stretch"):
-                rev = [(a, n, cr or 0.0, dr or 0.0, f"عكس القيد {eid}" + (f" — {mm}" if mm else "")) for a, n, dr, cr, mm in lines]
                 today = date.today().isoformat()
                 if F.period_is_closed(today) and not U()["is_admin"]:
                     st.error("تاريخ اليوم مغلق بالإغلاق اليومي.")
                 else:
-                    ok, res = run_safe(F.save_journal, today, f"قيد عكسي للقيد رقم {eid} — {h[2]}", rev)
+                    ok, res = run_safe(F.reverse_journal, eid, today)
                     if ok:
+                        _chain_forget(rf"^jv_rev_ok_{eid}$")
                         flash(f"تم إنشاء القيد العكسي رقم {res[0]}.")
                         chain_push({"t": "journal", "id": res[0]})
                         st.rerun()
@@ -3753,16 +3823,19 @@ def _qv_invoice(step):
         return
     pre = F.invoice_payment_prefill(kind, inv_id)
     paid_up = pre["remaining"] <= 0.005
-    _qv_head(f"{n['inv']} {h[0]}", f"{h[2]} - {h[3]}",
-             [(h[8], "info"), ("مسددة بالكامل ✓" if paid_up else f"المتبقي {money(pre['remaining'])}", "ok" if paid_up else "warn"),
-              (h[10], "info")])
+    fin = can_fin("customer" if sales else "supplier")
+    chips = [(h[8], "info")]
+    if fin:   # المتبقي/السداد بيانات مالية: تظهر لمن لديه صلاحية العرض المالي فقط (مثل جدول الفواتير)
+        chips.append(("مسددة بالكامل ✓" if paid_up else f"المتبقي {money(pre['remaining'])}", "ok" if paid_up else "warn"))
+    chips.append((h[10], "info"))
+    _qv_head(f"{n['inv']} {h[0]}", f"{h[2]} - {h[3]}", chips)
     _qv_facts([("التاريخ", h[1]), (n["party"], f"{h[2]} - {h[3]}"), ("العملة", "ريال سعودي (SAR)"), ("الحالة", h[8]),
                ("المصدر", h[10]), ("ملاحظات", h[9] or "-")])
     m = st.columns(4)
     m[0].metric("قبل الضريبة", money(h[4]))
     m[1].metric("الضريبة 15%", money(h[5]))
     m[2].metric("الإجمالي", money(h[6]))
-    if can_fin("customer" if sales else "supplier"):
+    if fin:
         m[3].metric("المتبقي", money(pre["remaining"]))
     show_invoice_lines(kind, inv_id)
     if fuls:
@@ -3869,6 +3942,9 @@ def _chain_dismiss():
 @st.dialog("👁️ المعاينة السريعة", width="large", on_dismiss=_chain_dismiss)
 def quick_view_dialog():
     ch = _chain()
+    if not ch.get("open"):
+        # زر داخل النافذة أغلقها وانتقل لصفحة (callback مثل _leave_to): النافذة fragment، فنعيد تشغيل التطبيق كاملاً
+        st.rerun()
     stack = ch.get("stack") or []
     if not stack:
         st.caption("لا توجد تفاصيل للعرض.")
@@ -3903,6 +3979,13 @@ def chain_resume_bar():
             st.button(f"↩️ استئناف المعاينة: {_step_label(ch['stack'][-1])}", key="fz_resume", type="tertiary",
                       on_click=chain_resume)
             st.button("✖", key="fz_resume_x", type="tertiary", on_click=chain_discard, help="تجاهل المعاينة المحفوظة")
+    parked = st.session_state.get(CHAIN_PARKED)
+    if parked and parked.get("stack") and not ch.get("open"):
+        with st.container(horizontal=True, key="fz_resume_parked_bar", gap="small"):
+            st.button(f"↩️ استئناف معاينة سابقة بمدخلات غير محفوظة: {_step_label(parked['stack'][-1])}",
+                      key="fz_resume_parked", type="tertiary", on_click=chain_resume_parked)
+            st.button("✖", key="fz_resume_parked_x", type="tertiary", on_click=chain_discard_parked,
+                      help="تجاهل المعاينة السابقة ومدخلاتها")
 
 
 # ============================================================
@@ -3938,10 +4021,10 @@ NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخ
 
 
 def sidebar_brand():
-    uri = logo_data_uri(240)
-    img = f'<img src="{uri}" alt="Food Zone"/>' if uri else ""
+    uri = logo_data_uri(300)
+    img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else ""
     st.markdown(f'<div class="fz-side-brand">{img}<div class="ar">{F.BRAND_AR}</div>'
-                f'<div class="en">{F.BRAND_EN.upper()}</div></div>', unsafe_allow_html=True)
+                f'<div class="en">{F.BRAND_EN.upper()}</div></div>' + client_card_html(), unsafe_allow_html=True)
 
 
 def main():

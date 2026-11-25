@@ -7,6 +7,8 @@
 *.sqlite3
 backups/
 attachments/
+# بيانات الشركات العميلة (قاعدة البيانات، النسخ، المرفقات، الشعار، .env الخاص بكل شركة)
+clients/
 
 # الإعدادات الحساسة (بيانات الدخول وكلمات المرور) — النموذج .env.example فقط يُرفع
 .env
@@ -19,7 +21,7 @@ initial_admin_password.txt
 قاعده الموردين.xlsx
 قاعده الاصناف المخزنيه.xlsx
 
-# ملفات قديمة غير مستخدمة (في المجلد الرئيسي فقط — لا تستثني foodzone_desktop/app.py)
+# ملفات قديمة غير مستخدمة (في المجلد الرئيسي فقط — لا تستثني elhagry_desktop/app.py)
 /app.py
 /main.py
 /database.py

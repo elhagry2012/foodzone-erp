@@ -84,7 +84,7 @@ def test_allocated_voucher_rejects_other_party(world):
 
 # ------------------------------------------------------------------ قراءة HansaWorld
 def test_detect_swapped_dates():
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     vals = ["16/08/2025", dt.datetime(2025, 8, 9), "21/09/2025", dt.datetime(2025, 4, 10)]
     assert H.detect_swapped_dates(vals)
     assert [H.parse_hw_date(v, True) for v in vals] == ["2025-08-16", "2025-09-08", "2025-09-21", "2025-10-04"]
@@ -94,7 +94,7 @@ def test_detect_swapped_dates():
 
 
 def test_simulate_allocations_unapply_and_cap():
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     i1, i2 = ("sales", "A"), ("sales", "B")
     vs = [dict(key="R1", party="p", date="2026-01-01", cash=100, doc="R1", lines=[(i1, 100)]),
           # R2 يلغي 40 من A ويضعها مع نقديته على B
@@ -149,7 +149,7 @@ def _write_hw_files(tmp_path):
 
 def test_hansa_import_end_to_end(erp, tmp_path):
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     # شريك موجود مسبقاً بنفس الاسم لكن بكود مختلف (ترقيم قديم) يُعاد ترقيمه لكود HansaWorld
     old = F.save_partner_record("customer", None, "مؤسسة الثانية", phone="0500000000")
     paths = _write_hw_files(tmp_path)
@@ -209,7 +209,7 @@ def _write_tb(tmp_path):
 
 def test_trial_balance_reference_and_expenses(erp, tmp_path):
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     paths = _write_hw_files(tmp_path)
     tb = H.read_balance_file(_write_tb(tmp_path))
     assert tb["accounts"]["11121"]["balance"] == -200 and tb["accounts"]["22101"]["balance"] == -600
@@ -250,7 +250,7 @@ def _cust_file(tmp_path, rows, name="c.xlsx"):
 def test_credit_note_consumed_by_receipt_is_split(erp, tmp_path):
     """REC يستهلك إشعاراً دائناً تحت الحساب لسداد فاتورتين ← إشعارات فرعية /1 و /2 مربوطة بالفواتير، والرصيد ثابت."""
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     d = dt.datetime
     n = "شركة الإشعار"
     rows = [["C0009", n, d(2025, 9, 1), "CRED", 10000100, None, 0, 460, "SAR", -460],        # إشعار تحت الحساب
@@ -280,7 +280,7 @@ def test_credit_note_consumed_by_receipt_is_split(erp, tmp_path):
 
 def test_credit_note_partial_use_keeps_remainder_on_account(erp, tmp_path):
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     d = dt.datetime
     n = "عميل الباقي"
     rows = [["C0010", n, d(2025, 9, 1), "CRED", 10000200, None, 0, 1000, "SAR", -1000],
@@ -297,7 +297,7 @@ def test_credit_note_partial_use_keeps_remainder_on_account(erp, tmp_path):
 
 def test_tb_expense_aggregate_idempotent(erp, tmp_path):
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     H.run_hansa_import(**_write_hw_files(tmp_path), balance=_write_tb(tmp_path), tb_as_of="2025-09-30")
 
     def lines():
@@ -323,7 +323,7 @@ def test_dashboard_profit_uses_periodic_cogs_for_hansaworld(erp, tmp_path):
     """فواتير HansaWorld بلا بنود: تكلفة المبيعات = المشتريات − إشعارات الموردين − المخزون الختامي، والخصم المكتسب
     المستورد لا يُضاف مرة ثانية كإيراد، ومصاريف الميزان المرحّلة تظهر في المصروفات."""
     F = erp
-    from foodzone_core import hansa_import as H
+    from elhagry_core import hansa_import as H
     H.run_hansa_import(**_write_hw_files(tmp_path), balance=_write_tb(tmp_path), tb_as_of="2025-09-30")
     H.post_tb_expense_aggregate()
     m = F.fetch_dashboard_metrics()

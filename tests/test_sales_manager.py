@@ -85,7 +85,7 @@ def test_web_shows_it_first_with_filters(data):
     F = data[0]
     from streamlit.testing.v1 import AppTest
     at = AppTest.from_file(os.path.join(ROOT, "streamlit_app.py"), default_timeout=120)
-    at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["FOODZONE_ADMIN_PASSWORD"])
+    at.session_state["user"] = F.authenticate(F.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
     at.session_state["last_seen"] = time.time()
     at.session_state["nav"] = "reports"
     at.run()
@@ -99,7 +99,7 @@ def test_web_shows_it_first_with_filters(data):
 def test_desktop_marks_highlighted_columns(data, monkeypatch):
     tk = pytest.importorskip("tkinter")
     F = data[0]
-    from foodzone_desktop import app as A
+    from elhagry_desktop import app as A
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -108,7 +108,7 @@ def test_desktop_marks_highlighted_columns(data, monkeypatch):
     errors = []
     monkeypatch.setattr(A, "handle_error", lambda e: errors.append(e))
     try:
-        erp = A.FoodZoneERP(root)
+        erp = A.ElhagryERP(root)
         erp.show_page("reports")
         erp.on_reports_shown()
         assert erp.rep_catalog.selection() == ("sales_mgr",)

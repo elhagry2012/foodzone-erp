@@ -10,7 +10,7 @@ from conftest import ROOT, buy, sell
 
 
 def test_engine_has_no_ui_dependency():
-    code = ("import sys; import foodzone_core as F; "
+    code = ("import sys; import elhagry_core as F; "
             "assert 'tkinter' not in sys.modules, 'engine imported tkinter'; "
             "assert 'streamlit' not in sys.modules; print('ok')")
     env = dict(os.environ, PYTHONPATH=ROOT)
@@ -20,16 +20,16 @@ def test_engine_has_no_ui_dependency():
 
 def test_compat_facade(erp):
     import foodzone_erp as legacy
-    from foodzone_core import engine
+    from elhagry_core import engine
     assert legacy.init_db is engine.init_db
     assert legacy.DB_FILE == engine.DB_FILE           # قيمة حية من المحرك
     assert legacy._account_maps is engine._account_maps
-    assert legacy.FoodZoneERP.__name__ == "FoodZoneERP"
+    assert legacy.ElhagryERP.__name__ == "ElhagryERP"
     assert legacy.rep_gl_trial_balance is erp.rep_gl_trial_balance
 
 
 def test_paths_resolve_to_project_root():
-    from foodzone_core import engine
+    from elhagry_core import engine
     assert os.path.normcase(engine.APP_DIR) == os.path.normcase(ROOT)
     assert os.path.isfile(engine.EXCEL_PATH)
     assert engine.find_logo_file() is not None
@@ -39,7 +39,7 @@ def test_new_permissions_and_report_groups(erp):
     F = erp
     for k in ("ledger", "planning", "audit", "reports.ledger", "reports.plan"):
         assert k in F.ALL_PERMISSION_KEYS
-    admin = F.authenticate(F.main_admin_user(), os.environ["FOODZONE_ADMIN_PASSWORD"])
+    admin = F.authenticate(F.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
     assert {"ledger", "planning", "audit", "reports.plan"} <= set(admin["perms"])
     assert len(F.REPORT_GROUP_KEYS) == len(F.REPORT_CATALOG)
 
@@ -76,7 +76,7 @@ def test_code_is_lint_clean():
     from pyflakes import reporter as rep_mod
     import io
     files = [os.path.join(ROOT, "foodzone_erp.py"), os.path.join(ROOT, "streamlit_app.py")]
-    for pkg in ("foodzone_core", "foodzone_desktop"):
+    for pkg in ("elhagry_core", "elhagry_desktop"):
         files += [os.path.join(ROOT, pkg, f) for f in os.listdir(os.path.join(ROOT, pkg)) if f.endswith(".py")
                   and f != "__init__.py"]
     out, err = io.StringIO(), io.StringIO()
