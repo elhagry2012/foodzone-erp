@@ -831,6 +831,20 @@ CREATE INDEX IF NOT EXISTS idx_pol_order ON purchase_order_lines(order_id);
 CREATE INDEX IF NOT EXISTS idx_prl_rec ON purchase_receipt_lines(receipt_id);
 CREATE INDEX IF NOT EXISTS idx_prl_item ON purchase_receipt_lines(item_code);
 CREATE INDEX IF NOT EXISTS idx_jl_entry ON journal_lines(entry_id);
+-- بنود فواتير / أوامر الخدمات من الموردين (حسابات مصروفات بلا أصناف ولا مخزن)
+CREATE TABLE IF NOT EXISTS purchase_service_lines (
+    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purchase_id INTEGER REFERENCES purchase_invoices(purchase_id) ON DELETE CASCADE,
+    order_id INTEGER REFERENCES purchase_orders(order_id) ON DELETE CASCADE,
+    account_code TEXT NOT NULL,
+    account_name TEXT NOT NULL,
+    description TEXT,
+    subtotal REAL NOT NULL,
+    vat_amount REAL NOT NULL DEFAULT 0,
+    total_amount REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_psl_inv ON purchase_service_lines(purchase_id);
+CREATE INDEX IF NOT EXISTS idx_psl_order ON purchase_service_lines(order_id);
 """
 
 # أعمدة تُضاف للجداول القديمة (تغطي قاعدة النسخة السابقة وقاعدة النسخة الأحدث). آمنة للتكرار.
@@ -843,6 +857,8 @@ NEW_COLUMNS = [
     ("sales_invoices", "source_type", "TEXT DEFAULT 'مباشر'"),
     ("purchase_invoices", "source_type", "TEXT DEFAULT 'مباشر'"),
     ("purchase_invoices", "supplier_ref", "TEXT"),
+    ("purchase_invoices", "invoice_kind", "TEXT"),   # service = فاتورة خدمة (مصروفات بلا أصناف)
+    ("purchase_orders", "order_kind", "TEXT"),       # service = أمر خدمة يتخطى الاستلام المخزني
     ("sales_invoices", "order_id", "INTEGER"),
     ("purchase_invoices", "order_id", "INTEGER"),
     ("sales_invoices", "sales_rep", "TEXT"),
@@ -1771,6 +1787,9 @@ def expense_breakdown(conn, d_from, d_to):
         if typ == TYPE_EXP:
             agg[name][0] += 1
             agg[name][1] += amt
+    for name, n, amt in service_expense_rows(conn, d_from, d_to, by="name"):
+        agg[name][0] += n
+        agg[name][1] += amt
     return sorted(((k, v[0], v[1]) for k, v in agg.items()), key=lambda r: r[2], reverse=True)
 
 
@@ -2135,8 +2154,10 @@ def income_figures(d_from, d_to, dep_to=None):
         (sold_cost,) = one("SELECT SUM(l.quantity*l.unit_cost) FROM sales_invoice_lines l "
                            "JOIN sales_invoices h ON h.invoice_id=l.invoice_id "
                            "WHERE h.invoice_date BETWEEN ? AND ?", (d_from, d_to))
-        pur_sub, pur_vat = one("SELECT SUM(subtotal), SUM(vat_amount) FROM purchase_invoices "
-                               "WHERE purchase_date BETWEEN ? AND ?", (d_from, d_to))
+        (pur_sub,) = one("SELECT SUM(subtotal) FROM purchase_invoices "
+                         "WHERE purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service'", (d_from, d_to))
+        (pur_vat,) = one("SELECT SUM(vat_amount) FROM purchase_invoices WHERE purchase_date BETWEEN ? AND ?",
+                         (d_from, d_to))
         rp_sub, rp_vat, rp_cost = one("SELECT SUM(subtotal), SUM(vat_amount), SUM(quantity*unit_cost) FROM returns_invoices "
                                       "WHERE return_type=? AND return_date BETWEEN ? AND ?",
                                       (PURCHASE_RETURN, d_from, d_to))
@@ -2652,6 +2673,10 @@ def build_invoice_pdf(path, kind, inv_id):
             lines = conn.execute("SELECT item_code, item_name, quantity, unit, unit_cost, 0, subtotal, vat_amount, "
                                  "total_amount FROM purchase_invoice_lines WHERE purchase_id=? ORDER BY line_id",
                                  (inv_id,)).fetchall()
+            if not lines:   # فاتورة خدمة: بند لكل حساب مصروف
+                lines = conn.execute("SELECT account_code, COALESCE(NULLIF(description,''), account_name), 1, 'خدمة', "
+                                     "subtotal, 0, subtotal, vat_amount, total_amount FROM purchase_service_lines "
+                                     "WHERE purchase_id=? ORDER BY line_id", (inv_id,)).fetchall()
         party = conn.execute("SELECT name, COALESCE(vat_number,''), COALESCE(cr_number,''), COALESCE(address,''), "
                              "COALESCE(phone,'') FROM business_partners WHERE partner_code=?", (h[2],)).fetchone()
         post = conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM post_discounts WHERE kind=? AND invoice_id=?",
@@ -4125,6 +4150,13 @@ def delete_invoice(kind, inv_id, allow_negative=False):
                      (kind, inv_id))
         conn.execute("DELETE FROM advance_allocations WHERE kind=? AND invoice_id=?", (kind, inv_id))
         conn.execute(f"DELETE FROM {c['ilines']} WHERE {c['iid']}=?", (inv_id,))
+        if kind == "purchase":   # فاتورة خدمة: بنودها تُحذف، وأمر الخدمة المصدر يعود مفتوحاً للفوترة
+            svc_order = conn.execute("SELECT order_id FROM purchase_invoices WHERE purchase_id=? AND invoice_kind='service'",
+                                     (inv_id,)).fetchone()
+            conn.execute("DELETE FROM purchase_service_lines WHERE purchase_id=?", (inv_id,))
+            if svc_order and svc_order[0]:
+                conn.execute("UPDATE purchase_orders SET status='جديد' WHERE order_id=? AND order_kind='service'",
+                             (svc_order[0],))
         conn.execute(f"DELETE FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,))
         if kind == "purchase":
             _delete_doc_attachments(conn, "purchase", inv_id)
@@ -4850,7 +4882,17 @@ def expense_groups(conn, d_from, d_to):
     for _, typ, code, _, amt in journal_pl(conn, d_from, d_to):
         if typ == TYPE_EXP:
             out[opex_group_of(code)] += amt
+    for code, _n, amt in service_expense_rows(conn, d_from, d_to, by="code"):
+        out[opex_group_of(code)] += amt
     return out
+
+
+def service_expense_rows(conn, d_from, d_to, by="name"):
+    """مصروفات فواتير الخدمات من الموردين في الفترة: [(اسم أو كود الحساب، عدد البنود، المبلغ قبل الضريبة)]."""
+    col = "l.account_name" if by == "name" else "l.account_code"
+    return conn.execute(f"SELECT {col}, COUNT(*), SUM(l.subtotal) FROM purchase_service_lines l "
+                        f"JOIN purchase_invoices h ON h.purchase_id=l.purchase_id "
+                        f"WHERE h.purchase_date BETWEEN ? AND ? GROUP BY {col}", (d_from, d_to)).fetchall()
 
 
 def discount_totals(conn, d_from, d_to, by_month=False):
@@ -5232,7 +5274,7 @@ def rep_rep_performance(p):
                                             "WHERE discount_date BETWEEN ? AND ?", (a, b)):
             agg[who(code, d)]["sales" if k == DISC_SALES else "purch"] -= sub or 0
         for code, d, sub, rep in conn.execute("SELECT supplier_code, purchase_date, subtotal, purchase_rep FROM purchase_invoices "
-                                              "WHERE purchase_date BETWEEN ? AND ?", (a, b)):
+                                              "WHERE purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service'", (a, b)):
             g = agg[who(code, d, rep)]
             g["purch"] += sub or 0
             g["n_p"] += 1
@@ -6158,7 +6200,8 @@ def integrity_check():
                 [r[0] for r in q(f"SELECT COALESCE(h.invoice_no, h.{c['iid']}) FROM {c['inv']} h LEFT JOIN "
                                  f"(SELECT {c['iid']} k, SUM(subtotal) s, SUM(vat_amount) v, SUM(total_amount) t FROM {c['ilines']} "
                                  f"GROUP BY {c['iid']}) l ON l.k=h.{c['iid']} "
-                                 f"WHERE COALESCE(h.source_type,'') != 'HansaWorld' AND (ABS(h.subtotal-COALESCE(l.s,0))>0.05 "
+                                 f"WHERE COALESCE(h.source_type,'') NOT IN ('HansaWorld', 'خدمة') "
+                                 f"AND (ABS(h.subtotal-COALESCE(l.s,0))>0.05 "
                                  f"OR ABS(h.vat_amount-COALESCE(l.v,0))>0.05 OR ABS(h.total_amount-COALESCE(l.t,0))>0.05)")])
             add("خطأ", f"فواتير {label}", "ضريبة البند لا تساوي 15% من قيمته",
                 [r[0] for r in q(f"SELECT DISTINCT {c['iid']} FROM {c['ilines']} "
@@ -6176,7 +6219,13 @@ def integrity_check():
                 # فواتير HansaWorld التاريخية مستوردة بالإجمالي فقط (الأصناف في سجل حركات الأصناف المستوردة)
                 [r[0] for r in q(f"SELECT COALESCE(invoice_no, {c['iid']}) FROM {c['inv']} h WHERE NOT EXISTS "
                                  f"(SELECT 1 FROM {c['ilines']} l WHERE l.{c['iid']}=h.{c['iid']}) "
-                                 f"AND COALESCE(h.source_type,'') != 'HansaWorld'")])
+                                 f"AND COALESCE(h.source_type,'') NOT IN ('HansaWorld', 'خدمة')")])
+            if kind == "purchase":
+                add("خطأ", "فواتير الخدمات", "إجمالي فاتورة الخدمة لا يساوي مجموع بنودها أو بلا بنود",
+                    [r[0] for r in q("SELECT COALESCE(h.invoice_no, h.purchase_id) FROM purchase_invoices h LEFT JOIN "
+                                     "(SELECT purchase_id k, SUM(subtotal) s, SUM(vat_amount) v FROM purchase_service_lines "
+                                     "GROUP BY purchase_id) l ON l.k=h.purchase_id WHERE h.invoice_kind='service' AND "
+                                     "(l.k IS NULL OR ABS(h.subtotal-l.s)>0.05 OR ABS(h.vat_amount-l.v)>0.05)")])
             add("خطأ", f"أوامر {label}", "الكمية المنفذة أو المفوترة تتجاوز كمية الأمر",
                 [r[0] for r in q(f"SELECT DISTINCT order_id FROM {c['olines']} WHERE {c['done']} > quantity + {EPS} "
                                  f"OR invoiced_qty > {c['done']} + {EPS}")])
@@ -6898,7 +6947,7 @@ def rep_pur_supplier(p):
     with db() as conn:
         s = {c: (name, n, sub or 0, vat or 0) for c, name, n, sub, vat in conn.execute(
             "SELECT supplier_code, MAX(supplier_name), COUNT(*), SUM(subtotal), SUM(vat_amount) FROM purchase_invoices "
-            "WHERE purchase_date BETWEEN ? AND ? GROUP BY supplier_code", (a, b))}
+            "WHERE purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service' GROUP BY supplier_code", (a, b))}
         rt = {c: [name, sub or 0] for c, name, sub in conn.execute(
             "SELECT party_code, MAX(party_name), SUM(subtotal) FROM returns_invoices WHERE return_type=? "
             "AND return_date BETWEEN ? AND ? GROUP BY party_code", (PURCHASE_RETURN, a, b))}
@@ -7400,7 +7449,8 @@ def rep_kpi(p):
                             "AND return_date BETWEEN ? AND ?", (SALES_RETURN, a, b))
         (cogs,) = one("SELECT SUM(l.quantity*l.unit_cost) FROM sales_invoice_lines l JOIN sales_invoices h ON h.invoice_id=l.invoice_id "
                       "WHERE h.invoice_date BETWEEN ? AND ?", (a, b))
-        (pur,) = one("SELECT SUM(subtotal) FROM purchase_invoices WHERE purchase_date BETWEEN ? AND ?", (a, b))
+        (pur,) = one("SELECT SUM(subtotal) FROM purchase_invoices WHERE purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service'",
+                     (a, b))
         (exp,) = one("SELECT SUM(amount) FROM cash_transactions WHERE trans_type='صرف' AND category=? AND trans_date BETWEEN ? AND ?",
                      (CAT_EXPENSE, a, b))
         j_exp, other_inc = journal_pl_totals(conn, a, b)
@@ -7974,7 +8024,7 @@ def fetch_dashboard_charts(months=6):
         sales = monthly("SELECT substr(invoice_date,1,7), SUM(subtotal) FROM sales_invoices "
                         "WHERE substr(invoice_date,1,7) BETWEEN ? AND ? GROUP BY 1", k1, k2)
         purch = monthly("SELECT substr(purchase_date,1,7), SUM(subtotal) FROM purchase_invoices "
-                        "WHERE substr(purchase_date,1,7) BETWEEN ? AND ? GROUP BY 1", k1, k2)
+                        "WHERE substr(purchase_date,1,7) BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service' GROUP BY 1", k1, k2)
         rets = defaultdict(dict)
         for typ, k, v in conn.execute("SELECT return_type, substr(return_date,1,7), SUM(subtotal) FROM returns_invoices "
                                       "WHERE substr(return_date,1,7) BETWEEN ? AND ? GROUP BY 1, 2", (k1, k2)):

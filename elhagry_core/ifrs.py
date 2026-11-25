@@ -525,3 +525,87 @@ def statement_report(fs, key):
         rep = Report(ar, [("الإيضاح / البند", "t"), ("المعيار / Line item", "t"), ("الحساب", "t"), ("الفترة الحالية", "m"),
                           ("المقارنة", "m")], rows, None, notes, sub)
     return rep
+
+
+# ============================================================
+# مخصص الزكاة وضريبة الدخل (IAS 12) + تسجيل القوائم كمجموعة تقارير مستقلة
+# ============================================================
+ZAKAT_RATE = 0.025   # 2.5% من الوعاء الزكوي (السنة الهجرية؛ للسنة الميلادية تُعدَّل بنسبة 365/354 وفق لائحة الهيئة)
+
+
+def zakat_provision(d_from, d_to):
+    """حركة مخصص الزكاة وضريبة الدخل للفترة من الدفتر العام + وعاء زكوي تقديري (إرشادي فقط)."""
+    a, b = _parse(d_from), _parse(d_to)
+    m = ifrs_map()
+    info, data = L.gl_balances(a.isoformat(), b.isoformat())
+    opening = charge = paid = expense = 0.0
+    accounts = []
+    for acc, (o, dr, cr) in data.items():
+        cat = classify(acc, info, m)
+        name = (info.get(acc) or {}).get("name") or acc
+        if cat == "zakat_payable":
+            opening += -o
+            charge += cr
+            paid += dr
+            accounts.append((acc, name, "مخصص (مطلوبات)", -o, cr, dr, -(o + dr - cr)))
+        elif cat == "zakat":
+            expense += dr - cr
+            accounts.append((acc, name, "مصروف (ربح أو خسارة)", 0.0, dr, cr, dr - cr))
+    close = {acc: o + dr - cr for acc, (o, dr, cr) in data.items()}
+    pos = _position(info, close, m)
+    equity = pos.get(*EQUITY_CATS)
+    ncl = pos.get("borrowings", "employee_benefits")
+    nca = pos.get("ppe", "acc_dep", "other_nc_assets")
+    base = round(equity + ncl - nca, 2)
+    est = round(max(base, 0.0) * ZAKAT_RATE, 2)
+    return dict(opening=round(opening, 2), charge=round(charge, 2), paid=round(paid, 2),
+                closing=round(opening + charge - paid, 2), expense=round(expense, 2), accounts=sorted(accounts),
+                equity=round(equity, 2), ncl=round(ncl, 2), nca=round(nca, 2), base=base, estimate=est,
+                gap=round(est - (opening + charge - paid), 2))
+
+
+def rep_zakat(p):
+    a, b = p.get("d_from") or f"{date.today().year}-01-01", p.get("d_to") or date.today().isoformat()
+    z = zakat_provision(a, b)
+    rows = [("▸ حركة مخصص الزكاة وضريبة الدخل (IAS 12)", None),
+            ("    رصيد المخصص في بداية الفترة", z["opening"]),
+            ("    (+) المكوَّن خلال الفترة (المحمَّل على الربح أو الخسارة)", z["charge"]),
+            ("    (−) المسدَّد للهيئة خلال الفترة", -z["paid"]),
+            ("رصيد المخصص في نهاية الفترة (المطلوبات المتداولة)", z["closing"]),
+            ("مصروف الزكاة وضريبة الدخل في قائمة الدخل للفترة", z["expense"]),
+            ("▸ الوعاء الزكوي التقديري (إرشادي — طريقة صافي الأصول المبسطة)", None),
+            ("    (+) حقوق الملكية في نهاية الفترة (شاملة ربح الفترة)", z["equity"]),
+            ("    (+) المطلوبات غير المتداولة (قروض ونهاية خدمة)", z["ncl"]),
+            ("    (−) صافي الأصول غير المتداولة (ممتلكات ومعدات وأخرى)", -z["nca"]),
+            ("الوعاء الزكوي التقديري", z["base"]),
+            (f"الزكاة التقديرية بنسبة {ZAKAT_RATE:.1%}", z["estimate"]),
+            ("الفرق: التقديري − رصيد المخصص (قيد استكمال مقترح إن كان موجباً)", z["gap"])]
+    rows += [("▸ حسابات الزكاة وضريبة الدخل في الدليل", None)]
+    rows += [(f"    {c} - {n} ({t}): أول {o:,.2f} | مدين {dr:,.2f} | دائن {cr:,.2f}", bal)
+             for c, n, t, o, dr, cr, bal in z["accounts"]]
+    notes = ["المعيار IAS 12 (ضرائب الدخل)، وتُعرض الزكاة بالطريقة نفسها وفق إرشادات SOCPA ولائحة هيئة الزكاة والضريبة "
+             "والجمارك (ZATCA): يُحمَّل المخصص بعد «صافي الربح قبل الزكاة وضريبة الدخل».",
+             "الوعاء الزكوي هنا تقدير إرشادي مبسط من القوائم المالية؛ الإقرار الرسمي يحتسب الوعاء وفق اللائحة "
+             "(إضافات وحسميات وتعديلات صافي الربح) ويعتمده المحاسب القانوني.",
+             "لتسجيل المخصص: قيد يومية من ح/ مصاريف الزكاة إلى ح/ الزكاة والضريبة المستحقة."]
+    return Report("مخصص الزكاة وضريبة الدخل (IAS 12)", [("البند", "t"), ("المبلغ (SAR)", "m")], rows, None, notes,
+                  f"من {a} إلى {b}")
+
+
+def _rep_statement(key):
+    def run(p):
+        a = p.get("d_from") or f"{date.today().year}-01-01"
+        b = p.get("d_to") or date.today().isoformat()
+        return statement_report(ifrs_statements(a, b), key)
+    return run
+
+
+E.register_report_group("ifrs", "📑 القوائم المالية (IFRS / IAS) والزكاة", [
+    ("ifrs_sfp", "قائمة المركز المالي — IAS 1", _rep_statement("sfp"), STATEMENT_INFO["sfp"][4]),
+    ("ifrs_pl", "قائمة الربح أو الخسارة والدخل الشامل — IAS 1 & IFRS 15", _rep_statement("pl"), STATEMENT_INFO["pl"][4]),
+    ("ifrs_cf", "قائمة التدفقات النقدية — IAS 7", _rep_statement("cf"), STATEMENT_INFO["cf"][4]),
+    ("ifrs_soce", "قائمة التغيرات في حقوق الملكية — IAS 1", _rep_statement("soce"), STATEMENT_INFO["soce"][4]),
+    ("ifrs_notes", "الإيضاحات والسياسات المحاسبية — IAS 1 & IAS 8", _rep_statement("notes"), STATEMENT_INFO["notes"][4]),
+    ("zakat", "مخصص الزكاة وضريبة الدخل — IAS 12", rep_zakat,
+     "حركة المخصص (أول المدة، المكوَّن، المسدَّد، آخر المدة) ومصروف الفترة، مع وعاء زكوي تقديري إرشادي 2.5%."),
+])

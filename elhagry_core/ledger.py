@@ -283,6 +283,16 @@ def _post_purchase_invoice(conn, A, pid):
                              "AND receipt_line_id IS NOT NULL", (pid,)).fetchone()
     net = _r(total) - _r(vat)
     e = _Entry(d, str(no), f"فاتورة مشتريات {no} - {name}")
+    svc = conn.execute("SELECT account_code, COALESCE(NULLIF(description,''), account_name), subtotal "
+                       "FROM purchase_service_lines WHERE purchase_id=? ORDER BY line_id", (pid,)).fetchall()
+    if svc:
+        # فاتورة خدمة: من ح/ المصروف المختار لكل بند (بلا مخزون) + ضريبة المدخلات  إلى ح/ المورد
+        e = _Entry(d, str(no), f"فاتورة خدمة {no} - {name}")
+        for acc, memo, sub in svc:
+            e.dr(acc, sub, memo)
+        e.dr(A["gl_acc_vat_in"], vat, "ضريبة المدخلات 15%")
+        e.cr(A["gl_acc_ap"], total, f"مستحقات المورد {name}", code)
+        return [e]
     e.dr(A["gl_acc_grni"], linked, "تسوية البضاعة المستلمة")
     if src == "HansaWorld":
         # فاتورة تاريخية مستوردة بالإجمالي فقط (بلا أصناف): المخزون الفعلي أُدخل كرصيد افتتاحي من ملف التكلفة،

@@ -1081,6 +1081,13 @@ def show_invoice_lines(kind, inv_id):
                                 "COALESCE(production_date,''), COALESCE(expiry_date,'') FROM purchase_invoice_lines "
                                 "WHERE purchase_id=? ORDER BY line_id", (inv_id,)).fetchall()
             cols = ["الكود", "الصنف", "الكمية", "الوحدة", "التكلفة", "قبل الضريبة", "الضريبة", "الإجمالي", "الإنتاج", "الانتهاء"]
+            if not rows:   # فاتورة خدمة: حسابات المصروفات (لا أصناف ولا مخزن)
+                svc = F.service_lines(purchase_id=inv_id)
+                if svc:
+                    st.caption("🧰 فاتورة خدمة: بنود مصروفات مرحّلة لحساباتها مباشرة (بدون أصناف ولا حركة مخزنية).")
+                    table(pd.DataFrame(svc, columns=["حساب المصروف", "اسم الحساب", "البيان", "قبل الضريبة", "الضريبة",
+                                                     "الإجمالي"]), money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"])
+                    return
     table(pd.DataFrame(rows, columns=cols), money_cols=["السعر", "الخصم الخاص", "الخاضع للضريبة", "الضريبة", "الإجمالي",
                                                          "التكلفة", "قبل الضريبة"], qty_cols=["الكمية"])
 
@@ -1452,6 +1459,8 @@ def page_flow(kind):
         views.append(("unbilled", "📋 غير المفوتر (مبيعات + مشتريات)"))
     if can(f"{kind}.discount"):
         views.append(("disc", "🏷️ تسجيل خصم لاحق / إشعار دائن"))
+    if not sales and (can("purchase.invoices") or can("purchase.orders_create")):
+        views.append(("svc", "🧰 فواتير الخدمات (مصروفات)"))
     if not views:
         st.warning("لا توجد صلاحيات تفصيلية متاحة لك في هذه الصفحة.")
         return
@@ -1478,8 +1487,113 @@ def page_flow(kind):
         invoices_table(kind)
     elif view == "unbilled":
         unbilled_section(kind)
+    elif view == "svc":
+        services_section()
     else:
         discount_section(kind)
+
+
+# ---------- 🧰 فواتير الخدمات من الموردين (بدون أصناف ولا مخزن)
+def _service_lines_editor(key):
+    """محرر بنود الخدمة: حساب المصروف (من الدليل) + البيان + القيمة قبل الضريبة + خاضع للضريبة. يرجع (البنود، الإجماليات)."""
+    accs = F.expense_accounts()
+    labels = [f"{c} - {n}" for c, n in accs]
+    base = pd.DataFrame([dict(حساب_المصروف="", البيان="", القيمة=0.0, ضريبة=True)])
+    ed = st.data_editor(base, key=key, num_rows="dynamic", hide_index=True, width="stretch",
+                        column_config={
+                            "حساب_المصروف": st.column_config.SelectboxColumn(
+                                "نوع الخدمة / حساب المصروف", options=labels, required=True, width="large",
+                                help="كل حسابات المصروفات في الدليل: إيجار مخزن، إيجار عربيات ونقل، صيانة، أي خدمة أخرى"),
+                            "البيان": st.column_config.TextColumn("البيان", width="medium"),
+                            "القيمة": st.column_config.NumberColumn("القيمة قبل الضريبة (SAR)", min_value=0.0, format="%.2f"),
+                            "ضريبة": st.column_config.CheckboxColumn("خاضع لضريبة 15%")})
+    lines = []
+    for r in ed.itertuples():
+        acc = (r.حساب_المصروف or "").split(" - ")[0].strip()
+        if acc or (r.القيمة or 0) > 0:
+            lines.append(dict(account=acc, description=r.البيان or "", amount=float(r.القيمة or 0), vat=bool(r.ضريبة)))
+    sub = round(sum(l["amount"] for l in lines), 2)
+    vat = round(sum(round(l["amount"] * F.VAT_RATE, 2) for l in lines if l["vat"]), 2)
+    m = st.columns(3)
+    m[0].metric("قبل الضريبة", money(sub))
+    m[1].metric("ضريبة المدخلات", money(vat))
+    m[2].metric("الإجمالي المستحق للمورد", money(sub + vat))
+    return lines
+
+
+def services_section():
+    st.caption("🧰 الخدمة تُرحَّل مباشرة لحساب المصروف المختار (من ح/ المصروف + ضريبة المدخلات إلى ح/ المورد) وتظهر في "
+               "المصروفات وقائمة الدخل وكشف حساب المورد والفواتير المفتوحة وقت السداد — بدون أصناف ولا مخزن ولا كارت صنف.")
+    sups = dict(partners("supplier"))
+    tabs = []
+    if can("purchase.invoices"):
+        tabs.append(("inv", "🧾 فاتورة خدمة مباشرة"))
+    if can("purchase.orders_create"):
+        tabs.append(("ord", "📝 أمر توريد «خدمة» (يتخطى الاستلام)"))
+    tabs.append(("log", "📋 سجل فواتير الخدمات"))
+    parts = dict(zip([k for k, _ in tabs], st.tabs([t for _, t in tabs])))
+    if "inv" in parts:
+        with parts["inv"]:
+            c1, c2, c3 = st.columns([2, 1, 1])
+            sup = c1.selectbox("المورد", list(sups), format_func=lambda c: f"{c} - {sups[c]}", index=None,
+                               key="svc_sup", placeholder="ابحث بالاسم أو الكود")
+            d = c2.date_input("تاريخ الفاتورة", date.today(), key="svc_date", format="YYYY-MM-DD")
+            ref = c3.text_input("رقم فاتورة المورد", key="svc_ref")
+            lines = _service_lines_editor("svc_lines")
+            notes = st.text_input("ملاحظات", key="svc_notes")
+            if st.button("💾 حفظ فاتورة الخدمة", type="primary", key="svc_save", disabled=not sup):
+                ok, res = run_safe(F.save_service_invoice, d.isoformat(), (sup, sups[sup]), lines, notes, ref)
+                if ok:
+                    for k in ("svc_lines", "svc_notes", "svc_ref"):
+                        st.session_state.pop(k, None)
+                    flash(f"تم حفظ فاتورة الخدمة {F.invoice_number('purchase', res[0])} بإجمالي {money(res[1])} ر.س "
+                          "وترحيلها للمصروفات وحساب المورد.")
+                    chain_open({"t": "invoice", "k": "purchase", "id": res[0]})
+                    st.rerun()
+    if "ord" in parts:
+        with parts["ord"]:
+            c1, c2 = st.columns([2, 1])
+            sup = c1.selectbox("المورد", list(sups), format_func=lambda c: f"{c} - {sups[c]}", index=None,
+                               key="svco_sup", placeholder="ابحث بالاسم أو الكود")
+            d = c2.date_input("تاريخ الأمر", date.today(), key="svco_date", format="YYYY-MM-DD")
+            lines = _service_lines_editor("svco_lines")
+            notes = st.text_input("ملاحظات الأمر", key="svco_notes")
+            if st.button("💾 حفظ أمر الخدمة", type="primary", key="svco_save", disabled=not sup):
+                ok, oid = run_safe(F.create_service_order, d.isoformat(), (sup, sups[sup]), lines, notes)
+                if ok:
+                    for k in ("svco_lines", "svco_notes"):
+                        st.session_state.pop(k, None)
+                    flash(f"تم حفظ أمر الخدمة رقم {oid}. أصدر فاتورته من القائمة أدناه (بدون استلام مخزني).")
+                    st.rerun()
+            st.markdown("##### أوامر الخدمة المفتوحة ← فاتورة مباشرة")
+            orders = F.service_orders()
+            if not orders:
+                st.caption("لا توجد أوامر خدمة مفتوحة.")
+            else:
+                opts = {o["order_id"]: f"أمر {o['order_id']} — {o['name']} ({o['date']}) — {money(o['total'])}" for o in orders}
+                c1, c2, c3 = st.columns([2, 1, 1])
+                oid = c1.selectbox("أمر الخدمة", list(opts), format_func=opts.get, key="svco_pick")
+                d2 = c2.date_input("تاريخ الفاتورة", date.today(), key="svco_inv_date", format="YYYY-MM-DD")
+                ref2 = c3.text_input("رقم فاتورة المورد", key="svco_ref")
+                if oid:
+                    table(pd.DataFrame(F.service_lines(order_id=oid), columns=["حساب المصروف", "اسم الحساب", "البيان",
+                                                                              "قبل الضريبة", "الضريبة", "الإجمالي"]),
+                          money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], height=180)
+                if st.button("🧾 إصدار فاتورة الخدمة من الأمر", type="primary", key="svco_inv", disabled=not oid):
+                    ok, res = run_safe(F.save_service_invoice, d2.isoformat(), None, None, "", ref2, oid)
+                    if ok:
+                        flash(f"تم إصدار فاتورة الخدمة {F.invoice_number('purchase', res[0])} من الأمر {oid}.")
+                        chain_open({"t": "invoice", "k": "purchase", "id": res[0]})
+                        st.rerun()
+    with parts["log"]:
+        with F.db() as conn:
+            rows = conn.execute("SELECT purchase_id, COALESCE(invoice_no, purchase_id), purchase_date, supplier_code || ' - ' || "
+                                "supplier_name, COALESCE(order_id,''), subtotal, vat_amount, total_amount, status "
+                                "FROM purchase_invoices WHERE invoice_kind='service' ORDER BY purchase_id DESC LIMIT 300").fetchall()
+        df = pd.DataFrame([r[1:] for r in rows], columns=["رقم الفاتورة", "التاريخ", "المورد", "من أمر", "قبل الضريبة",
+                                                          "الضريبة", "الإجمالي", "الحالة"])
+        table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], height=360,
+              quick_view=[{"t": "invoice", "k": "purchase", "id": r[0]} for r in rows], qv_key="svc_log")
 
 
 # ============================================================
@@ -1747,15 +1861,52 @@ def page_reports():
     workspace("report")
 
 
+REPORT_SECTIONS = [   # كل مجموعة تقارير في قسم واحد فقط (لا يدخل تقرير في آخر)
+    ("📑 القوائم المالية (IFRS / IAS) والزكاة", ("ifrs", "ledger")),
+    ("💳 المديونيات والأرصدة", ("debts",)),
+    ("🏭 المخزون والحركة", ("stock", "expiry")),
+    ("📈 المبيعات والمشتريات والأوامر", ("salesmgr", "sales", "purch", "orders")),
+    ("💰 الخزينة والضريبة والملخص", ("exec", "cash", "tax", "plan")),
+]
+
+
+def _report_sections():
+    """[(القسم، [(المجموعة، [(المفتاح، العنوان، الوصف)])])] حسب صلاحيات المستخدم. أي مجموعة جديدة غير مصنفة تذهب لقسم «أخرى»."""
+    by_key = {g: (title, [(k, t, d) for k, t, _, d in its if can_report(k)])
+              for g, (title, its) in zip(F.REPORT_GROUP_KEYS, F.REPORT_CATALOG)}
+    placed = {g for _, gs in REPORT_SECTIONS for g in gs}
+    sections = list(REPORT_SECTIONS) + [("🗂️ تقارير أخرى", tuple(g for g in by_key if g not in placed))]
+    out = []
+    for name, gs in sections:
+        groups = [by_key[g] for g in gs if g in by_key and by_key[g][1]]
+        if groups:
+            out.append((name, groups))
+    return out
+
+
 def reports_body():
-    catalog = [(g, [(k, t, d) for k, t, _, d in its if can_report(k)]) for g, its in F.REPORT_CATALOG]
-    catalog = [(g, its) for g, its in catalog if its]
-    if not catalog:
+    sections = _report_sections()
+    if not sections:
         st.warning("لا توجد تقارير مسموح بها.")
         return
+    names = [n for n, _ in sections]
+    if st.session_state.get("rep_section") not in names:
+        cur_group = st.session_state.get("rep_group") or F.REPORT_CATALOG[0][0]   # الافتراضي: تقرير مدير المبيعات
+        st.session_state["rep_section"] = next((n for n, gs in sections if any(g == cur_group for g, _ in gs)), names[0])
+    sec = st.segmented_control("القسم", names, key="rep_section", required=True, label_visibility="collapsed")
+    sec = sec or names[0]
+    catalog = dict(sections)[sec]
+    groups = [g for g, _ in catalog]
+    # عنصر «المجموعة» بمفتاح مستقل لكل قسم (حتى لا يبقى معروضاً اسم مجموعة من قسم آخر)، و rep_group هو القيمة المحفوظة
+    gkey = f"rep_group_w{names.index(sec)}"
+    want = st.session_state.get("rep_group")
+    if want in groups and st.session_state.get(gkey) != want:
+        st.session_state[gkey] = want
     c1, c2 = st.columns(2)
     with c1:
-        group = st.selectbox("المجموعة", [g for g, _ in catalog], key="rep_group")
+        group = st.selectbox("المجموعة", groups, key=gkey,
+                             on_change=lambda: st.session_state.__setitem__("rep_group", st.session_state[gkey]))
+    st.session_state["rep_group"] = group
     its = dict(catalog)[group]
     with c2:
         key = st.selectbox("التقرير", [k for k, _, _ in its], format_func=lambda k: F.REPORT_INDEX[k][0], key="rep_key")
@@ -1775,6 +1926,17 @@ def reports_body():
                                   key=f"pt_mode_{key}")
         params["nonzero"] = c2.checkbox("الأرصدة غير الصفرية فقط", key=f"pt_nz_{key}")
         params["shared_only"] = c3.checkbox("الأطراف المشتركة (عميل ومورد) فقط", key=f"pt_sh_{key}")
+    if key == "party_debts":
+        c1, c2, c3 = st.columns([1.2, 2, 1.3])
+        params["ptype"] = c1.selectbox("نوع الطرف", list(F.PTYPES), format_func=F.PTYPES.get, key="pd_type")
+        params["q"] = c2.text_input("🔎 بحث (الاسم / الكود / الهاتف / الرقم الضريبي)", key="pd_q")
+        c3.selectbox("الفرع", ["كل الفروع"], key="pd_branch", disabled=True,
+                     help="لا توجد فروع معرّفة في النظام بعد؛ الفلتر يُفعَّل عند إضافة حقل الفرع للأطراف.")
+        c1, c2 = st.columns(2)
+        params["merge_shared"] = c1.toggle("👥 المشتركين: دمج العميل والمورد نفسه في سطر واحد", value=True, key="pd_merge",
+                                           help="يبقي كل العملاء والموردين ظاهرين، ويجمع الكيان المشترك في سطر واحد: "
+                                                "رصيد العميل / رصيد المورد / الصافي بعد المقاصة.")
+        params["nonzero"] = c2.checkbox("الأرصدة غير الصفرية فقط", value=True, key="pd_nz")
     if key == "sales_mgr":
         c1, c2 = st.columns(2)
         reps = [""] + F.rep_names() + [F.NO_REP]
@@ -1788,6 +1950,17 @@ def reports_body():
     if not ok:
         return
     extra = f"_{params['mode']}{int(params['nonzero'])}{int(params['shared_only'])}" if key in F.PARTY_REPORTS else ""
+    if key == "party_debts":
+        extra = f"_{params['ptype']}{int(params['merge_shared'])}{int(params['nonzero'])}_{abs(hash(params['q'])) % 10**6}"
+        steps = []
+        for r in rep.rows:
+            c_code = str(r[0]).split(" ، ")[0] if r[0] not in ("", "-") else None
+            s_code = str(r[1]).split(" ، ")[0] if r[1] not in ("", "-") else None
+            role = "both" if (c_code and s_code) else ("customer" if c_code else "supplier")
+            steps.append({"t": "partner", "role": role, "code": c_code or s_code})
+        st.caption("👁️ العين تفتح كشف الطرف في نافذة عائمة (للمشترك: كشف المقاصة الموحد عميلاً ومورداً).")
+        render_report(rep, f"{key}_{d1}_{d2}{extra}", key=key, quick_view=steps)
+        return
     render_report(rep, f"{key}_{d1}_{d2}{extra}", key=key)
 
 
@@ -1828,7 +2001,7 @@ def _drill(key, rep, idx):
             st.rerun()
 
 
-def render_report(rep, dl_key, height=None, key=None):
+def render_report(rep, dl_key, height=None, key=None, quick_view=None):
     """عرض تقرير (جدول قابل للتمرير + رسم + ملاحظات + تصدير Excel/PDF عند الطلب). مشترك بين الصفحات."""
     st.markdown(f"### {rep.title}")
     if rep.subtitle:
@@ -1849,7 +2022,9 @@ def render_report(rep, dl_key, height=None, key=None):
     sel = table(df, money_cols=[c for c, k in kinds.items() if k == "m"], qty_cols=[c for c, k in kinds.items() if k == "q"],
                 pct_cols=[c for c, k in kinds.items() if k == "p"], height=height or min(560, 60 + 35 * len(df)),
                 select_key=sel_key, cards=True if drill else None, reverse=not getattr(rep, "ltr", False),
-                highlight=[cols[i] for i in getattr(rep, "highlight", ())])
+                highlight=[cols[i] for i in getattr(rep, "highlight", ())],
+                quick_view=(quick_view + [None] * (len(df) - len(quick_view))) if quick_view is not None else None,
+                qv_key=f"qv_{dl_key}" if quick_view is not None else None)
     if drill:
         idx = sel[0] if sel else None
         if open_once(sel_key, idx):
@@ -3104,13 +3279,16 @@ def voucher_form(in_workspace=False):
 
 def _allocation_grid(t_type, party, amount):
     """توزيع مبلغ السند على الفواتير المفتوحة للطرف (تلقائي الأقدم فالأحدث + تعديل يدوي). يرجع {inv_id: مبلغ}."""
-    if not st.toggle("توزيع السند على عدة فواتير مفتوحة", key="cv_spread"):
-        return {}
     kind = "sales" if t_type == "قبض" else "purchase"
     invs = F.party_open_invoices(kind, party[0])
+    st.markdown(f"##### 📑 فواتير {'العميل' if kind == 'sales' else 'المورد'} المفتوحة والمسددة جزئياً (SAR)")
     if not invs:
-        st.info("لا توجد فواتير مفتوحة لهذا الطرف؛ سيُسجَّل السند دفعة تحت الحساب.")
+        st.info("لا توجد فواتير مفتوحة أو مسددة جزئياً لهذا الطرف؛ سيُسجَّل السند دفعة تحت الحساب.")
         return {}
+    n_part = sum(1 for r in invs if r["status"] != "مفتوحة")
+    st.caption(f"{len(invs)} فاتورة ({len(invs) - n_part} مفتوحة • {n_part} مسددة جزئياً) — المتبقي المستحق "
+               f"**{money(sum(r['remaining'] for r in invs))}**. أدخل «المخصص من السند» لكل فاتورة (جزئي أو كامل)، "
+               "أو اضغط التوزيع التلقائي؛ بدون تخصيص يُسجَّل السند على الفاتورة المختارة أعلاه أو تحت الحساب.")
     sig = (kind, party[0])
     plan = st.session_state.get("cv_alloc_plan")
     if not plan or plan[0] != sig:
@@ -3121,11 +3299,11 @@ def _allocation_grid(t_type, party, amount):
         else:
             plan = (sig, F.fifo_allocation(invs, amount), plan[2] + 1)
     st.session_state["cv_alloc_plan"] = plan
-    df = pd.DataFrame([dict(inv_id=r["inv_id"], رقم=r["no"], التاريخ=r["date"], الإجمالي=r["total"],
+    df = pd.DataFrame([dict(inv_id=r["inv_id"], رقم=r["no"], التاريخ=r["date"], الحالة=r["status"], الإجمالي=r["total"],
                             المسدد_سابقاً=r["paid"], المتبقي=r["remaining"], المخصص=plan[1].get(r["inv_id"], 0.0))
                        for r in invs])
     ed = st.data_editor(df, key=f"cv_alloc_ed_{sig[1]}_{plan[2]}", hide_index=True, width="stretch",
-                        disabled=["رقم", "التاريخ", "الإجمالي", "المسدد_سابقاً", "المتبقي"],
+                        disabled=["رقم", "التاريخ", "الحالة", "الإجمالي", "المسدد_سابقاً", "المتبقي"],
                         column_config={"inv_id": None,
                                        "المسدد_سابقاً": st.column_config.NumberColumn("المسدد سابقاً", format="%.2f"),
                                        "المخصص": st.column_config.NumberColumn("المخصص من السند", min_value=0.0,
@@ -3276,8 +3454,9 @@ def orders_section(kind):
     with F.db() as conn:
         rows = conn.execute(f"SELECT o.order_id, o.order_date, o.{c['pname']}, o.status, o.total_amount, "
                             f"COALESCE(SUM(l.quantity),0), COALESCE(SUM(l.{c['done']}),0) FROM {c['order']} o "
-                            f"LEFT JOIN {c['olines']} l ON l.order_id=o.order_id GROUP BY o.order_id "
-                            f"ORDER BY o.order_id DESC LIMIT 300").fetchall()
+                            f"LEFT JOIN {c['olines']} l ON l.order_id=o.order_id "
+                            + ("" if sales else "WHERE COALESCE(o.order_kind,'')<>'service' ")
+                            + "GROUP BY o.order_id ORDER BY o.order_id DESC LIMIT 300").fetchall()
     st.markdown(f"#### 📋 {'أوامر البيع' if sales else 'أوامر الشراء'}")
     df = pd.DataFrame([(r[0], r[1], r[2], r[3], r[4], (r[6] / r[5] * 100) if r[5] else 0.0) for r in rows],
                       columns=["رقم الأمر", "التاريخ", who, "الحالة", "الإجمالي", "% المنفّذ"])
@@ -3300,7 +3479,8 @@ def fulfil_section(kind):
     ph = ",".join("?" * len(F.OPEN_BLOCKED))
     with F.db() as conn:
         orders = conn.execute(f"SELECT order_id, order_date, {c['pname']}, status FROM {c['order']} WHERE status NOT IN ({ph}) "
-                              f"ORDER BY order_id DESC", F.OPEN_BLOCKED).fetchall()
+                              + ("" if sales else "AND COALESCE(order_kind,'')<>'service' ")
+                              + "ORDER BY order_id DESC", F.OPEN_BLOCKED).fetchall()
     opts = {o[0]: f"أمر {o[0]} — {o[2]} ({o[1]}) — {o[3]}" for o in orders}
     key = f"ful_order_{kind}"
     if st.session_state.get(key) not in opts:
@@ -3711,7 +3891,7 @@ def _step_label(step):
         if t == "invoice":
             return f"{_kind_noun(step['k'])['inv']} {F.invoice_number(step['k'], step['id'])}"
         if t == "partner":
-            return f"{'العميل' if step['role'] == 'customer' else 'المورد'} {step['code']}"
+            return f"{ {'customer': 'العميل', 'supplier': 'المورد'}.get(step['role'], 'العميل/المورد')} {step['code']}"
         if t == "item":
             return f"صنف {step['code']}"
         if t == "account":
@@ -3731,6 +3911,8 @@ def _step_allowed(step):
                 "review": f"{k}.invoices", "invoice": f"{k}.invoices"}[t]
         return can(need) or (t == "invoice" and can(f"{k}.direct"))
     if t == "partner":
+        if step["role"] == "both":
+            return can_fin("customer") and can_fin("supplier")
         return can("customers" if step["role"] == "customer" else "suppliers") or can_fin(step["role"])
     if t == "item":
         return can("inventory")
@@ -4098,7 +4280,11 @@ def _qv_invoice(step):
 def _qv_partner(step):
     role, code = step["role"], step["code"]
     sales = role == "customer"
-    if not can_fin(role):
+    both = role == "both"
+    if both and not (can_fin("customer") and can_fin("supplier")):
+        st.info("🔒 عرض الأرصدة والحركات غير متاح لصلاحياتك.")
+        return
+    if not both and not can_fin(role):
         st.info("🔒 عرض الأرصدة والحركات غير متاح لصلاحياتك.")
         return
     ok, res = run_safe(F.fetch_partner_statement, code, False, role, True)
@@ -4106,7 +4292,7 @@ def _qv_partner(step):
         return
     info, rows, tot_d, tot_c, bal = res
     side = "مدين (عليه)" if bal > 0.005 else ("دائن (له)" if bal < -0.005 else "متزن")
-    _qv_head(f"{'العميل' if sales else 'المورد'}: {info[0]}", code,
+    _qv_head(f"{'العميل والمورد (مقاصة)' if both else ('العميل' if sales else 'المورد')}: {info[0]}", code,
              [(f"الرصيد {money(abs(bal))} {side}", "ok" if abs(bal) <= 0.005 else ("warn" if bal > 0 else "info")),
               (f"{len(rows)} حركة", "info")])
     _qv_facts([("الكود", code), ("الهاتف", info[1] or "-"), ("السجل التجاري", info[2] or "-"),

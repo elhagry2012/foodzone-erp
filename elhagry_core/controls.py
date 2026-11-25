@@ -335,8 +335,8 @@ def voucher_kind(t_type):
 
 
 def party_open_invoices(kind, party_code):
-    """الفواتير المفتوحة للطرف، الأقدم أولاً:
-    [dict(inv_id, no, date, total, paid, remaining)] — paid = المسدد سابقاً (سندات + توزيعات + خصومات لاحقة)."""
+    """الفواتير المفتوحة (Open) ونصف المفتوحة / المسددة جزئياً (Partially Paid) للطرف، الأقدم أولاً:
+    [dict(inv_id, no, date, total, paid, remaining, status)] — paid = المسدد سابقاً (سندات + توزيعات + خصومات لاحقة)."""
     c = FLOW[kind]
     out = []
     with db() as conn:
@@ -347,8 +347,9 @@ def party_open_invoices(kind, party_code):
             rem, _ = _invoice_remaining(conn, kind, iid)
             if rem <= 0.005:
                 continue
-            out.append(dict(inv_id=iid, no=str(no), date=d, total=round(total, 2), paid=round(total - rem, 2),
-                            remaining=rem))
+            paid = round(total - rem, 2)
+            out.append(dict(inv_id=iid, no=str(no), date=d, total=round(total, 2), paid=paid, remaining=rem,
+                            status="مسددة جزئياً" if paid > 0.005 else "مفتوحة"))
     return out
 
 

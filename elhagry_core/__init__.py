@@ -25,6 +25,12 @@ from .controls import *  # noqa: F401,F403
 from .ifrs import (ifrs_statements, statement_report, ifrs_map, STATEMENTS, STATEMENT_INFO,  # noqa: F401
                    IFRS_MAP_SETTING)   # القوائم المالية الخمس (IFRS / IAS)
 from . import ifrs  # noqa: F401
+from .services import (expense_accounts, create_service_order, service_orders, service_lines,  # noqa: F401
+                       save_service_invoice, SERVICE, SERVICE_SOURCE)   # فواتير الخدمات من الموردين
+from . import services  # noqa: F401
+from .debts import party_debts, rep_party_debts, PTYPES  # noqa: F401   تقرير مديونية العملاء والموردين
+from .ifrs import zakat_provision  # noqa: F401
+from . import debts  # noqa: F401
 from . import hansa_import  # noqa: F401   (مستورد HansaWorld: جداول الترحيل + تقرير المطابقة)
 from .audit import *  # noqa: F401,F403   (آخر وحدة: مشغلات التدقيق تُنشأ بعد كل الجداول)
 from . import audit, ledger, credit, planning, controls  # noqa: F401
