@@ -126,6 +126,8 @@ BANK_ACCOUNTS = ["صندوق نقدية الرياض", "بنك الراجحى", 
 # ربط حسابات الخزينة بأكوادها في دليل الحسابات (احتياطي لو الاسم غير موجود بالدليل)
 DEFAULT_CASH_CODES = {"صندوق نقدية الرياض": "11111", "بنك الراجحى": "11121", "بنك الانماء": "11122", "البنك الاهلى": "11123"}
 CASH_PREFIX = "111"        # النقدية بالصندوق والبنوك
+# حساب وسيط ترحيل/تسوية HansaWorld: خارج النقدية (أرصدة مدينة أخرى 116xx) حتى لا يختلط بأرصدة الصناديق والبنوك
+HW_CLEARING_NAME = "وسيط ترحيل HansaWorld"
 CASH_BOX_PREFIX = "1111"   # الصناديق (الباقي بنوك)
 CAT_PARTNER = "شريك تجاري"
 CAT_EXPENSE = "مصروفات عمومية"
@@ -1566,6 +1568,7 @@ RESET_PASSWORD_KEY = "reset_password"
 # الترتيب مهم: الأبناء قبل الآباء حتى لا يرفض SQLite الحذف بسبب المفاتيح الأجنبية
 RESET_TABLES = ("advance_allocations",
                 "sales_delivery_lines", "purchase_receipt_lines", "sales_invoice_lines", "purchase_invoice_lines",
+                "purchase_service_lines",
                 "sales_deliveries", "purchase_receipts", "sales_invoices", "purchase_invoices",
                 "sales_order_lines", "purchase_order_lines", "sales_orders", "purchase_orders",
                 "returns_invoices", "cash_transactions", "daily_closures", "post_discount_lines",
@@ -4728,7 +4731,8 @@ def hw_cogs(conn, d_from, d_to, by_month=False):
         return out
     key = "substr({},1,7)" if by_month else "''"
     for k, v in conn.execute(f"SELECT {key.format('purchase_date')}, SUM(subtotal) FROM purchase_invoices "
-                             f"WHERE source_type=? AND purchase_date BETWEEN ? AND ? GROUP BY 1", (HW_SOURCE, d_from, d_to)):
+                             f"WHERE source_type=? AND purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service' "
+                             f"GROUP BY 1", (HW_SOURCE, d_from, d_to)):
         out[k]["purchases"] += v or 0.0
     for k, v in conn.execute(f"SELECT {key.format('discount_date')}, SUM(subtotal) FROM post_discounts WHERE kind='purchase' "
                              f"AND discount_date BETWEEN ? AND ? AND discount_id IN (SELECT target_id FROM hw_import_map "
@@ -4841,7 +4845,8 @@ def hw_cogs_ref_adjustments(conn):
     for i, sg in enumerate(segs):
         a, b = ("0000-01-01" if i == 0 else sg["d_from"]), sg["d_to"]
         (pur,) = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM purchase_invoices WHERE source_type=? "
-                              "AND purchase_date BETWEEN ? AND ?", (HW_SOURCE, a, b)).fetchone()
+                              "AND purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service'",
+                              (HW_SOURCE, a, b)).fetchone()
         (cr,) = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM post_discounts WHERE kind='purchase' AND discount_date "
                              "BETWEEN ? AND ? AND discount_id IN (SELECT target_id FROM hw_import_map WHERE role='supplier' "
                              "AND target='post_discounts')", (a, b)).fetchone()

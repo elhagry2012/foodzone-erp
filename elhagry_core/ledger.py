@@ -221,7 +221,13 @@ class _Entry:
 
 
 def _cash_code_map(conn):
-    return E.cash_accounts(conn)
+    """{اسم الخزينة: الكود} + حساب وسيط ترحيل HansaWorld (خارج النقدية) للسندات التي لم يُعرف بنكها."""
+    m = dict(E.cash_accounts(conn))
+    r = conn.execute("SELECT account_code FROM chart_of_accounts WHERE account_name=? AND COALESCE(is_group,0)=0",
+                     (E.HW_CLEARING_NAME,)).fetchone()
+    if r:
+        m.setdefault(E.HW_CLEARING_NAME, r[0])
+    return m
 
 
 def _leaf_codes(conn):
@@ -393,7 +399,16 @@ def _post_voucher(conn, A, tid, cash_map=None, leaves=None):
 
 
 def _opening_date(conn):
-    return E.system_start_date(conn) or today()
+    """تاريخ الأرصدة الافتتاحية: أول حركة بالنظام، وإلا تاريخ ترحيل HansaWorld (آخر مستند مستورد: رصيد المخزون من ملف
+    التكلفة هو مخزون ذلك اليوم)، وإلا اليوم."""
+    d = E.system_start_date(conn)
+    if d:
+        return d
+    try:
+        r = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')").fetchone()
+    except sqlite3.Error:
+        r = None
+    return (r[0] if r and r[0] else None) or today()
 
 
 def _post_partner_opening(conn, A, pid):

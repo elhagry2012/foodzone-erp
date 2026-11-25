@@ -27,6 +27,7 @@
     - المعاينة (dry_run) تنفذ كل شيء داخل معاملة ثم تتراجع عنها، وتعرض نفس الإحصاءات وتقرير المطابقة.
 """
 import math
+import os
 import re
 import sqlite3
 from collections import defaultdict
@@ -38,8 +39,8 @@ from . import engine as E
 from .engine import CAT_PARTNER, Report, UserError, db, fmt, norm_name
 
 HW_SOURCE = "HansaWorld"
-HW_CASH_ACCOUNT = "وسيط ترحيل HansaWorld"
-HW_CASH_PARENT = "11120"          # النقدية بالبنوك (حساب الوسيط يظهر ضمن حسابات الخزينة)
+HW_CASH_ACCOUNT = E.HW_CLEARING_NAME   # وسيط ترحيل HansaWorld (خارج النقدية: أرصدة مدينة أخرى 116xx)
+HW_CASH_PARENT = "11120"          # (قديم) كان الوسيط تحت النقدية بالبنوك؛ يُنقل تلقائياً بعد التصفير
 HW_DONE_SETTING = "hw_import_last"
 VAT_RATE = 0.15
 DUP_MARK = "مكرر"
@@ -238,16 +239,28 @@ def _read_sheet(src, sheet, required, label):
         xl = pd.ExcelFile(src)
     except Exception as e:  # noqa: BLE001
         raise UserError(f"تعذر فتح ملف {label}: {e}")
+    def header_row(sh):
+        """رقم سطر العناوين: أول سطر (من أول 15) يحتوي كل الأعمدة المطلوبة — الملف الخام قد يبدأ بسطر عنوان
+        (مثل «Stock Revaluation») قبل العناوين."""
+        top = xl.parse(sh, header=None, nrows=15, dtype=object)
+        for i, row in enumerate(top.itertuples(index=False)):
+            vals = {str(v).strip().lower() for v in row if v is not None and str(v) != "nan"}
+            if all(r.lower() in vals for r in required):
+                return i
+        return None
+
     name = sheet if sheet in xl.sheet_names else None
-    if name is None:   # الشيت بالاسم المتوقع غير موجود: أول شيت فيه الأعمدة المطلوبة
+    hdr = header_row(name) if name else None
+    if hdr is None:   # الشيت بالاسم المتوقع غير موجود أو بلا العناوين: أول شيت فيه الأعمدة المطلوبة
+        name = None
         for sh in xl.sheet_names:
-            cols = {str(c).strip().lower() for c in xl.parse(sh, nrows=0).columns}
-            if all(r.lower() in cols for r in required):
+            hdr = header_row(sh)
+            if hdr is not None:
                 name = sh
                 break
     if name is None:
         raise UserError(f"ملف {label}: لم أجد الشيت «{sheet}» ولا شيتاً يحتوي الأعمدة المطلوبة:\n" + "، ".join(required))
-    df = xl.parse(name, dtype=object)
+    df = xl.parse(name, header=hdr, dtype=object)
     df.columns = [str(c).strip() for c in df.columns]
     lower = {c.lower(): c for c in df.columns}
     missing = [r for r in required if r.lower() not in lower]
@@ -258,6 +271,8 @@ def _read_sheet(src, sheet, required, label):
 
 
 def read_customer_file(src):
+    if src is not None and _is_statement(first_sheet_rows(src)[1]):
+        return read_statement(src, "customer")   # الكشف الدوري الخام كما صدَّره HansaWorld
     df = _read_sheet(src, "ورقة1", CUST_COLS, "العملاء")
     if df is None:
         return None
@@ -290,6 +305,8 @@ def read_customer_file(src):
 
 
 def read_supplier_file(src):
+    if src is not None and _is_statement(first_sheet_rows(src)[1]):
+        return read_statement(src, "supplier")
     df = _read_sheet(src, "Supplier Transactions", SUPP_COLS, "الموردين")
     if df is None:
         return None
@@ -383,6 +400,258 @@ def read_cost_file(src):
             continue
         out[code] = dict(name=_txt(r["Name"]), qty=round(qty, 3), cost=round(cost, 5), last=round(_num(r["Last Price"]), 5))
     return dict(items=out, problems=problems)
+
+
+# ============================================================
+# قراءة الملفات الخام كما تُصدَّر من HansaWorld (أول شيت؛ Sheet1 الفارغ يُتجاهل) بدون أي تعديل يدوي:
+#   كشوف العملاء/الموردين الدورية (Periodic Customer/Supplier Statement)، دفتر السدادات (Payments Journal)،
+#   دفتر المقبوضات (Receipts Journal)، دفتر الأستاذ (Nominal Ledger).
+# ============================================================
+_REF_RX = re.compile(r"^\s*([^\s,()]+)\s*,?\s*(?:\(\s*([^)]*?)\s*\))?\s*$")
+
+
+def _rewind(src):
+    if hasattr(src, "seek"):
+        try:
+            src.seek(0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def first_sheet_rows(src):
+    """(اسم الشيت، صفوف أول شيت به بيانات). الشيت الفارغ (Sheet1) يُتجاهل."""
+    from openpyxl import load_workbook
+    _rewind(src)
+    try:
+        wb = load_workbook(src, read_only=True, data_only=True)
+    except Exception as e:  # noqa: BLE001
+        raise UserError(f"تعذر فتح الملف: {e}")
+    try:
+        for ws in wb.worksheets:
+            rows = [tuple(r) for r in ws.iter_rows(values_only=True)]
+            if sum(1 for r in rows if any(v not in (None, "") for v in r)) > 1:
+                return ws.title, rows
+        return wb.worksheets[0].title, []
+    finally:
+        wb.close()
+        _rewind(src)
+
+
+def split_ref(v):
+    """«25000390 (10000007)» أو «25000005, (25000046)» ← (رقم المستند، المستند المطبَّق عليه أو None)."""
+    s = _txt(v)
+    if not s:
+        return None, None
+    m = _REF_RX.match(s)
+    if not m:
+        return s, None
+    return m.group(1), (m.group(2) or "").strip() or None
+
+
+def _is_statement(rows):
+    return any(_txt(r[0]) == "Trans. Date" and _txt(r[1]) == "Type" for r in rows[:60] if r)
+
+
+def read_statement(src, role):
+    """كشف HansaWorld الدوري الخام (كتلة لكل طرف: سطر الكود والاسم والرقم الضريبي، ثم العناوين، ثم «Fwd Balance»
+    والحركات، ثم Total / Net Change / Balance) ← نفس مخرجات قارئ الملف المسطح (recs, master, final ...)."""
+    is_c = role == "customer"
+    label = "العملاء" if is_c else "الموردين"
+    title, rows = first_sheet_rows(src)
+    types = CUST_TYPES if is_c else SUPP_TYPES
+    raw, problems, master, order, final, opening = [], [], {}, [], {}, {}
+    code = None
+    ci = dict(debit=3, credit=5 if is_c else 4, balance=7 if is_c else 6)
+    for i, r in enumerate(rows, start=1):
+        if not r or all(v in (None, "") for v in r):
+            continue
+        c0, c1 = _txt(r[0]), _txt(r[1]) if len(r) > 1 else None
+        if c0 and re.fullmatch(r"[A-Za-z]{1,3}\d{2,}", c0) and c1 and (len(r) < 3 or _txt(r[2]) not in types):
+            code = c0
+            if code not in master:
+                order.append(code)
+            vat = _vat_text(r[2]) if len(r) > 2 else ""
+            master[code] = c1.strip() if is_c else (c1.strip(), vat)
+            continue
+        if c0 == "Trans. Date":
+            hdr = [(_txt(v) or "") for v in r]
+            ci = dict(debit=hdr.index("Debit") if "Debit" in hdr else ci["debit"],
+                      credit=hdr.index("Credit") if "Credit" in hdr else ci["credit"],
+                      balance=hdr.index("Balance") if "Balance" in hdr else len(hdr) - 1)
+            continue
+        if code is None:
+            continue
+        cells = [(_txt(v) or "") for v in r]
+        if any(c.startswith("Fwd Bal") for c in cells):
+            ob = round(_num(r[ci["balance"]]) if len(r) > ci["balance"] else 0.0, 2)
+            if abs(ob) > 0.005:
+                opening[code] = ob
+            continue
+        if "Balance" in cells[1:4] and c1 is None:
+            final[code] = round(_num(r[ci["balance"]]), 2)
+            continue
+        typ = (c1 or "").upper()
+        if typ not in types:
+            continue
+        doc, applied = split_ref(r[2])
+        raw.append(dict(row=i, code=code, date_raw=r[0], type=typ, doc=doc, applied=applied,
+                        debit=round(_num(r[ci["debit"]]), 2), credit=round(_num(r[ci["credit"]]), 2),
+                        balance=round(_num(r[ci["balance"]]), 2) if len(r) > ci["balance"] else None))
+    if not master:
+        raise UserError(f"ملف {label} (شيت {title}): لم أجد كتل الأطراف (سطر الكود والاسم ثم «Trans. Date / Type / No»).")
+    swap = detect_swapped_dates([x["date_raw"] for x in raw])
+    recs = []
+    for x in raw:
+        d = parse_hw_date(x.pop("date_raw"), swap)
+        if not d or not x["doc"]:
+            problems.append(f"{label} سطر {x['row']}: تاريخ أو رقم مستند غير صالح (تم تجاهله).")
+            continue
+        x["date"] = d
+        if not is_c:
+            x["src_row"] = str(x["row"])
+            if x["type"] == "PINV":
+                x["applied"] = None
+        if x["balance"] is not None:
+            final.setdefault(x["code"], None)
+        recs.append(x)
+    # الرصيد الختامي لكل طرف: سطر «Balance» في نهاية كتلته، وإلا آخر رصيد جارٍ
+    last = {}
+    for x in recs:
+        if x.get("balance") is not None:
+            last[x["code"]] = x["balance"]
+    final = {k: (v if v is not None else last.get(k, 0.0)) for k, v in final.items()}
+    for k in master:
+        final.setdefault(k, last.get(k, 0.0))
+    if opening:
+        problems.append(f"{label}: {len(opening)} طرف له رصيد مُرحَّل (Fwd Balance) غير صفري في الكشف — "
+                        "الاستيراد يفترض بداية من الصفر؛ راجع: " + "، ".join(f"{k}={fmt(v)}" for k, v in list(opening.items())[:8]))
+    out = dict(recs=recs, master=master, order=order, final=final, problems=problems, swapped=swap, opening=opening,
+               sheet=title)
+    if not is_c:
+        tot_d = round(sum(x["debit"] for x in recs), 2)
+        tot_c = round(sum(x["credit"] for x in recs), 2)
+        out["net_change"] = dict(debit=tot_d, credit=tot_c, balance=round(tot_c - tot_d, 2))
+    return out
+
+
+def read_receipts_journal(src):
+    """دفتر المقبوضات (Receipts Journal): كتلة لكل سند: [رقم، طريقة الدفع، رمزها، التاريخ] ثم سطور
+    [الفاتورة، كود العميل، الاسم، رقم الشيك، المدفوع] ثم سطر الإجمالي. يرجع {رقم السند: dict(...)}."""
+    if src is None:
+        return None
+    title, rows = first_sheet_rows(src)
+    vouchers, cur, problems = {}, None, []
+    for i, r in enumerate(rows, start=1):
+        if not r or len(r) < 5:
+            continue
+        a, b, c, d, e = r[:5]
+        if _txt(a) in ("No", "Invoice", "Total") or _txt(b) in ("Pay Mode", "Customer"):
+            continue
+        if isinstance(a, (int, float)) and isinstance(b, str) and isinstance(c, str) and not re.fullmatch(r"[A-Za-z]\d+", b.strip()):
+            cur = dict(no=str(int(a)), mode=b.strip(), mode_code=c.strip(), date_raw=d, lines=[], total=None, row=i)
+            vouchers[cur["no"]] = cur
+            continue
+        if cur and isinstance(b, str) and re.fullmatch(r"[A-Za-z]\d+", b.strip()):
+            cur["lines"].append(dict(invoice=_txt(a), code=b.strip(), name=_txt(c), paid=round(_num(e), 2)))
+            continue
+        if cur and isinstance(a, (int, float)) and all(v in (None, "") for v in r[1:5]):
+            cur["total"] = round(float(a), 2)
+    swap = detect_swapped_dates([v["date_raw"] for v in vouchers.values()])
+    for v in vouchers.values():
+        v["date"] = parse_hw_date(v.pop("date_raw"), swap)
+        s = round(sum(x["paid"] for x in v["lines"]), 2)
+        if v["total"] is not None and abs(s - v["total"]) > 0.01:
+            problems.append(f"دفتر المقبوضات: السند {v['no']} مجموع سطوره {fmt(s)} ≠ إجماليه {fmt(v['total'])}.")
+    if not vouchers:
+        raise UserError(f"ملف المقبوضات (شيت {title}): لم أجد سندات (رقم + طريقة الدفع + التاريخ).")
+    return dict(vouchers=vouchers, problems=problems, swapped=swap, sheet=title)
+
+
+def read_payments_journal(src):
+    """دفتر السدادات (Payments Journal): كتلة لكل سند: [رقم، تاريخ التسجيل، تاريخ الحركة، ...، المستخدم] ثم سطور
+    [رقم فاتورة المورد، ...، اسم المورد، ...، المبلغ] ثم سطر الإجمالي. يرجع {رقم السند: dict(...)}."""
+    if src is None:
+        return None
+    title, rows = first_sheet_rows(src)
+    vouchers, cur, problems = {}, None, []
+    for i, r in enumerate(rows, start=1):
+        if not r or len(r) < 8:
+            continue
+        a = r[0]
+        if _txt(a) in ("No", "Ser. No"):
+            continue
+        if isinstance(a, (int, float)) and r[1] is not None and r[2] is not None and isinstance(r[4], str):
+            cur = dict(no=str(int(a)), date_raw=r[2], reg_raw=r[1], user=r[4], account=_txt(r[5]), lines=[], total=None,
+                       row=i)
+            vouchers[cur["no"]] = cur
+            continue
+        if cur and isinstance(a, (int, float)) and isinstance(r[3], str):
+            cur["lines"].append(dict(invoice=str(int(a)), name=_txt(r[3]), discount=round(_num(r[6]), 2),
+                                     amount=round(_num(r[7]), 2)))
+            continue
+        if cur and a is None and isinstance(r[7], (int, float)) and all(v in (None, "") for v in r[:7]):
+            cur["total"] = round(float(r[7]), 2)
+    swap = detect_swapped_dates([v["date_raw"] for v in vouchers.values()])
+    for v in vouchers.values():
+        v["date"] = parse_hw_date(v.pop("date_raw"), swap)
+        v.pop("reg_raw", None)
+        s = round(sum(x["amount"] for x in v["lines"]), 2)
+        if v["total"] is not None and abs(s - v["total"]) > 0.01:
+            problems.append(f"دفتر السدادات: السند {v['no']} مجموع سطوره {fmt(s)} ≠ إجماليه {fmt(v['total'])}.")
+    if not vouchers:
+        raise UserError(f"ملف السدادات (شيت {title}): لم أجد سندات.")
+    return dict(vouchers=vouchers, problems=problems, swapped=swap, sheet=title)
+
+
+LEDGER_DOC_TYPES = {"RECPT": "REC", "PAYMT": "PAYM", "S/INV": "INV", "P/INV": "PINV"}
+
+
+def read_nominal_ledger(src):
+    """دفتر الأستاذ (Nominal Ledger): كتلة لكل حساب «ACCOUNT <كود> <اسم>» ثم [رقم الحركة، التاريخ، المستخدم، البيان،
+    مدين، دائن، الرصيد]. يرجع dict(accounts {كود: اسم}، lines، totals {كود: صافي}، voucher_bank {(نوع، رقم): كود النقدية})."""
+    if src is None:
+        return None
+    title, rows = first_sheet_rows(src)
+    accounts, lines, problems = {}, [], []
+    acc = None
+    for i, r in enumerate(rows, start=1):
+        if not r:
+            continue
+        a = _txt(r[0])
+        if a and a.startswith("ACCOUNT "):
+            m = re.match(r"ACCOUNT\s+(\S+)\s*(.*)", a)
+            acc = m.group(1)
+            accounts[acc] = m.group(2).strip() or acc
+            continue
+        if acc is None or not a or "." not in a or a.startswith("Fwd"):
+            continue
+        dr, cr = r[4] if len(r) > 4 else None, r[5] if len(r) > 5 else None
+        if not isinstance(dr or 0, (int, float)) or not isinstance(cr or 0, (int, float)):
+            continue
+        lines.append(dict(acc=acc, trans=a, date_raw=r[1], user=_txt(r[2]), text=_txt(r[3]), debit=round(dr or 0.0, 2),
+                          credit=round(cr or 0.0, 2), row=i))
+    if not lines:
+        raise UserError(f"ملف دفتر الأستاذ (شيت {title}): لم أجد كتل الحسابات «ACCOUNT ...».")
+    swap = detect_swapped_dates([x["date_raw"] for x in lines])
+    totals = defaultdict(float)
+    by_trans = defaultdict(list)
+    for x in lines:
+        x["date"] = parse_hw_date(x.pop("date_raw"), swap)
+        totals[x["acc"]] += x["debit"] - x["credit"]
+        by_trans[x["trans"]].append(x)
+    unbalanced = [t for t, xs in by_trans.items() if abs(sum(x["debit"] - x["credit"] for x in xs)) > 0.01]
+    if unbalanced:
+        problems.append(f"دفتر الأستاذ: {len(unbalanced)} حركة غير متوازنة (مثل {', '.join(unbalanced[:5])}).")
+    voucher_bank = {}
+    for t, xs in by_trans.items():
+        prefix, _, no = t.partition(".")
+        typ = LEDGER_DOC_TYPES.get(prefix)
+        cash = [x for x in xs if x["acc"].startswith(E.CASH_PREFIX)]
+        if typ and cash:
+            best = max(cash, key=lambda x: abs(x["debit"] - x["credit"]))
+            voucher_bank[(typ, no.strip())] = best["acc"]
+    return dict(accounts=accounts, lines=lines, totals={k: round(v, 2) for k, v in totals.items()},
+                voucher_bank=voucher_bank, transactions=len(by_trans), problems=problems, swapped=swap, sheet=title)
 
 
 # ============================================================
@@ -670,21 +939,15 @@ def _map(conn, role, typ, doc, hw_code, target, tid, d, amount):
                  "VALUES (?,?,?,?,?,?,?,?)", (role, typ, doc, hw_code, target, tid, d, amount))
 
 
-def _cash_account(conn, name):
-    """حساب الخزينة للسندات المستوردة: المختار، وإلا حساب «وسيط ترحيل HansaWorld» (يُنشأ تحت النقدية بالبنوك)."""
+def _cash_account(conn, name, problems=None):
+    """حساب الخزينة الافتراضي للسندات المستوردة التي لا يُعرف بنكها: المختار، وإلا حساب «وسيط ترحيل HansaWorld»
+    (يُنشأ خارج النقدية تحت أرصدة مدينة أخرى حتى لا يختلط بأرصدة الصناديق والبنوك)."""
     names = E.cash_account_names(conn)
     if name and name != HW_CASH_ACCOUNT:
         if name not in names:
             raise UserError(f"حساب الخزينة «{name}» غير معرّف.")
         return name
-    if HW_CASH_ACCOUNT not in names:
-        parent = HW_CASH_PARENT if conn.execute("SELECT 1 FROM chart_of_accounts WHERE account_code=? AND is_group=1",
-                                                (HW_CASH_PARENT,)).fetchone() else None
-        if parent is None:
-            raise UserError(f"الحساب التجميعي {HW_CASH_PARENT} (النقدية بالبنوك) غير موجود بالدليل؛ اختر حساب خزينة للسندات.")
-        code = E.next_child_account_code(conn, parent)
-        conn.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type, parent_code, is_group) "
-                     "VALUES (?,?,?,?,0)", (code, HW_CASH_ACCOUNT, E.TYPE_ASSET, parent))
+    clearing_account(conn, problems)
     return HW_CASH_ACCOUNT
 
 
@@ -698,8 +961,12 @@ def find_doc(mapping, ref):
     return (base, mapping[base]) if base and base != ref and base in mapping else (None, None)
 
 
-def import_party_docs(conn, role, data, codes, cash_account, stats, problems, voucher_book):
-    """ترحيل مستندات العملاء أو الموردين بالترتيب الزمني. يُرجع خريطة الفواتير {رقم المستند: (inv_id, كود HW)}."""
+def import_party_docs(conn, role, data, codes, cash_account, stats, problems, voucher_book, voucher_banks=None,
+                      services=None):
+    """ترحيل مستندات العملاء أو الموردين بالترتيب الزمني. يُرجع خريطة الفواتير {رقم المستند: (inv_id, كود HW)}.
+    voucher_banks {(النوع، الرقم): الخزينة/البنك} من دفتر الأستاذ؛ غير الموجود ← cash_account (الوسيط).
+    services {رقم فاتورة المورد: dict(lines, vat)}: فواتير خدمات (مصروفات/أصول) بلا أصناف من دفتر الأستاذ."""
+    voucher_banks, services = voucher_banks or {}, services or {}
     is_c = role == "customer"
     kind = "sales" if is_c else "purchase"
     inv_types = ("INV", "CASH") if is_c else ("PINV",)
@@ -740,6 +1007,29 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
                                "total_amount, paid_amount, status, notes, invoice_no, source_type) "
                                "VALUES (?,?,?,?,?,?,0,'مفتوحة',?,?,?)",
                                (r["date"], code, names[r["code"]], sub, vat, total, note, r["doc"], HW_SOURCE)).lastrowid
+        elif r["doc"] in services and services[r["doc"]]["lines"]:
+            # فاتورة خدمة (مصروف/أصل) من دفتر الأستاذ: بنود حسابات بلا أصناف ولا مخزن ولا تكلفة مبيعات
+            svc = services[r["doc"]]
+            vat = round(min(max(svc["vat"], 0.0), total), 2)
+            sub = round(total - vat, 2)
+            iid = conn.execute("INSERT INTO purchase_invoices (purchase_date, supplier_code, supplier_name, subtotal, vat_amount, "
+                               "total_amount, paid_amount, status, notes, invoice_no, source_type, supplier_ref, invoice_kind) "
+                               "VALUES (?,?,?,?,?,?,0,'مفتوحة',?,?,?,?,'service')",
+                               (r["date"], code, names[r["code"]], sub, vat, total, note + " (خدمة/مصروف)", r["doc"],
+                                HW_SOURCE, r["doc"])).lastrowid
+            base = round(sum(a for _, _, a in svc["lines"]), 2) or sub
+            left = sub
+            for j, (acc, acc_name, amt) in enumerate(svc["lines"]):
+                part = left if j == len(svc["lines"]) - 1 else round(sub * amt / base, 2)
+                left = round(left - part, 2)
+                lvat = round(vat * amt / base, 2) if j < len(svc["lines"]) - 1 else round(vat - sum(
+                    round(vat * a / base, 2) for _, _, a in svc["lines"][:-1]), 2)
+                chart_name = conn.execute("SELECT account_name FROM chart_of_accounts WHERE account_code=?", (acc,)).fetchone()
+                conn.execute("INSERT INTO purchase_service_lines (purchase_id, account_code, account_name, description, "
+                             "subtotal, vat_amount, total_amount) VALUES (?,?,?,?,?,?,?)",
+                             (iid, acc, chart_name[0] if chart_name else acc_name, f"HansaWorld P/INV {r['doc']}", part, lvat,
+                              round(part + lvat, 2)))
+            stats["service_invoices"] += 1
         else:
             iid = conn.execute("INSERT INTO purchase_invoices (purchase_date, supplier_code, supplier_name, subtotal, vat_amount, "
                                "total_amount, paid_amount, status, notes, invoice_no, source_type, supplier_ref) "
@@ -827,9 +1117,11 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
             applied = [k for k, v in g["lines"].items() if abs(v) > 0.005]
             desc = (f"HansaWorld {g['type']} {g['doc']}" + (f" — على: {'، '.join(applied[:6])}" if applied else "") +
                     ("..." if len(applied) > 6 else ""))
+            bank = voucher_banks.get(("INV" if g["type"] == "CASH" else g["type"], g["doc"]))
+            stats["vouchers_bank_matched" if bank else "vouchers_to_clearing"] += 1
             tid = conn.execute("INSERT INTO cash_transactions (trans_type, trans_date, account_bank, category, party_code, "
                                "party_name, amount, alloc_type, alloc_id, description) VALUES (?,?,?,?,?,?,?,NULL,NULL,?)",
-                               (t_type, g["date"], cash_account, CAT_PARTNER, code, names[g["code"]], abs(net),
+                               (t_type, g["date"], bank or cash_account, CAT_PARTNER, code, names[g["code"]], abs(net),
                                 desc)).lastrowid
             _map(conn, role, key[0], g["doc"], g["code"], "cash_transactions", tid, g["date"], net)
             if in_cash:
@@ -1200,7 +1492,7 @@ def export_reconciliation_xlsx(path, rep, details):
 # نقطة التشغيل
 # ============================================================
 def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, cash_account=None, dry_run=False,
-                     balance=None, tb_as_of=None, apply_cash_openings=False):
+                     balance=None, tb_as_of=None, apply_cash_openings=False, receipts=None, payments=None, ledger=None):
     """استيراد ملفات HansaWorld (أي مجموعة منها). يرجع dict(stats, problems, report, details, dry_run, swapped).
     balance: ميزان المراجعة التحليلي (مرجع المطابقة العامة + تعريف حسابات المصاريف وأرصدتها المرجعية).
     apply_cash_openings: تسجيل أرصدة الصناديق والبنوك من الميزان كأرصدة افتتاحية بتاريخ tb_as_of."""
@@ -1210,14 +1502,19 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
     hist = read_item_history(history)
     cost = read_cost_file(costs)
     tb = read_balance_file(balance)
-    if not any((cust, supp, hist, cost, tb)):
+    rj = read_receipts_journal(receipts)
+    pj = read_payments_journal(payments)
+    led = read_nominal_ledger(ledger)
+    if led and apply_cash_openings:
+        apply_cash_openings = False   # أرصدة الخزائن تأتي من السندات الفعلية + قيد تسويات الميزان (لا أرصدة افتتاحية)
+    if not any((cust, supp, hist, cost, tb, led)):
         raise UserError("اختر ملفاً واحداً على الأقل من ملفات HansaWorld.")
     if apply_cash_openings and not tb:
         raise UserError("تسجيل أرصدة الخزينة والبنوك يحتاج ملف ميزان المراجعة.")
     problems = []
     swapped = []
     for label, d in (("العملاء", cust), ("الموردين", supp), ("حركات الأصناف", hist), ("التكلفة", cost),
-                     ("ميزان المراجعة", tb)):
+                     ("ميزان المراجعة", tb), ("المقبوضات", rj), ("السدادات", pj), ("دفتر الأستاذ", led)):
         if d:
             problems.extend(d["problems"])
             if d.get("swapped"):
@@ -1240,25 +1537,67 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                     codes.setdefault((role, legacy), code)
             if hist or cost:
                 sync_items(conn, hist, cost, stats, problems)
+            as_of = tb_as_of or (max((x["date"] for x in led["lines"] if x["date"]), default=None) if led else None) \
+                or _cutover_date(conn)
+            if tb:   # حسابات الميزان (الخزائن والبنوك والمصروفات...) تُعرَّف قبل السندات حتى تُوجَّه لبنوكها
+                sync_tb_accounts(conn, tb, as_of, stats, problems)
+            clearing = clearing_account(conn, problems)
             book = []
             inv_maps = {}
             if cust or supp:
-                acct = _cash_account(conn, cash_account)
+                acct = _cash_account(conn, cash_account, problems)
+                banks = voucher_banks(conn, led, rj, stats, problems)
+                services = ledger_service_invoices(led)
                 for role, data in (("customer", cust), ("supplier", supp)):
                     if data:
-                        inv_maps[role] = import_party_docs(conn, role, data, codes, acct, stats, problems, book)
+                        inv_maps[role] = import_party_docs(conn, role, data, codes, acct, stats, problems, book, banks,
+                                                           services if role == "supplier" else None)
                 write_allocations(conn, book, stats, problems)
                 E.stamp_voucher_reps(conn)
             if hist:
                 import_item_history(conn, hist, cust, supp, codes, inv_maps, stats)
-            as_of = tb_as_of or _cutover_date(conn)
-            if tb:
-                sync_tb_accounts(conn, tb, as_of, stats, problems)
-                if apply_cash_openings:
-                    apply_tb_cash_openings(conn, tb, as_of, stats, problems)
+            if tb and apply_cash_openings:
+                apply_tb_cash_openings(conn, tb, as_of, stats, problems)
             if cust or supp or cost or tb:
                 sync_hw_closing_stock_entry(conn)
+            bridge_rows = []
+            if tb and led:
+                w = stale_pl_reference_warning(conn, as_of)
+                if w:
+                    problems.append(w)
+                # المصروفات والإيرادات الأخرى: قيد تجميع الفترات مقابل الوسيط؛ ثم باقي فروق الميزان (خزائن، بنوك، عهد،
+                # أصول، ضريبة) بند لكل حساب مقابل الوسيط — فتطابق الخزائن والبنوك الميزان ويبقى كل فرق ظاهراً للمراجعة
+                try:
+                    _write_tb_aggregate(conn, clearing, as_of)
+                except UserError as e:
+                    problems.append(f"قيد تجميع المصروفات: {e}")
+                bridge_rows = write_tb_bridge(conn, tb, as_of, clearing)
+                stats["bridge_lines"] = sum(1 for r in bridge_rows if r[4])
             rep, details = build_reconciliation(conn, cust, supp, hist, cost, codes)
+            if tb or led:
+                rep.rows.extend(build_cash_reconciliation(conn, tb, led))
+            for label, j, typ in (("المقبوضات", rj, "REC"), ("السدادات", pj, "PAYM")):
+                if j:
+                    have = {k for (t, k, _p) in _mapped(conn, "customer" if typ == "REC" else "supplier") if t == typ}
+                    rep.rows.append(_row("دفاتر السندات", f"عدد سندات دفتر {label} المستوردة من الكشوف", len(j["vouchers"]),
+                                         sum(1 for n in j["vouchers"] if n in have), kind="i"))
+            if bridge_rows:
+                details["قيد تسويات الميزان عبر الوسيط"] = pd.DataFrame(
+                    bridge_rows, columns=["الحساب", "الاسم", "رصيد الميزان", "رصيد النظام قبل التسوية",
+                                          "المرحّل مقابل الوسيط", "الحالة"])
+                _, _, cbal = clearing_statement(conn)
+                bd = clearing_breakdown(conn, tb, clearing)
+                by = defaultdict(float)
+                for r in bd:
+                    by[r[0]] += r[5]
+                details["مكونات رصيد الوسيط (للمراجعة)"] = pd.DataFrame(
+                    bd + [("صافي = −رصيد الوسيط", "", "", None, None, round(sum(r[5] for r in bd), 2))],
+                    columns=["التصنيف", "الحساب", "الاسم", "رصيد النظام", "رصيد الميزان", "النظام − الميزان"])
+                rep.rows.append(_row("حساب الوسيط", f"رصيد «{HW_CASH_ACCOUNT}» بعد الاستيراد (يُراجع حتى يصل للصفر)",
+                                     0.0, cbal))
+                for lbl, v in sorted(by.items()):
+                    rep.rows.append(("حساب الوسيط", f"↳ منه: {lbl}", None, round(-v, 2), None,
+                                     "ℹ️ صافي صفري (تصنيف فقط)" if abs(v) <= 1 else "🔎 للمراجعة"))
             if tb:
                 tb_rows, tb_details = build_tb_reconciliation(conn, tb, cust, supp, cost)
                 rep.rows.extend(tb_rows)
@@ -1267,12 +1606,322 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                 rep.notes[-1] = f"النتيجة: {len(rep.rows) - failed} بند مطابق، {failed} بند به فرق."
             conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)",
                          (HW_DONE_SETTING, f"{datetime.now():%Y-%m-%d %H:%M} — {rep.notes[-1]}"))
-            out = dict(stats=dict(stats), problems=problems, report=rep, details=details, dry_run=dry_run, swapped=swapped)
+            out = dict(stats=dict(stats), problems=problems, report=rep, details=details, dry_run=dry_run, swapped=swapped,
+                       as_of=as_of, clearing=clearing)
             if dry_run:
                 raise E._DryRun()
     except E._DryRun:
         pass
     return out
+
+
+# ============================================================
+# حساب الوسيط، توجيه السندات لبنوكها، فواتير الخدمات من الدفتر، وقيد تسويات الميزان عبر الوسيط
+# ============================================================
+HW_CLEARING_PARENTS = ("11600", "11000")   # أرصدة مدينة أخرى (خارج النقدية 111)
+HW_BRIDGE_SOURCE = "hw_tb_bridge"
+HW_BRIDGE_LABEL = "تسويات ميزان HansaWorld عبر الوسيط"
+
+
+def clearing_account(conn, problems=None):
+    """كود حساب «وسيط ترحيل HansaWorld» تحت «أرصدة مدينة أخرى» (يُنشأ عند الحاجة). نسخة قديمة منه تحت النقدية (111)
+    بلا أي حركة تُنقل تلقائياً؛ وإن كان عليها حركات تبقى كما هي مع تنبيه."""
+    row = conn.execute("SELECT account_code FROM chart_of_accounts WHERE account_name=? AND COALESCE(is_group,0)=0",
+                       (HW_CASH_ACCOUNT,)).fetchone()
+    if row and not row[0].startswith(E.CASH_PREFIX):
+        return row[0]
+    if row:
+        used = (conn.execute("SELECT 1 FROM gl_lines WHERE account_code=? LIMIT 1", (row[0],)).fetchone()
+                or conn.execute("SELECT 1 FROM journal_lines WHERE account_code=? LIMIT 1", (row[0],)).fetchone()
+                or conn.execute("SELECT 1 FROM cash_transactions WHERE account_bank=? LIMIT 1", (HW_CASH_ACCOUNT,)).fetchone())
+        if used:
+            if problems is not None:
+                problems.append(f"حساب الوسيط {row[0]} ما زال تحت النقدية وعليه حركات سابقة؛ نفّذ «تصفير الحركات» قبل "
+                                "الاستيراد حتى يُنقل خارج أرصدة الصناديق والبنوك.")
+            return row[0]
+        conn.execute("DELETE FROM chart_of_accounts WHERE account_code=?", (row[0],))
+    parent = next((p for p in HW_CLEARING_PARENTS if conn.execute(
+        "SELECT 1 FROM chart_of_accounts WHERE account_code=? AND COALESCE(is_group,0)=1", (p,)).fetchone()), None)
+    if parent is None:
+        raise UserError("لا يوجد حساب تجميعي «أرصدة مدينة أخرى» (11600) ولا «الأصول المتداولة» (11000) لإنشاء حساب الوسيط.")
+    code = E.next_child_account_code(conn, parent)
+    conn.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type, parent_code, is_group) "
+                 "VALUES (?,?,?,?,0)", (code, HW_CASH_ACCOUNT, E.TYPE_ASSET, parent))
+    return code
+
+
+def voucher_banks(conn, ledger, receipts, stats, problems):
+    """{(نوع السند، رقمه): اسم الخزينة/البنك بالنظام} من دفتر الأستاذ (RECPT/PAYMT/S-INV على حسابات 111)،
+    وإلا من طريقة الدفع في دفتر المقبوضات (بالربط الأغلب بين الرمز والحساب). غير المعروف ← حساب الوسيط."""
+    names = {c: n for n, c in E.cash_accounts(conn).items()}
+    chart = dict(conn.execute("SELECT account_code, account_name FROM chart_of_accounts"))
+    out = {}
+    if ledger:
+        for key, code in ledger["voucher_bank"].items():
+            name = names.get(code) or chart.get(code)
+            if name:
+                out[key] = name
+            else:
+                problems.append(f"دفتر الأستاذ: حساب النقدية {code} للسند {key[1]} غير موجود بالدليل — السند على الوسيط.")
+    if receipts:
+        votes = defaultdict(lambda: defaultdict(int))
+        for no, v in receipts["vouchers"].items():
+            if ("REC", no) in out:
+                votes[v["mode_code"]][out[("REC", no)]] += 1
+        mode_bank = {m: max(c, key=c.get) for m, c in votes.items()}
+        for no, v in receipts["vouchers"].items():
+            if ("REC", no) not in out and v["mode_code"] in mode_bank:
+                out[("REC", no)] = mode_bank[v["mode_code"]]
+                stats["vouchers_bank_from_mode"] += 1
+    return out
+
+
+def ledger_service_invoices(ledger):
+    """فواتير الموردين في الدفتر التي تُحمَّل على حسابات مصروفات/أصول (لا مخزون ولا تكلفة مبيعات):
+    {رقم الفاتورة: dict(lines [(الحساب، الاسم، المبلغ)], vat)}. تُستورد «فواتير خدمات» بلا أصناف."""
+    if not ledger:
+        return {}
+    by = defaultdict(list)
+    for x in ledger["lines"]:
+        if x["trans"].startswith("P/INV."):
+            by[x["trans"].split(".", 1)[1].strip()].append(x)
+    out = {}
+    for no, xs in by.items():
+        other = [x for x in xs if not x["acc"].startswith(("221", "225"))]
+        if not other or any(x["acc"].startswith(("41", "113", "223", "33")) for x in other):
+            continue
+        agg = defaultdict(float)
+        for x in other:
+            agg[x["acc"]] += x["debit"] - x["credit"]
+        vat = round(sum(x["debit"] - x["credit"] for x in xs if x["acc"].startswith("225")), 2)
+        out[no] = dict(lines=[(a, ledger["accounts"].get(a, a), round(v, 2)) for a, v in agg.items() if abs(v) > 0.005],
+                       vat=vat)
+    return out
+
+
+def bridge_excluded(code, clearing):
+    """سبب استبعاد الحساب من قيد التسويات (أرصدته من المستندات أو قيود تسوية أخرى) أو None."""
+    c = str(code)
+    if c == clearing:
+        return "حساب الوسيط نفسه"
+    if c.startswith("112"):
+        return "العملاء: من فواتير وسندات العملاء (مطابقة فقط)"
+    if c.startswith("221"):
+        return "الموردون: من فواتير وسندات الموردين (مطابقة فقط)"
+    if c.startswith("113"):
+        return "المخزون: من حركات الأصناف وملف التكلفة"
+    if c.startswith("31"):
+        return "المبيعات: من فواتير العملاء"
+    if c in ("41110", "41201"):
+        return "تكلفة المبيعات: تسوية تلقائية لدفتر HansaWorld"
+    if is_tb_aggregate(c):
+        return "مصروفات/إيرادات أخرى: قيد تجميع الفترات (مقابل الوسيط)"
+    return None
+
+
+def write_tb_bridge(conn, tb, as_of, clearing):
+    """قيد نظام واحد بتاريخ الميزان: لكل حساب غير مغطى بالمستندات فرق (رصيد الميزان − رصيد النظام) في سطرين
+    منفصلين: الحساب ↔ وسيط ترحيل HansaWorld (يذكر الحساب في البيان) — فيُراجع كل بند في كشف الوسيط وحده.
+    قابل لإعادة البناء بلا تكرار. يرجع صفوف المراجعة [(الحساب، الاسم، الميزان، النظام قبل التسوية، الفرق المرحّل، الحالة)]."""
+    from . import ledger as _ledger
+    for (eid,) in conn.execute("SELECT entry_id FROM journal_entries WHERE source_type=?", (HW_BRIDGE_SOURCE,)).fetchall():
+        conn.execute("DELETE FROM journal_lines WHERE entry_id=?", (eid,))
+        conn.execute("DELETE FROM journal_entries WHERE entry_id=?", (eid,))
+    _ledger.process_gl_queue(conn)
+    # أرصدة النظام حتى تاريخ الميزان + الأرصدة الافتتاحية أياً كان تاريخها (رصيد المخزون من ملف التكلفة يُرحَّل بتاريخ
+    # الافتتاح وهو قد يأتي بعد تاريخ الميزان)
+    sys_bal = {acc: round(v or 0.0, 2) for acc, v in conn.execute(
+        f"SELECT acc, SUM(dr - cr) FROM ({_ledger._GL_UNION}) WHERE d <= ? OR src IN ('item_opening', 'partner_opening') "
+        f"GROUP BY acc", (as_of,))}
+    chart = {c: (n, g) for c, n, g in conn.execute(
+        "SELECT account_code, account_name, COALESCE(is_group,0) FROM chart_of_accounts")}
+    cname = chart.get(clearing, (HW_CASH_ACCOUNT, 0))[0]
+    rows, lines = [], []
+    for code, a in sorted(tb["accounts"].items()):
+        why = bridge_excluded(code, clearing)
+        s = sys_bal.get(code, 0.0)
+        diff = round(a["balance"] - s, 2)
+        if why:
+            rows.append((code, a["name"], a["balance"], s, 0.0, f"↔ {why}" + (f" — فرق {fmt(diff)}" if abs(diff) > 0.01 else "")))
+            continue
+        if code not in chart:
+            rows.append((code, a["name"], a["balance"], s, 0.0, "⚠ غير معرّف بالدليل — لم يُرحَّل"))
+            continue
+        target = code
+        if chart[code][1]:
+            # حساب فرعي في HansaWorld وتجميعي في دليل النظام: يُقارن بمجموع فروعه ويُرحَّل الفرق لفرع «رصيد HansaWorld»
+            kids = set(E.account_descendants(conn, code))
+            s = round(sum(v for k, v in sys_bal.items() if k in kids), 2)
+            diff = round(a["balance"] - s, 2)
+            leaf_name = f"{chart[code][0]} — رصيد HansaWorld"
+            hit = conn.execute("SELECT account_code FROM chart_of_accounts WHERE parent_code=? AND account_name=?",
+                               (code, leaf_name)).fetchone()
+            if hit:
+                target = hit[0]
+            elif abs(diff) > 0.005:
+                target = E.next_child_account_code(conn, code)
+                conn.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type, parent_code, is_group) "
+                             "VALUES (?,?,(SELECT account_type FROM chart_of_accounts WHERE account_code=?),?,0)",
+                             (target, leaf_name, code, code))
+                chart[target] = (leaf_name, 0)
+        if abs(diff) <= 0.005:
+            rows.append((code, a["name"], a["balance"], s, 0.0, "✅ مطابق"))
+            continue
+        name = chart[target][0]
+        code = target
+        memo = f"{HW_BRIDGE_LABEL}: {code} {name} — ميزان {fmt(a['balance'])} − النظام {fmt(s)}"
+        lines.append((code, name, max(diff, 0.0), max(-diff, 0.0), memo))
+        lines.append((clearing, cname, max(-diff, 0.0), max(diff, 0.0), f"مقابل {code} {name} (تحت المراجعة والتسوية)"))
+        rows.append((code, a["name"], a["balance"], s, diff, "📥 رُحّل الفرق مقابل الوسيط"))
+    # الوسيط الافتتاحي 99999 لا وجود له في HansaWorld: رصيده هنا ناتج قيد المخزون الختامي فقط ← يُقفل في الوسيط
+    s = sys_bal.get(E.OPENING_ACCOUNT, 0.0)
+    if abs(s) > 0.005 and E.OPENING_ACCOUNT in chart:
+        oname = chart[E.OPENING_ACCOUNT][0]
+        lines.append((E.OPENING_ACCOUNT, oname, max(-s, 0.0), max(s, 0.0),
+                      f"{HW_BRIDGE_LABEL}: إقفال {oname} (ناتج قيد المخزون الختامي؛ لا يوجد في ميزان HansaWorld)"))
+        lines.append((clearing, cname, max(s, 0.0), max(-s, 0.0), f"مقابل إقفال {E.OPENING_ACCOUNT} {oname}"))
+        rows.append((E.OPENING_ACCOUNT, oname, 0.0, s, round(-s, 2), "📥 أُقفل في الوسيط"))
+    if lines:
+        eid = conn.execute("INSERT INTO journal_entries (entry_date, description, source_type, source_id) VALUES (?,?,?,?)",
+                           (as_of, f"قيد نظام — {HW_BRIDGE_LABEL}: فروق الميزان (حركات HansaWorld اليدوية غير المصدَّرة: "
+                                   "صرف مصروفات، تحويلات بين البنوك، عهد وسلف، أصول، تسويات ضريبة) — كل بند مقابل الوسيط",
+                            HW_BRIDGE_SOURCE, 1)).lastrowid
+        for code, name, d, c, memo in lines:
+            conn.execute("INSERT INTO journal_lines (entry_id, account_code, account_name, debit, credit, memo) "
+                         "VALUES (?,?,?,?,?,?)", (eid, code, name, d, c, memo))
+    return rows
+
+
+BREAKDOWN_GROUPS = [   # (الشرط، التصنيف للمراجعة)
+    (lambda c: c.startswith("112"), "العملاء: النظام يجمعهم في حساب واحد وHansaWorld يقسمهم بالنوع (الصافي هو المهم)"),
+    (lambda c: c.startswith("221"), "الموردون (من الفواتير والسندات)"),
+    (lambda c: c.startswith("113"), "المخزون: ملف التكلفة مقابل دفتر HansaWorld (فرق معروف في HansaWorld)"),
+    (lambda c: c.startswith("31"), "المبيعات والخصم المسموح به: النظام يُظهر الإشعارات الدائنة خصماً وHansaWorld يخصمها "
+                                   "من المبيعات"),
+    (lambda c: c.startswith("41"), "تكلفة المبيعات ومردودات المشتريات والخصم المكتسب (تصنيف مختلف بنفس الصافي)"),
+]
+
+
+def clearing_breakdown(conn, tb, clearing):
+    """مكونات رصيد الوسيط: كل حساب ما زال رصيده بالنظام ≠ الميزان (غير مُرحَّل بقيد التسويات لأنه من المستندات)،
+    مجمّعة بالسبب. مجموع (النظام − الميزان) لها = −رصيد الوسيط. يرجع [(التصنيف، الحساب، الاسم، النظام، الميزان، الفرق)]."""
+    from . import ledger as _ledger
+    _ledger.process_gl_queue(conn)
+    sysb = {a: round(v or 0.0, 2) for a, v in conn.execute(f"SELECT acc, SUM(dr - cr) FROM ({_ledger._GL_UNION}) GROUP BY acc")}
+    tbb = {c: a["balance"] for c, a in tb["accounts"].items()}
+    names = dict(conn.execute("SELECT account_code, account_name FROM chart_of_accounts"))
+    groups = {c for c in tbb if c in names and conn.execute(
+        "SELECT COALESCE(is_group,0) FROM chart_of_accounts WHERE account_code=?", (c,)).fetchone()[0]}
+    rows = []
+    for c in sorted(set(sysb) | set(tbb)):
+        if c == clearing or c in groups:
+            continue
+        s = sysb.get(c, 0.0)
+        if any(c in E.account_descendants(conn, g) and c != g for g in groups):
+            continue   # فرع حساب تجميعي في الدليل: مقارنته على مستوى الحساب الأب (مرحَّلة بقيد التسويات)
+        d = round(s - tbb.get(c, 0.0), 2)
+        if abs(d) > 0.01:
+            label = next((lbl for cond, lbl in BREAKDOWN_GROUPS if cond(c)), "أخرى — تُراجع")
+            rows.append((label, c, names.get(c, c), s, tbb.get(c, 0.0), d))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return rows
+
+
+def clearing_statement(conn=None):
+    """كشف حساب الوسيط: [(التاريخ، المصدر، البيان، مدين، دائن، الرصيد)] + الرصيد (يجب أن يصل للصفر بعد التسوية)."""
+    from . import ledger as _ledger
+    own = conn is None
+    ctx = db() if own else None
+    conn = ctx.__enter__() if own else conn
+    try:
+        r = conn.execute("SELECT account_code FROM chart_of_accounts WHERE account_name=?", (HW_CASH_ACCOUNT,)).fetchone()
+        if not r:
+            return None, [], 0.0
+        _ledger.process_gl_queue(conn)
+        rows, bal = [], 0.0
+        for d, ref, memo, src, dr, cr in conn.execute(
+                f"SELECT d, ref, memo, src, dr, cr FROM ({_ledger._GL_UNION}) WHERE acc=? ORDER BY d, ref", (r[0],)):
+            bal += (dr or 0) - (cr or 0)
+            rows.append((d, _ledger.SRC_LABEL.get(src, src or ""), memo or ref, dr or 0.0, cr or 0.0, round(bal, 2)))
+        return r[0], rows, round(bal, 2)
+    finally:
+        if own:
+            ctx.__exit__(None, None, None)
+
+
+def build_cash_reconciliation(conn, tb, ledger):
+    """الخزائن والبنوك: رصيد الميزان، صافي ما صدّره دفتر الأستاذ، رصيد النظام النهائي، والفرق."""
+    from . import ledger as _ledger
+    _ledger.process_gl_queue(conn)
+    sys_bal = {acc: round(v or 0.0, 2) for acc, v in conn.execute(
+        f"SELECT acc, SUM(dr - cr) FROM ({_ledger._GL_UNION}) GROUP BY acc")}
+    codes = sorted({c for c in (tb["accounts"] if tb else {}) if c.startswith(E.CASH_PREFIX)} |
+                   {c for c in (ledger["totals"] if ledger else {}) if c.startswith(E.CASH_PREFIX)})
+    rows = []
+    for c in codes:
+        tbv = tb["accounts"].get(c, {}).get("balance") if tb else None
+        name = (tb["accounts"].get(c, {}).get("name") if tb else None) or (ledger["accounts"].get(c) if ledger else c)
+        led = ledger["totals"].get(c, 0.0) if ledger else None
+        rows.append(_row("الخزائن والبنوك", f"{c} {name} — الميزان مقابل النظام"
+                         + (f" (دفتر الأستاذ المصدَّر {fmt(led)})" if led is not None else ""),
+                         tbv if tbv is not None else led, sys_bal.get(c, 0.0)))
+    return rows
+
+
+# ============================================================
+# التعرف التلقائي على الملفات الثمانية في مجلد واحد (بالاسم، وإلا بعنوان أول شيت)
+# ============================================================
+HANSA_FILES = [   # (المعامل في run_hansa_import، كلمات اسم الملف، عنوان الشيت، الوصف) — بترتيب الرفع الصحيح
+    ("balance", ("ميزان",), "Analytical Balance Report", "ميزان المراجعة"),
+    ("customers", ("العملاء",), "Periodic Customer Statement", "حركات العملاء بالتفصيل"),
+    ("suppliers", ("الموردين",), "Periodic Supplier Statement", "حركات الموردين بالتفصيل"),
+    ("history", ("حركات الاصناف", "حركات الأصناف", "حركة الاصناف", "حركة الأصناف"), "Item History",
+     "حركات الأصناف بالتفصيل"),
+    ("costs", ("تسعير", "تكلفه", "تكلفة", "متوسط"), "Item Cost Price Analysis", "تسعير الأصناف"),
+    ("payments", ("السدادات", "سدادات"), "Payments Journal", "حركات السدادات بالتفصيل"),
+    ("receipts", ("المقبوضات", "مقبوضات"), "Receipts Journal", "حركات المقبوضات بالتفصيل"),
+    ("ledger", ("استاذ", "أستاذ"), "Nominal Ledger", "دفتر الأستاذ"),
+]
+
+
+def detect_hansa_files(folder):
+    """{معامل الاستيراد: مسار الملف} لملفات HansaWorld في المجلد (xlsx/xls؛ يتجاهل ملفات ~$ المؤقتة)."""
+    import glob
+    from openpyxl import load_workbook
+    paths = [p for p in sorted(glob.glob(os.path.join(folder, "*.xls*"))) if not os.path.basename(p).startswith("~$")]
+    if not paths:
+        raise UserError(f"لا توجد ملفات إكسيل في المجلد:\n{folder}")
+    out = {}
+    for key, words, sheet, _ in HANSA_FILES:
+        hit = next((p for p in paths if p not in out.values() and any(w in os.path.basename(p) for w in words)), None)
+        if hit is None:
+            for p in paths:
+                if p in out.values():
+                    continue
+                try:
+                    wb = load_workbook(p, read_only=True)
+                    names = wb.sheetnames
+                    wb.close()
+                except Exception:  # noqa: BLE001
+                    continue
+                if sheet in names:
+                    hit = p
+                    break
+        if hit:
+            out[key] = hit
+    return out
+
+
+def stale_pl_reference_warning(conn, as_of):
+    """تنبيه لو قائمة دخل مرجعية مستوردة سابقاً تنتهي قبل تاريخ الميزان الجديد (تُنسب الأيام الزائدة للفترة الأولى)."""
+    rows = conn.execute("SELECT DISTINCT period_from, period_to FROM hw_pl_reference").fetchall() \
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='hw_pl_reference'").fetchone() else []
+    old = [(f, t) for f, t in rows if t and t < as_of]
+    if not old:
+        return None
+    return ("قائمة الدخل المرجعية المستوردة سابقاً (" + "، ".join(f"{f} → {t}" for f, t in old) + f") تنتهي قبل تاريخ الميزان "
+            f"{as_of}: مصروفات الأيام بعدها تُنسب لأول فترة غير مغطاة في قيد التجميع. استورد قائمة دخل HansaWorld حتى "
+            f"{as_of} لتقسيم دقيق بين السنوات.")
 
 
 def stats_text(stats):
@@ -1569,7 +2218,7 @@ def import_expense_movements(src, cash_account=None, dry_run=False):
                     bad = f"مبلغ دائن/سالب ({fmt(amt)}) على {code} — سجّل التسوية بقيد يومية يدوي"
                 bank = _txt(r[c["cash"]]) if c["cash"] else None
                 bank = code_to_cash.get(bank, bank) if bank else default_cash
-                if not bad and bank not in cash_names:
+                if not bad and bank not in cash_names and bank != HW_CASH_ACCOUNT:   # الوسيط: البنك غير معروف بعد
                     bad = f"حساب الخزينة «{bank}» غير معرّف"
                 if bad:
                     problems.append(f"سطر {i}: {bad}.")

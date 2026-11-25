@@ -2364,11 +2364,112 @@ def page_import():
         '<span class="fz-chip">الموردون: S0001</span><span class="fz-chip">الكود القديم يُحفظ كمرجع</span></div>',
         unsafe_allow_html=True)
     kinds = ["items", "customers", "suppliers", "cash"]
-    for tab, kind in zip(st.tabs([f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds]), kinds):
+    tabs = st.tabs([f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds] + ["🔁 HansaWorld (الملفات الثمانية)"])
+    for tab, kind in zip(tabs, kinds):
         with tab:
             if kind == "cash":
                 cash_quick_form()
             import_kind_ui(kind)
+    with tabs[-1]:
+        hansa_import_tab()
+
+
+HW_FOLDER_SETTING = "hw_import_folder"
+
+
+def hansa_reset_box():
+    """🧹 تصفير الحركات قبل الاستيراد الكامل: للمدير فقط، بكلمة مرور التصفير، وبعد نسخة احتياطية تلقائية."""
+    with st.expander("🧹 الخطوة 1: تصفير الحركات (نسخة احتياطية تلقائية قبل الحذف)", expanded=False):
+        if not U()["is_admin"]:
+            st.info("التصفير متاح لمدير النظام فقط.")
+            return
+        st.warning("يحذف كل المستندات والسندات والقيود وحركات HansaWorld السابقة، ويُبقي دليل الحسابات والعملاء والموردين "
+                   "والأصناف والمستخدمين. تُحفظ نسخة احتياطية كاملة في مجلد backups الخاص بالشركة قبل أي حذف.")
+        with st.form("hw_reset_form"):
+            pwd = st.text_input("كلمة مرور تصفير الحركات", type="password")
+            clear_audit = st.checkbox("مسح سجل التدقيق أيضاً (يبقى محفوظاً كاملاً في النسخة الاحتياطية)")
+            sure = st.checkbox("أؤكد تصفير الحركات الآن")
+            go = st.form_submit_button("🧹 تصفير الحركات", type="primary")
+        if go:
+            if not sure:
+                st.error("ضع علامة التأكيد أولاً.")
+            else:
+                ok, res = run_safe(F.reset_transactions, pwd, clear_audit)
+                if ok:
+                    st.session_state.pop("hw_last", None)
+                    flash(f"تم التصفير بعد حفظ النسخة الاحتياطية: {os.path.basename(res['backup'])} "
+                          f"({sum(res['deleted'].values()):,} سطر محذوف).")
+                    st.rerun()
+
+
+def hansa_import_tab():
+    st.markdown("#### 🔁 استيراد HansaWorld الكامل — الملفات الثمانية الخام (أول شيت، بدون أي تعديل يدوي)")
+    st.caption("الترتيب: ميزان المراجعة ← العملاء ← الموردون ← حركات الأصناف ← تسعير الأصناف ← السدادات ← المقبوضات ← "
+               "دفتر الأستاذ. كل سند قبض/صرف يُوجَّه لخزينته/بنكه الفعلي من دفتر الأستاذ، وفروق الميزان (مصروفات، "
+               "تحويلات، عهد، أصول، ضريبة) تُرحَّل بنداً بنداً مقابل حساب «وسيط ترحيل HansaWorld» خارج النقدية للمراجعة.")
+    if not can("import"):
+        st.info("الاستيراد يحتاج صلاحية «مركز استيراد البيانات».")
+        return
+    hansa_reset_box()
+    st.markdown("##### الخطوة 2: الملفات")
+    folder = st.text_input("📁 مجلد ملفات HansaWorld على هذا الجهاز", value=F.get_setting(HW_FOLDER_SETTING, ""),
+                           key="hw_folder", placeholder=r"مثال: H:\بيانات هانزا ورلد\2026-11-25")
+    files = {}
+    if folder:
+        ok, files = run_safe(F.hansa_import.detect_hansa_files, folder.strip())
+        files = files if ok else {}
+    rows = [(i, desc, os.path.basename(files[k]) if k in files else "— غير موجود", "✅" if k in files else "❌")
+            for i, (k, _w, _sh, desc) in enumerate(F.hansa_import.HANSA_FILES, 1)]
+    table(pd.DataFrame(rows, columns=["#", "الملف", "الملف في المجلد", "الحالة"]), height=330)
+    missing = [desc for k, _w, _sh, desc in F.hansa_import.HANSA_FILES if k not in files]
+    if folder and missing:
+        st.warning("ملفات غير موجودة (يمكن الاستيراد بدونها لكن المطابقة تكون أقل): " + "، ".join(missing))
+    st.markdown("##### الخطوة 3: المعاينة ثم الاستيراد")
+    c1, c2, c3 = st.columns([1, 1, 1.2])
+    sure = c3.checkbox("أؤكد الاستيراد والترحيل", key="hw_sure")
+    run = None
+    if c1.button("🔍 معاينة بدون حفظ", key="hw_dry", disabled=not files, width="stretch"):
+        run = True
+    if c2.button("📥 استيراد وترحيل", key="hw_go", type="primary", disabled=not (files and sure), width="stretch"):
+        run = False
+    if run is not None:
+        F.set_setting(HW_FOLDER_SETTING, folder.strip())
+        with st.spinner("جارٍ قراءة الملفات الثمانية وترحيلها ومطابقتها... (قد يستغرق دقيقة)"):
+            ok, out = run_safe(F.hansa_import.run_hansa_import, dry_run=run, **files)
+        if ok:
+            st.session_state["hw_last"] = out
+            if not run:
+                flash("تم استيراد HansaWorld وترحيله ومطابقته (نسخة احتياطية حُفظت قبل التنفيذ).")
+    out = st.session_state.get("hw_last")
+    if out:
+        hansa_results(out)
+
+
+def hansa_results(out):
+    st.divider()
+    st.markdown(f"#### {'🔍 نتيجة المعاينة (لم يُحفظ شيء)' if out.get('dry_run') else '✅ نتيجة الاستيراد'} — "
+                f"تاريخ الميزان {out.get('as_of', '-')}")
+    st.caption(F.hansa_import.stats_text(out["stats"]))
+    if out["problems"]:
+        with st.expander(f"⚠️ ملاحظات القراءة والترحيل ({len(out['problems'])})"):
+            for p in out["problems"]:
+                st.caption("• " + str(p))
+    render_report(out["report"], f"hw_recon_{out.get('as_of')}_{int(bool(out.get('dry_run')))}")
+    details = out.get("details", {})
+    for title, df in details.items():
+        with st.expander(f"📋 {title} ({len(df)})"):
+            money_cols = [c for c in df.columns if df[c].map(lambda v: isinstance(v, float)).any()]
+            table(df, money_cols=money_cols, height=min(460, 60 + 35 * len(df)))
+    download_on_demand("تقرير المطابقة الكامل Excel", f"hw_recon_x_{out.get('as_of')}_{int(bool(out.get('dry_run')))}",
+                       F.hansa_import.export_reconciliation_xlsx, ".xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       f"hansaworld_reconciliation_{out.get('as_of')}.xlsx", out["report"], details)
+    if not out.get("dry_run"):
+        code, rows, bal = F.hansa_import.clearing_statement()
+        if code:
+            with st.expander(f"📒 كشف «وسيط ترحيل HansaWorld» ({code}) — الرصيد {money(bal)} (يُسوّى حتى الصفر)"):
+                table(pd.DataFrame(rows, columns=["التاريخ", "المصدر", "البيان", "مدين", "دائن", "الرصيد"]),
+                      money_cols=["مدين", "دائن", "الرصيد"], height=420)
 
 
 def cash_quick_form():

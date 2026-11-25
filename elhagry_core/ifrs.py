@@ -36,13 +36,14 @@ ZAKAT_WORDS = ("زكا", "ضريبة الدخل", "ضريبه الدخل", "ض �
 # فئات الربح أو الخسارة (قيمها موجبة = ربح، سالبة = مصروف)
 PL_CATS = ("revenue", "cost_of_sales", "other_income", "selling", "admin", "depreciation", "other_expenses",
            "finance_costs", "zakat")
-ASSET_CATS = ("ppe", "acc_dep", "other_nc_assets", "inventory", "receivables", "other_current_assets", "cash")
+ASSET_CATS = ("ppe", "acc_dep", "other_nc_assets", "inventory", "receivables", "other_current_assets", "clearing", "cash")
 LIAB_CATS = ("borrowings", "employee_benefits", "payables", "gov_payables", "zakat_payable", "other_payables")
 EQUITY_CATS = ("capital", "reserves", "retained", "drawings", "other_equity")
 
 CAT_LABEL = {
     "cash": "النقد وما في حكمه", "receivables": "الذمم المدينة التجارية", "inventory": "المخزون",
-    "other_current_assets": "مصروفات مدفوعة مقدماً وأرصدة مدينة أخرى", "ppe": "الممتلكات والآلات والمعدات (التكلفة)",
+    "other_current_assets": "مصروفات مدفوعة مقدماً وأرصدة مدينة أخرى",
+    "clearing": "حسابات وسيطة تحت التسوية (وسيط ترحيل HansaWorld)", "ppe": "الممتلكات والآلات والمعدات (التكلفة)",
     "acc_dep": "مجمع الاستهلاك", "other_nc_assets": "أصول غير متداولة أخرى",
     "payables": "الذمم الدائنة التجارية", "gov_payables": "ضريبة القيمة المضافة والمستحقات الحكومية",
     "zakat_payable": "مخصص الزكاة وضريبة الدخل", "other_payables": "أرصدة دائنة أخرى ومستحقات",
@@ -117,8 +118,10 @@ def classify(acc, info, m=None):
     def pref(key):
         return any(acc.startswith(p) for p in m.get(key, ()))
 
-    if pref("acc_dep"):
-        return "acc_dep"
+    if name == E.HW_CLEARING_NAME:
+        return "clearing"   # وسيط ترحيل/تسوية HansaWorld: بند مستقل للمراجعة (ليس نقدية ولا أرصدة مدينة)
+    if pref("acc_dep") and ("هلاك" in name or "استهلاك" in name or "مجمع" in name):
+        return "acc_dep"   # مجمعات الإهلاك فقط (حساب آخر تحت نفس البادئة مثل «مشتريات مستحقة» يبقى التزاماً)
     if typ == TYPE_ASSET:
         for k in ("cash", "receivables", "inventory", "other_current_assets", "ppe"):
             if pref(k):
@@ -213,7 +216,7 @@ def _sfp_lines(b, pb):
         return _line(label, en, b.get(*cats), pb.get(*cats), style, ())
 
     nca = ("ppe", "acc_dep", "other_nc_assets")
-    ca = ("inventory", "receivables", "other_current_assets", "cash")
+    ca = ("inventory", "receivables", "other_current_assets", "clearing", "cash")
     eq = EQUITY_CATS
     ncl = ("borrowings", "employee_benefits")
     cl = ("payables", "gov_payables", "zakat_payable", "other_payables")
@@ -227,6 +230,7 @@ def _sfp_lines(b, pb):
         it("المخزون (IAS 2)", "Inventories", "inventory"),
         it("الذمم المدينة التجارية (IFRS 9)", "Trade receivables", "receivables"),
         it("مصروفات مدفوعة مقدماً وأرصدة مدينة أخرى", "Prepayments & other receivables", "other_current_assets"),
+        it("حسابات وسيطة تحت التسوية (وسيط ترحيل HansaWorld)", "Clearing accounts under reconciliation", "clearing"),
         it("النقد وما في حكمه (IAS 7)", "Cash & cash equivalents", "cash"),
         tot("مجموع الأصول المتداولة", "Total current assets", ca),
         tot("مجموع الأصول", "Total assets", nca + ca, "grand"),
@@ -322,6 +326,8 @@ def _cash_flow(info, period, m):
         ("item", "الزيادة / (النقص) في ضريبة القيمة المضافة والمستحقات الحكومية", "VAT & government payables",
          mv.get("gov_payables")),
         ("item", "الزيادة / (النقص) في الأرصدة الدائنة الأخرى", "Accruals & other payables", mv.get("other_payables")),
+        ("item", "(الزيادة) / النقص في الحسابات الوسيطة تحت التسوية (HansaWorld)", "Clearing accounts under reconciliation",
+         mv.get("clearing")),
         ("item", "الزكاة وضريبة الدخل المدفوعة", "Zakat & income tax paid", zakat_paid),
     ]
     op = sum(r[3] for r in rows if r[0] == "item")
