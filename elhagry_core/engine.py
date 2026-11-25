@@ -1576,6 +1576,15 @@ RESET_TABLES = ("advance_allocations",
                 # سجل استيراد HansaWorld (يُعاد الاستيراد بعد التصفير بدون أن يُعتبر مكرراً)
                 "hw_import_map", "hw_item_history")
 RESET_SEQUENCES = ("sales_invoice", "purchase_invoice", "purchase_discount", "sales_discount")
+# التصفير الكامل (كل شيء): بالإضافة للحركات — الدفتر العام والعملاء والموردون والأصناف والأصول والموازنات ومراجع HansaWorld
+# وسجل التدقيق. يبقى: المستخدمون وأدوارهم (حتى يستمر الدخول)، بيانات الشركة والإعدادات وكلمات المرور، هيكل دليل الحسابات،
+# سجل المناديب، والترقيم.
+FULL_RESET_TABLES = ("partner_rep_history", "budgets", "fixed_assets", "hw_tb_reference", "hw_pl_reference",
+                     "password_reset_requests", "inventory", "business_partners",
+                     # آخراً: حذف الأصناف والأطراف والأصول يملأ طابور الترحيل عبر المشغلات
+                     "gl_queue", "gl_lines", "gl_entries")
+FULL_RESET_SETTINGS = ("hw_import_last", "hw_pay_modes")
+FULL_RESET_PHRASE = "تصفير كامل"
 
 
 def reset_password_is_set():
@@ -1586,7 +1595,7 @@ def set_reset_password(new_password):
     set_secret_setting(RESET_PASSWORD_KEY, new_password)
 
 
-def reset_transactions(password, clear_audit=False):
+def reset_transactions(password, clear_audit=False, full=False, confirm=None):
     """حذف كل المستندات والحركات وإرجاع المخزون للرصيد الافتتاحي (دليل الحسابات والشركاء والأصناف والأصول والمستخدمين تبقى).
     يتطلب: مستخدماً مديراً (أو تشغيلاً من النظام بلا جلسة)، وكلمة مرور التصفير (الافتراضية 2026)، ونسخة احتياطية ناجحة أولاً.
     clear_audit=True: يمسح سجل التدقيق والرقابة أيضاً (بعد النسخة الاحتياطية التي تحفظه كاملاً) ويبدأ سلسلة بصمات جديدة
@@ -1595,6 +1604,10 @@ def reset_transactions(password, clear_audit=False):
     u = _CURRENT_PERMS.get()
     if u is not None and not u.get("is_admin"):
         raise UserError("تصفير الحركات متاح لمدير النظام فقط.")
+    if full:
+        if (confirm or "").strip() != FULL_RESET_PHRASE:
+            raise UserError(f"للتصفير الكامل اكتب عبارة التأكيد «{FULL_RESET_PHRASE}» كما هي. لم يتم حذف أي بيانات.")
+        clear_audit = True
     if not verify_secret_setting(RESET_PASSWORD_KEY, password):
         raise UserError("كلمة مرور التصفير غير صحيحة. لم يتم حذف أي بيانات.\n"
                         "(يمكن للمدير تغييرها من الإعدادات ← كلمة مرور تصفير الحركات)")
@@ -1625,10 +1638,24 @@ def reset_transactions(password, clear_audit=False):
             conn.execute(f"UPDATE sequences SET next_value=1 WHERE name IN ({','.join('?' * len(RESET_SEQUENCES))})",
                          RESET_SEQUENCES)
             conn.execute("DELETE FROM app_settings WHERE key=?", (CASH_OPENING_SETTING,))
+            if full:
+                # كل شيء: الدفتر العام، الأطراف، الأصناف، الأصول، المراجع، وكل المرفقات (الملفات تُؤرشف لا تُحذف)
+                rels = [p for (p,) in conn.execute("SELECT file_path FROM attachments WHERE COALESCE(file_path,'')!=''")]
+                deleted["attachments"] = conn.execute("DELETE FROM attachments").rowcount
+                _archive_attachment_files(rels, f"full_reset_{datetime.now():%Y%m%d_%H%M%S}")
+                for table in FULL_RESET_TABLES:
+                    if table in existing:
+                        deleted[table] = conn.execute(f"DELETE FROM {table}").rowcount
+                conn.execute(f"DELETE FROM app_settings WHERE key IN ({','.join('?' * len(FULL_RESET_SETTINGS))})",
+                             FULL_RESET_SETTINGS)
+                # حسابات أنشأها استيراد HansaWorld (حساب الوسيط وفروع «رصيد HansaWorld») تُحذف بعد حذف حركاتها
+                conn.execute("DELETE FROM chart_of_accounts WHERE COALESCE(is_group,0)=0 AND (account_name=? OR "
+                             "account_name LIKE '% — رصيد HansaWorld')", (HW_CLEARING_NAME,))
             if "sqlite_sequence" in existing:
-                names = [t for t in RESET_TABLES if t in existing]
+                names = [t for t in RESET_TABLES + (FULL_RESET_TABLES if full else ()) if t in existing]
                 conn.execute(f"DELETE FROM sqlite_sequence WHERE name IN ({','.join('?' * len(names))})", names)
-            left = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in RESET_TABLES if t in existing}
+            left = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    for t in RESET_TABLES + (FULL_RESET_TABLES if full else ()) if t in existing}
             left = {t: n for t, n in left.items() if n}
             if left:
                 raise UserError("لم يكتمل التصفير (بقيت سطور في: " + "، ".join(f"{t}={n}" for t, n in left.items()) + ").")
@@ -1642,7 +1669,7 @@ def reset_transactions(password, clear_audit=False):
         raise UserError(f"تعذر التصفير بسبب خطأ في قاعدة البيانات، ولم يُحذف شيء (تم التراجع الكامل).\nالتفاصيل: {e}")
     except sqlite3.IntegrityError as e:
         raise UserError(f"تعذر التصفير بسبب ارتباطات بين الجداول، ولم يُحذف شيء (تم التراجع الكامل).\nالتفاصيل: {e}")
-    return dict(backup=backup, deleted=deleted, audit_cleared=audit_cleared)
+    return dict(backup=backup, deleted=deleted, audit_cleared=audit_cleared, full=full)
 
 
 def auto_backup_daily():
@@ -4895,9 +4922,11 @@ def expense_groups(conn, d_from, d_to):
 def service_expense_rows(conn, d_from, d_to, by="name"):
     """مصروفات فواتير الخدمات من الموردين في الفترة: [(اسم أو كود الحساب، عدد البنود، المبلغ قبل الضريبة)]."""
     col = "l.account_name" if by == "name" else "l.account_code"
+    # حسابات المصروفات فقط: بند خدمة على حساب أصل (مثل برامج مُرسملة 121xx) ليس مصروفاً في قائمة الدخل
     return conn.execute(f"SELECT {col}, COUNT(*), SUM(l.subtotal) FROM purchase_service_lines l "
                         f"JOIN purchase_invoices h ON h.purchase_id=l.purchase_id "
-                        f"WHERE h.purchase_date BETWEEN ? AND ? GROUP BY {col}", (d_from, d_to)).fetchall()
+                        f"JOIN chart_of_accounts a ON a.account_code=l.account_code AND a.account_type=? "
+                        f"WHERE h.purchase_date BETWEEN ? AND ? GROUP BY {col}", (TYPE_EXP, d_from, d_to)).fetchall()
 
 
 def discount_totals(conn, d_from, d_to, by_month=False):

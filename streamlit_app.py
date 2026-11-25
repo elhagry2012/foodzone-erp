@@ -885,6 +885,79 @@ def header(title):
 # ============================================================
 # لوحة المؤشرات
 # ============================================================
+BEST_CARDS = [("customer", "🏆", "أفضل عميل", "أعلى صافي مبيعات قبل الضريبة"),
+              ("supplier", "🤝", "أفضل مورد", "أعلى مشتريات بضاعة قبل الضريبة"),
+              ("item", "⭐", "أفضل صنف", "الأكثر مبيعاً / صرفاً للعملاء")]
+
+
+def dashboard_bests_cards():
+    ok, b = run_safe(F.insights.dashboard_bests)
+    if not ok:
+        return
+    cards = []
+    for key, icon, title, sub in BEST_CARDS:
+        v = b.get(key)
+        if key in ("customer", "supplier") and not can_fin(key):
+            v = dict(name=v["name"], value=None, extra=v["extra"], code=v["code"]) if v else None
+        name = html.escape(v["name"]) if v else "—"
+        val = (f"{v['value']:,.2f} <small>ر.س</small>" if v and v.get("value") is not None else "") if v else ""
+        extra = html.escape(f"{v.get('code') or ''} • {v.get('extra') or ''}") if v else "لا توجد بيانات بعد"
+        cards.append(f'<div class="fz-best {key}"><div class="ic">{icon}</div><div class="b"><div class="t">{title}</div>'
+                     f'<div class="n">{name}</div><div class="v">{val}</div><div class="x">{extra}</div>'
+                     f'<div class="s">{sub}</div></div></div>')
+    st.markdown(f'<div class="fz-best-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+
+def expense_details_box(d1, d2, key):
+    ok, res = run_safe(F.insights.expense_details, d1, d2)
+    if not ok:
+        return
+    rows, total = res
+    if not rows:
+        st.caption("لا توجد مصروفات تشغيلية مسجلة في الفترة.")
+        return
+    by = {}
+    for r in rows:
+        by[r[2]] = by.get(r[2], 0.0) + r[3]
+    m = st.columns(min(len(by) + 1, 4))
+    m[0].metric("إجمالي المصروفات التشغيلية", money(total))
+    for c, (g, v) in zip(m[1:], sorted(by.items(), key=lambda kv: -kv[1])):
+        c.metric(g, money(v))
+    table(pd.DataFrame(rows, columns=["الحساب", "اسم الحساب", "المجموعة", "المبلغ (SAR)", "عدد الحركات"]),
+          money_cols=["المبلغ (SAR)"], height=min(420, 60 + 35 * len(rows)),
+          quick_view=[{"t": "account", "code": r[0], "a": d1, "b": d2} for r in rows], qv_key=f"exp_det_{key}")
+    st.caption("من الدفتر العام (سندات صرف، قيود، فواتير خدمات، وتجميع HansaWorld) — نفس تصنيف قائمة الدخل IFRS. "
+               "👁️ يفتح الحركات التفصيلية للحساب. والحركات على الخزائن والبنوك في التقارير ← «حركات السدادات والمقبوضات».")
+
+
+def stagnant_section():
+    """🧊 الأصناف الراكدة: لم يحدث لها صرف/بيع/خروج خلال 30 / 60 / 90 يوماً (أو عدد مخصص)."""
+    st.markdown("#### 🧊 الأصناف الراكدة (بلا صرف أو بيع أو خروج)")
+    c1, c2 = st.columns([2, 1])
+    choice = c1.segmented_control("فترة الركود", ["30", "60", "90", "مخصص"], default="30", required=True,
+                                  key="stale_choice", format_func=lambda x: f"{x} يوماً" if x.isdigit() else "عدد مخصص")
+    days = int(choice) if choice and choice.isdigit() else int(c2.number_input("عدد الأيام", 1, 3650, 120, key="stale_days"))
+    ok, res = run_safe(F.insights.stagnant_out_items, days)
+    if not ok:
+        return
+    rows, value = res
+    with F.db() as conn:
+        (stock,) = conn.execute("SELECT COALESCE(SUM(quantity*cost_price),0) FROM inventory WHERE quantity>0").fetchone()
+    pct = (value / stock * 100) if stock else 0.0
+    st.markdown(f'<div class="fz-best-grid stale"><div class="fz-best stale"><div class="ic">🧊</div><div class="b">'
+                f'<div class="t">عدد الأصناف الراكدة</div><div class="n">{len(rows):,} صنف</div>'
+                f'<div class="x">بلا خروج منذ أكثر من {days} يوماً</div></div></div>'
+                f'<div class="fz-best stale"><div class="ic">💰</div><div class="b"><div class="t">قيمة المخزون الراكد</div>'
+                f'<div class="v">{value:,.2f} <small>ر.س</small></div><div class="x">{pct:,.1f}% من قيمة المخزون</div></div></div>'
+                f'</div>', unsafe_allow_html=True)
+    if rows:
+        with st.expander(f"📋 تفاصيل الأصناف الراكدة ({len(rows)}) وتاريخ آخر حركة خروج"):
+            table(pd.DataFrame(rows, columns=["الكود", "الصنف", "الوحدة", "الرصيد", "متوسط التكلفة", "القيمة (SAR)",
+                                              "آخر حركة خروج", "نوع آخر حركة", "أيام بلا خروج"]),
+                  money_cols=["متوسط التكلفة", "القيمة (SAR)"], qty_cols=["الرصيد"], height=min(460, 60 + 35 * len(rows)),
+                  quick_view=[{"t": "item", "code": r[0]} for r in rows], qv_key=f"stale_{days}")
+
+
 def page_dashboard():
     header("🏠 لوحة المؤشرات")
     quick = [(k, t) for k, t in (("import", "📥 مركز استيراد البيانات"), ("purchase.discount", "🏷️ خصم لاحق من مورد"),
@@ -914,16 +987,16 @@ def page_dashboard():
         cols = st.columns(len(r))
         for c, (label, v) in zip(cols, r):
             c.metric(label, f"{v:,.2f} ر.س")
-    best = [(t, m[k]) for t, k in (("أفضل عميل", "best_cust"), ("أفضل مورد", "best_supp"), ("الصنف الأكثر مبيعاً", "best_item"))
-            if m.get(k)]
-    if best:
-        st.caption("   |   ".join(f"{t}: {v[0]} ({v[1]:,.2f})" for t, v in best))
+    dashboard_bests_cards()
     st.caption(f"مجمل الربح = صافي المبيعات {m['sales']:,.2f} − تكلفة المبيعات {m['cogs']:,.2f} = {m['gross']:,.2f}   •   "
                f"صافي الربح = مجمل الربح + إيرادات أخرى {m['other_income']:,.2f} − المصروفات التشغيلية {m['expenses']:,.2f} "
                f"− الإهلاك {m['depreciation']:,.2f} = {m['profit']:,.2f}   •   المصروفات = بيعية وتسويقية (43) "
                f"{m['opex_selling']:,.2f} + إدارية وعمومية (5) {m['opex_admin']:,.2f} + أخرى (41125…) {m['opex_other']:,.2f}")
     for w in m.get("warnings") or []:
         st.warning(w)
+    with st.expander(f"💸 إجمالي المصروفات التشغيلية {money(m['expenses'])} ر.س — التفاصيل بالحساب (👁️ للحركات)"):
+        expense_details_box(F.DASH_FROM, date.today().isoformat(), "dash")
+    stagnant_section()
     with st.expander("ℹ️ مصادر الأرقام ومطابقة قائمة الدخل مع HansaWorld"):
         for key in ("dash_src", "hw_pl"):
             if key not in F.REPORT_INDEX:
@@ -1845,6 +1918,8 @@ def page_income():
             html.append(f'<tr class="sec"><td colspan="2">{_esc(line.strip())}</td></tr>')
     html.append("</table></div>")
     st.markdown("".join(html), unsafe_allow_html=True)
+    with st.expander("💸 تفصيل المصروفات التشغيلية بالحساب (👁️ للحركات التفصيلية)"):
+        expense_details_box(d1, d2, "income")
 
 
 # ============================================================
@@ -2377,29 +2452,43 @@ def page_import():
 HW_FOLDER_SETTING = "hw_import_folder"
 
 
-def hansa_reset_box():
-    """🧹 تصفير الحركات قبل الاستيراد الكامل: للمدير فقط، بكلمة مرور التصفير، وبعد نسخة احتياطية تلقائية."""
-    with st.expander("🧹 الخطوة 1: تصفير الحركات (نسخة احتياطية تلقائية قبل الحذف)", expanded=False):
-        if not U()["is_admin"]:
-            st.info("التصفير متاح لمدير النظام فقط.")
+def reset_panel(key):
+    """🧹 لوحة التصفير الواضحة: «تصفير كامل» (كل شيء) أو «تصفير الحركات فقط» — للمدير، بكلمة مرور التصفير،
+    وبعد نسخة احتياطية محلية تلقائية كاملة. key يميز مكان العرض (الإعدادات / تبويب HansaWorld)."""
+    st.markdown(
+        '<div class="fz-danger"><div class="t">🧹 تصفير بيانات الشركة</div>'
+        '<div class="d">قبل أي حذف تُحفظ <b>نسخة احتياطية كاملة تلقائياً</b> في مجلد backups الخاص بالشركة على هذا الجهاز '
+        '(يمكن استعادتها من «💾 قاعدة البيانات»). العملية محلية فقط ولا تُرسل أي بيانات.</div>'
+        '<ul><li><b>تصفير كامل:</b> الحسابات والأرصدة، الحركات والفواتير والسندات والقيود، الدفتر العام، المخزون والأصناف، '
+        'العملاء والموردون، الأصول، مراجع HansaWorld، المرفقات، <b>وسجل التدقيق</b>.</li>'
+        '<li><b>يبقى دائماً:</b> المستخدمون وكلمات المرور (يستمر الدخول)، بيانات الشركة والإعدادات، هيكل دليل الحسابات، '
+        'وسجل المناديب.</li><li><b>تصفير الحركات فقط:</b> المستندات والحركات (يبقى العملاء والموردون والأصناف).</li></ul></div>',
+        unsafe_allow_html=True)
+    if not U()["is_admin"]:
+        st.info("التصفير متاح لمدير النظام فقط.")
+        return
+    with st.form(f"reset_form_{key}"):
+        mode = st.segmented_control("نوع التصفير", ["full", "moves"], required=True, key=f"reset_mode_{key}",
+                                    format_func={"full": "🧨 تصفير كامل (كل شيء)", "moves": "🧹 تصفير الحركات فقط"}.get,
+                                    default="full")
+        c1, c2 = st.columns(2)
+        pwd = c1.text_input("كلمة مرور التصفير", type="password", key=f"reset_pwd_{key}")
+        phrase = c2.text_input(f"اكتب «{F.FULL_RESET_PHRASE}» للتأكيد (للتصفير الكامل)", key=f"reset_phrase_{key}")
+        clear_audit = st.checkbox("مسح سجل التدقيق (إجباري في التصفير الكامل)", key=f"reset_audit_{key}")
+        sure = st.checkbox("أؤكد أنني أريد التصفير الآن، وأن النسخة الاحتياطية تكفيني للرجوع", key=f"reset_sure_{key}")
+        go = st.form_submit_button("🧹 تصفير الآن (بعد نسخة احتياطية تلقائية)", type="primary", width="stretch")
+    if go:
+        if not sure:
+            st.error("ضع علامة التأكيد أولاً. لم يُحذف شيء.")
             return
-        st.warning("يحذف كل المستندات والسندات والقيود وحركات HansaWorld السابقة، ويُبقي دليل الحسابات والعملاء والموردين "
-                   "والأصناف والمستخدمين. تُحفظ نسخة احتياطية كاملة في مجلد backups الخاص بالشركة قبل أي حذف.")
-        with st.form("hw_reset_form"):
-            pwd = st.text_input("كلمة مرور تصفير الحركات", type="password")
-            clear_audit = st.checkbox("مسح سجل التدقيق أيضاً (يبقى محفوظاً كاملاً في النسخة الاحتياطية)")
-            sure = st.checkbox("أؤكد تصفير الحركات الآن")
-            go = st.form_submit_button("🧹 تصفير الحركات", type="primary")
-        if go:
-            if not sure:
-                st.error("ضع علامة التأكيد أولاً.")
-            else:
-                ok, res = run_safe(F.reset_transactions, pwd, clear_audit)
-                if ok:
-                    st.session_state.pop("hw_last", None)
-                    flash(f"تم التصفير بعد حفظ النسخة الاحتياطية: {os.path.basename(res['backup'])} "
-                          f"({sum(res['deleted'].values()):,} سطر محذوف).")
-                    st.rerun()
+        full = mode == "full"
+        ok, res = run_safe(F.reset_transactions, pwd, clear_audit or full, full, phrase)
+        if ok:
+            st.session_state.pop("hw_last", None)
+            flash(f"✅ تم {'التصفير الكامل' if full else 'تصفير الحركات'} بعد حفظ النسخة الاحتياطية "
+                  f"«{os.path.basename(res['backup'])}» ({sum(res['deleted'].values()):,} سطر محذوف"
+                  + (f"، وسُجل التدقيق: {res['audit_cleared']:,} سطر" if res.get("audit_cleared") else "") + ").")
+            st.rerun()
 
 
 def hansa_import_tab():
@@ -2410,7 +2499,8 @@ def hansa_import_tab():
     if not can("import"):
         st.info("الاستيراد يحتاج صلاحية «مركز استيراد البيانات».")
         return
-    hansa_reset_box()
+    with st.expander("🧹 الخطوة 1: التصفير (كامل أو للحركات) بعد نسخة احتياطية تلقائية", expanded=True):
+        reset_panel("hw")
     st.markdown("##### الخطوة 2: الملفات")
     folder = st.text_input("📁 مجلد ملفات HansaWorld على هذا الجهاز", value=F.get_setting(HW_FOLDER_SETTING, ""),
                            key="hw_folder", placeholder=r"مثال: H:\بيانات هانزا ورلد\2026-11-25")
@@ -2728,10 +2818,12 @@ def page_settings():
         st.markdown(f"**{comp[0]}**  \nالسجل التجاري: {comp[1]}   |   الرقم الضريبي: {comp[2]}   |   الهاتف: {comp[3]}  \n{comp[4]}")
     if not U()["is_admin"]:
         return
-    t0, t1, t2, t3, t4 = st.tabs(["🏢 المنشأة المصدرة للفواتير", "🔢 الترقيم التسلسلي", "🏷️ حسابات قيد الخصم اللاحق",
-                                  "💾 قاعدة البيانات", "🩺 فحص سلامة البيانات"])
+    t0, t1, t2, t3, t4, t5 = st.tabs(["🏢 المنشأة المصدرة للفواتير", "🔢 الترقيم التسلسلي", "🏷️ حسابات قيد الخصم اللاحق",
+                                      "💾 قاعدة البيانات", "🩺 فحص سلامة البيانات", "🧹 التصفير الكامل"])
     with t4:
         integrity_tab()
+    with t5:
+        reset_panel("settings")
     with t0:
         company_form()
     with t1:
@@ -3288,6 +3380,25 @@ def page_cash():
                   on_click=_cash_go_back)
     voucher_form()
     cash_registers()
+    if can("cash.register") or U()["is_admin"]:
+        with st.expander("🔎 الحركات التفصيلية للسدادات والمقبوضات (داخل/خارج، الخزينة/البنك، رمز الدفع، نوع المصروف)"):
+            cash_movements_box()
+
+
+def cash_movements_box():
+    d1, d2 = date_range("cmv", start=date(date.today().year, 1, 1))
+    with F.db() as conn:
+        accs = F.cash_accounts(conn)
+    c1, c2 = st.columns(2)
+    acc = c1.selectbox("الخزينة / البنك", [""] + list(accs.values()), key="cmv_acc",
+                       format_func=lambda c: "الكل" if not c else f"{c} - {next(n for n, k in accs.items() if k == c)}")
+    direction = c2.segmented_control("الاتجاه", ["", "داخل", "خارج"], default="", key="cmv_dir",
+                                     format_func=lambda x: x or "الكل")
+    if d1 > d2:
+        return
+    ok, rep = run_safe(F.run_report, "cash_moves", dict(d_from=d1, d_to=d2, account=acc, direction=direction or ""))
+    if ok:
+        render_report(rep, f"cmv_{d1}_{d2}_{acc}_{direction}")
 
 
 def _cash_go_back():

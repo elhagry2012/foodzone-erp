@@ -1669,6 +1669,17 @@ def voucher_banks(conn, ledger, receipts, stats, problems):
             if ("REC", no) in out:
                 votes[v["mode_code"]][out[("REC", no)]] += 1
         mode_bank = {m: max(c, key=c.get) for m, c in votes.items()}
+        if ledger:   # رموز الدفع لكل حساب نقدية (CA / RJ / RB / NB) لعرضها في الحركات التفصيلية
+            code_votes = defaultdict(lambda: defaultdict(int))
+            for no, v in receipts["vouchers"].items():
+                code = ledger["voucher_bank"].get(("REC", no))
+                if code:
+                    code_votes[code][v["mode_code"]] += 1
+            modes = {code: max(c, key=c.get) for code, c in code_votes.items()}
+            if modes:
+                import json
+                conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('hw_pay_modes', ?)",
+                             (json.dumps(modes, ensure_ascii=False),))
         for no, v in receipts["vouchers"].items():
             if ("REC", no) not in out and v["mode_code"] in mode_bank:
                 out[("REC", no)] = mode_bank[v["mode_code"]]

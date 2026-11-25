@@ -31,6 +31,7 @@ from . import services  # noqa: F401
 from .debts import party_debts, rep_party_debts, PTYPES  # noqa: F401   تقرير مديونية العملاء والموردين
 from .ifrs import zakat_provision  # noqa: F401
 from . import debts  # noqa: F401
+from . import insights  # noqa: F401   (تفاصيل المصروفات والحركات، أفضل عميل/مورد/صنف، الأصناف الراكدة)
 from . import hansa_import  # noqa: F401   (مستورد HansaWorld: جداول الترحيل + تقرير المطابقة)
 from .audit import *  # noqa: F401,F403   (آخر وحدة: مشغلات التدقيق تُنشأ بعد كل الجداول)
 from . import audit, ledger, credit, planning, controls  # noqa: F401

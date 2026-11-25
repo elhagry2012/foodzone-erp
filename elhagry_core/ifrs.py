@@ -29,7 +29,8 @@ IFRS_MAP_DEFAULT = {
     "payables": ["221"], "gov_payables": ["225"], "other_payables": ["224"],
     "borrowings": ["226"], "employee_benefits": ["227"],
     "revenue": ["31"], "other_income": ["32", "33"],
-    "cost_of_sales": ["41"], "depreciation": ["42"], "selling": ["43"], "finance_costs": ["57"], "other_expenses": ["56"],
+    "cost_of_sales": ["41"], "depreciation": ["42"], "selling": ["43"], "finance_costs": ["57"],
+    "other_expenses": ["56", "41125"],   # إيجار السيارات 41125 مصروف تشغيلي (أطول بادئة تغلب «41» تكلفة المبيعات)
 }
 ZAKAT_WORDS = ("زكا", "ضريبة الدخل", "ضريبه الدخل", "ض الدخل")
 
@@ -134,10 +135,9 @@ def classify(acc, info, m=None):
     if typ == TYPE_EXP:
         if any(w in name for w in ZAKAT_WORDS):
             return "zakat"
-        for k in ("cost_of_sales", "depreciation", "selling", "finance_costs", "other_expenses"):
-            if pref(k):
-                return k
-        return "admin"
+        best = max(((len(p), k) for k in ("cost_of_sales", "depreciation", "selling", "finance_costs", "other_expenses")
+                    for p in m.get(k, ()) if acc.startswith(p)), default=None)
+        return best[1] if best else "admin"
     # خصوم (والحسابات غير الموجودة بالدليل تُعامل كخصوم كما في الميزانية العمومية)
     if any(w in name for w in ZAKAT_WORDS):
         return "zakat_payable"
