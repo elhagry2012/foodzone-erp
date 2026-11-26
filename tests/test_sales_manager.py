@@ -190,3 +190,22 @@ def test_desktop_marks_highlighted_columns(data, monkeypatch):
         assert all(erp.rep_tree.item(i, "values")[0] in ("خالد", "الإجمالي") for i in erp.rep_tree.get_children())
     finally:
         root.destroy()
+
+
+def test_old_db_without_sales_report_columns(world):
+    """قاعدة لم تُرقَّ (خادم Streamlit شغّال قبل التحديث فلم يُعِد init_db): التقرير لا يرمي «no such column: sku_desc»
+    بل يضيف الأعمدة تلقائياً ويعمل."""
+    F = world["F"]
+    with F.db() as conn:
+        for table in {t for t, _ in F.SALES_REPORT_COLUMNS}:   # قاعدة قديمة: مشغلات التدقيق لا تعرف الأعمدة الجديدة
+            for kind in ("u", "d"):
+                conn.execute(f"DROP TRIGGER IF EXISTS audit_{table}_{kind}")
+        for table, c in F.SALES_REPORT_COLUMNS:
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {c}")
+        assert "sku_desc" not in {r[1] for r in conn.execute("PRAGMA table_info(inventory)")}
+    rep = F.run_report("sales_mgr", P)
+    assert [h for h, _ in rep.columns] == COLS
+    with F.db() as conn:
+        for table, c in F.SALES_REPORT_COLUMNS:
+            assert c in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        assert F.ensure_sales_report_columns(conn)["inventory"] >= {"sku_desc", "category", "main_category"}

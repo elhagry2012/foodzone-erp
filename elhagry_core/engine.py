@@ -7568,6 +7568,28 @@ def _table_exists(conn, name):
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
+SALES_REPORT_COLUMNS = (("inventory", "sku_desc"), ("inventory", "category"), ("inventory", "main_category"),
+                        ("business_partners", "channel"))
+
+
+def ensure_sales_report_columns(conn):
+    """يضيف أعمدة تصنيفات تقرير مدير المبيعات لو غابت (قاعدة لم تُرقَّ بعد: مثلاً خادم Streamlit شغّال قبل التحديث
+    فلم يُعِد init_db المخزَّن في cache_resource). آمن للتكرار، ولا يرمي خطأ لو تعذّرت الإضافة (قاعدة للقراءة فقط/مقفلة)،
+    ويرجع {الجدول: الأعمدة الموجودة فعلاً} ليتجاهل الاستعلام أي عمود ما زال غائباً."""
+    have = {}
+    for table, c in SALES_REPORT_COLUMNS:
+        if table not in have:
+            have[table] = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if c not in have[table]:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {c} TEXT")
+                have[table].add(c)
+            except sqlite3.OperationalError as e:
+                if "duplicate column" in str(e).lower():
+                    have[table].add(c)
+    return have
+
+
 def _allocate(total, weights):
     """توزيع مبلغ على أوزان بالتناسب مع تقريب لقرشين، وآخر سطر يأخذ فرق التقريب فيبقى المجموع = المبلغ تماماً."""
     s = sum(weights)
@@ -7608,12 +7630,15 @@ def sales_manager_rows(d_from, d_to, rep=None, customer=None):
     out = []
     cust_sql, cust_arg = (" AND {}=?", (customer,)) if customer else ("", ())
     with db() as conn:
+        have = ensure_sales_report_columns(conn)
+        col = lambda t, c: f"COALESCE({c},'')" if c in have[t] else "''"   # noqa: E731  عمود غائب = قيمة فارغة
         who = RepResolver(conn)
         items = {r[0]: r[1:] for r in conn.execute(
-            "SELECT item_code, item_name, unit, COALESCE(sku_desc,''), COALESCE(category,''), COALESCE(main_category,''), "
-            "COALESCE(cost_price,0), COALESCE(NULLIF(selling_price,0), NULLIF(cost_price,0), NULLIF(last_purchase_price,0), 1) "
-            "FROM inventory")}
-        channel = {c: ch for c, ch in conn.execute("SELECT partner_code, COALESCE(channel,'') FROM business_partners")}
+            f"SELECT item_code, item_name, unit, {col('inventory', 'sku_desc')}, {col('inventory', 'category')}, "
+            f"{col('inventory', 'main_category')}, COALESCE(cost_price,0), "
+            "COALESCE(NULLIF(selling_price,0), NULLIF(cost_price,0), NULLIF(last_purchase_price,0), 1) FROM inventory")}
+        channel = {c: ch for c, ch in conn.execute(
+            f"SELECT partner_code, {col('business_partners', 'channel')} FROM business_partners")}
 
         def add(code, name, sku, desc, typ, d, qty, amount, no, ucost, unit=None, doc_rep=None, rep_name=None):
             it = items.get(sku) or (desc, unit, "", "", "", 0.0, 1.0)
@@ -7763,6 +7788,7 @@ def import_sales_report_attributes(src, overwrite=False):
     fill = (lambda col: "?") if overwrite else (lambda col: f"COALESCE(NULLIF({col},''), ?)")
     n_c = n_i = 0
     with db() as conn:
+        ensure_sales_report_columns(conn)
         for code, ch in chans.items():
             n_c += conn.execute(f"UPDATE business_partners SET channel={fill('channel')} WHERE partner_code=?",
                                 (ch, code)).rowcount
