@@ -7,8 +7,10 @@ import pytest
 
 from conftest import ROOT, buy, sell
 
-COLS = ["Salesman Name", "CUSTOMER CODE", "CUSTOMER NAME", "DISTRIBUTOR SKU CODE", "PRODUCT DESCRIPTION", "SALES TYPE",
-        "INVOICE DATE", "QNT", "Price", "Sales Amount", "INVOICE_NO", "Net Cost", "Profit", "GP", "GP%", "GPM%", "COGS"]
+COLS = ["Salesman Name", "Channel", "CUSTOMER CODE", "CUSTOMER NAME", "DISTRIBUTOR SKU CODE", "PRODUCT DESCRIPTION",
+        "SKU DES", "CAT", "Main CAT", "SALES TYPE", "INVOICE DATE", "YEAR", "MONTH", "UOM", "QNT", "Price", "Sales Amount",
+        "INVOICE_NO", "Net Cost", "Profit", "GP", "GP%", "GPM%", "COGS"]
+C = {h: i for i, h in enumerate(COLS)}
 P = dict(d_from="2026-01-01", d_to="2026-12-31")
 
 
@@ -38,28 +40,94 @@ def test_first_in_catalog_and_exact_columns(erp):
 def test_calculations(data):
     F, cust, other, si = data
     rep = F.run_report("sales_mgr", P)
-    by = {(r[1], r[5]): r for r in rep.rows}
-    s = by[(cust[0], "Sales")]
-    assert s[0] == "خالد" and s[3] == "ELH-T1" and s[6] == "2026-02-05"
-    assert (s[7], s[8], s[9]) == (10, 24, 240)                 # QNT × Price = Sales Amount (بعد الخصم الخاص)
-    assert (s[11], s[12], s[13], s[16]) == (10, 14, 140, 100)  # Net Cost, Profit/unit, GP, COGS
-    assert s[14] == pytest.approx(140.0) and s[15] == pytest.approx(140 / 240 * 100)
-    r = by[(cust[0], "Return")]
-    assert r[7] == -2 and r[9] == -48 and r[16] == -20 and r[13] == -28 and r[10].startswith("RET-")
+    g = lambda r, h: r[C[h]]   # noqa: E731
+    by = {(g(r, "CUSTOMER CODE"), g(r, "SALES TYPE")): r for r in rep.rows}
+    s = by[(cust[0], "REGULAR")]
+    assert g(s, "Salesman Name") == "خالد" and g(s, "DISTRIBUTOR SKU CODE") == "ELH-T1"
+    assert (g(s, "INVOICE DATE"), g(s, "YEAR"), g(s, "MONTH"), g(s, "UOM")) == ("2026-02-05", "2026", "February , 2026", "KG")
+    assert (g(s, "QNT"), g(s, "Price"), g(s, "Sales Amount")) == (10, 24, 240)   # QNT × Price = Sales Amount (بعد الخصم)
+    assert (g(s, "Net Cost"), g(s, "Profit"), g(s, "GP"), g(s, "COGS")) == (10, 14, 140, 100)
+    assert g(s, "GP%") == pytest.approx(140.0) and g(s, "GPM%") == pytest.approx(140 / 240 * 100)
+    r = by[(cust[0], "RETERN")]
+    assert g(r, "QNT") == -2 and g(r, "Sales Amount") == -48 and g(r, "COGS") == -20 and g(r, "GP") == -28
+    assert g(r, "INVOICE_NO").startswith("RET-")
     c = by[(cust[0], "Credit Note")]
-    assert c[9] == -12 and c[16] == 0 and c[7] is None
-    assert by[(other[0], "Sales")][0] == F.NO_REP
+    assert g(c, "Sales Amount") == -12 and g(c, "COGS") == 0 and g(c, "QNT") is None
+    assert g(by[(other[0], "REGULAR")], "Salesman Name") == F.NO_REP
     # الإجماليات = صافي المبيعات ومجمل الربح في قائمة الدخل
     t = rep.total
-    assert t[9] == pytest.approx(240 + 100 - 48 - 12) and t[16] == pytest.approx(100 + 50 - 20)
-    assert t[13] == pytest.approx(t[9] - t[16]) and t[15] == pytest.approx(t[13] / t[9] * 100)
+    assert t[C["Sales Amount"]] == pytest.approx(240 + 100 - 48 - 12) and t[C["COGS"]] == pytest.approx(100 + 50 - 20)
+    assert t[C["GP"]] == pytest.approx(t[C["Sales Amount"]] - t[C["COGS"]])
+    assert t[C["GPM%"]] == pytest.approx(t[C["GP"]] / t[C["Sales Amount"]] * 100)
     txt = F.build_income_report("2026-01-01", "2026-12-31")
     assert "280.00" in txt and "150.00" in txt              # صافي المبيعات 280 ومجمل الربح 150
 
 
+def _hw_move(conn, n, item, d, typ, ref, party, qty, link_type, link_no):
+    conn.execute("INSERT INTO hw_item_history (row_key, item_code, item_name, unit, move_date, move_type, reference, "
+                 "party_code, is_duplicate, qty, balance, link_doc_type, link_doc_no, src_row) "
+                 "VALUES (?,?,?,?,?,?,?,?,0,?,0,?,?,?)",
+                 (f"k{n}", item, item, "KG", d, typ, ref, party, qty, link_type, link_no, n))
+
+
+def test_hansaworld_invoices_rebuilt_per_item(world):
+    """فواتير HansaWorld المستوردة بالإجمالي (بلا بنود) تظهر سطراً لكل صنف من حركات Deld المربوطة، والإشعار الدائن
+    المربوط بحركات Cust. Ret. يظهر مرتجعاً RETERN بأصنافه؛ ولا يقتصر التقرير على الإشعارات الدائنة."""
+    F, cust = world["F"], world["cust"]
+    with F.db() as conn:
+        conn.execute("UPDATE inventory SET cost_price=20, selling_price=30, category='FRZEN', main_category='Meat', "
+                     "sku_desc='Frozen Lamb' WHERE item_code='ELH-T1'")
+        conn.execute("UPDATE inventory SET cost_price=10, selling_price=10 WHERE item_code='ELH-T2'")
+        conn.execute("UPDATE business_partners SET channel='عملاء جملة' WHERE partner_code=?", (cust[0],))
+        for no, sub in (("10003021", 1000.0), ("10003022", 500.0)):
+            conn.execute("INSERT INTO sales_invoices (invoice_date, customer_code, customer_name, subtotal, vat_amount, "
+                         "total_amount, paid_amount, status, invoice_no, source_type) VALUES ('2026-03-03',?,?,?,?,?,0,"
+                         "'مفتوحة',?,'HansaWorld')", (cust[0], cust[1], sub, sub * .15, sub * 1.15, no))
+        _hw_move(conn, 1, "ELH-T1", "2026-03-03", "Deld", "25000001", cust[0], -20, "INV", "10003021")   # 20×30 = 600
+        _hw_move(conn, 2, "ELH-T2", "2026-03-03", "Deld", "25000001", cust[0], -40, "INV", "10003021")   # 40×10 = 400
+        conn.execute("INSERT INTO post_discounts (discount_no, kind, discount_date, party_code, party_name, method, "
+                     "subtotal, vat_amount, total_amount) VALUES ('10003078','sales','2026-03-10',?,?,'pl',90,13.5,103.5)",
+                     cust)
+        _hw_move(conn, 3, "ELH-T1", "2026-03-10", "Cust. Ret.", "10003078", cust[0], 3, "CRED", "10003078")
+    rep = F.run_report("sales_mgr", P)
+    g = lambda r, h: r[C[h]]   # noqa: E731
+    reg = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003021"]
+    assert [(g(r, "DISTRIBUTOR SKU CODE"), g(r, "QNT"), g(r, "Sales Amount")) for r in reg] == \
+        [("ELH-T1", 20, 600), ("ELH-T2", 40, 400)]
+    a = reg[0]
+    assert (g(a, "SALES TYPE"), g(a, "Channel"), g(a, "SKU DES"), g(a, "CAT"), g(a, "Main CAT")) == \
+        ("REGULAR", "عملاء جملة", "Frozen Lamb", "FRZEN", "Meat")
+    assert (g(a, "Price"), g(a, "Net Cost"), g(a, "COGS"), g(a, "GP"), g(a, "Profit")) == (30, 20, 400, 200, 10)
+    only = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003022"]   # فاتورة بلا حركات: سطر واحد بقيمتها كاملة
+    assert len(only) == 1 and g(only[0], "Sales Amount") == 500 and g(only[0], "QNT") is None
+    ret = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003078"]
+    assert [(g(r, "SALES TYPE"), g(r, "QNT"), g(r, "Price"), g(r, "Sales Amount"), g(r, "COGS")) for r in ret] == \
+        [("RETERN", -3, 30, -90, -60)]
+    assert rep.total[C["Sales Amount"]] == pytest.approx(1000 + 500 - 90)
+
+
+def test_sales_report_attributes_import(world, tmp_path):
+    F, cust = world["F"], world["cust"]
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.append(COLS)
+    row = [""] * len(COLS)
+    row[C["Channel"]], row[C["CUSTOMER CODE"]] = "عملاء جملة", cust[0]
+    row[C["DISTRIBUTOR SKU CODE"]], row[C["SKU DES"]], row[C["CAT"]], row[C["Main CAT"]] = "ELH-T1", "Lamb", "FRZEN", "Meat"
+    ws.append(row)
+    x = str(tmp_path / "manage.xlsx")
+    wb.save(x)
+    assert F.import_sales_report_attributes(x) == dict(customers=1, items=1)
+    with F.db() as conn:
+        assert conn.execute("SELECT channel FROM business_partners WHERE partner_code=?", cust[:1]).fetchone()[0] == "عملاء جملة"
+        assert conn.execute("SELECT sku_desc, category, main_category FROM inventory WHERE item_code='ELH-T1'").fetchone() == \
+            ("Lamb", "FRZEN", "Meat")
+
+
 def test_filters(data):
     F, cust, other, si = data
-    assert {r[1] for r in F.run_report("sales_mgr", dict(P, customer=other[0])).rows} == {other[0]}
+    assert {r[C["CUSTOMER CODE"]] for r in F.run_report("sales_mgr", dict(P, customer=other[0])).rows} == {other[0]}
     assert {r[0] for r in F.run_report("sales_mgr", dict(P, rep="خالد")).rows} == {"خالد"}
     assert not F.run_report("sales_mgr", dict(d_from="2026-03-01", d_to="2026-03-31")).rows
 
@@ -72,10 +140,10 @@ def test_exports_keep_order_and_yellow(data, tmp_path):
     F.export_report_xlsx(x, rep)
     ws = load_workbook(x).active
     head = next(r for r in ws.iter_rows(values_only=True) if r and r[0] == "Salesman Name")
-    assert list(head[:17]) == COLS and not ws.sheet_view.rightToLeft
+    assert list(head[:len(COLS)]) == COLS and not ws.sheet_view.rightToLeft
     hrow = next(c.row for c in ws["A"] if c.value == "Salesman Name")
-    assert ws.cell(hrow, 10).fill.fgColor.rgb.endswith("FACC15") and ws.cell(hrow + 1, 14).fill.fgColor.rgb.endswith("FEF08A")
-    assert not ws.cell(hrow + 1, 9).fill.fgColor.rgb.endswith("FEF08A")
+    assert ws.cell(hrow, C["Sales Amount"] + 1).fill.fgColor.rgb.endswith("FACC15") and ws.cell(hrow + 1, C["GP"] + 1).fill.fgColor.rgb.endswith("FEF08A")
+    assert not ws.cell(hrow + 1, C["Price"] + 1).fill.fgColor.rgb.endswith("FEF08A")
     pdf = str(tmp_path / "smr.pdf")
     F.build_report_pdf(pdf, rep)
     assert os.path.getsize(pdf) > 2000
@@ -118,7 +186,7 @@ def test_desktop_marks_highlighted_columns(data, monkeypatch):
         erp.rep_current = "sales_mgr"
         erp.run_current_report()
         assert not errors, errors
-        assert str(erp.rep_tree.heading("c9", "text")).startswith("🟨") and str(erp.rep_tree.heading("c13", "text")).startswith("🟨")
+        assert str(erp.rep_tree.heading(f"c{C['Sales Amount']}", "text")).startswith("🟨") and str(erp.rep_tree.heading(f"c{C['GP']}", "text")).startswith("🟨")
         assert all(erp.rep_tree.item(i, "values")[0] in ("خالد", "الإجمالي") for i in erp.rep_tree.get_children())
     finally:
         root.destroy()

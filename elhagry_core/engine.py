@@ -911,6 +911,11 @@ NEW_COLUMNS = [
     ("business_partners", "credit_policy", "TEXT"),
     # آخر سعر شراء للصنف (من ملف تكلفة HansaWorld «Last Price») — مرجع للتسعير فقط، لا يدخل في متوسط التكلفة
     ("inventory", "last_purchase_price", "REAL NOT NULL DEFAULT 0"),
+    # تصنيفات تقرير مدير المبيعات (Sales Report): الوصف الإنجليزي للصنف، الفئة، الفئة الرئيسية، وقناة بيع العميل
+    ("inventory", "sku_desc", "TEXT"),
+    ("inventory", "category", "TEXT"),
+    ("inventory", "main_category", "TEXT"),
+    ("business_partners", "channel", "TEXT"),
 ]
 
 # الخصم اللاحق بعد الشراء/البيع (إشعار خصم من المورد / إشعار دائن للعميل).
@@ -7544,54 +7549,133 @@ def rep_kpi(p):
 
 
 # (المجموعة، [(المفتاح، العنوان، الدالة، الوصف)])
+# نفس أعمدة شيت «Sales Report» المعتمد (manage sales.xlsx) بالترتيب الحرفي
 SALES_MGR_COLUMNS = [
-    ("Salesman Name", "t"), ("CUSTOMER CODE", "t"), ("CUSTOMER NAME", "t"), ("DISTRIBUTOR SKU CODE", "t"),
-    ("PRODUCT DESCRIPTION", "t"), ("SALES TYPE", "t"), ("INVOICE DATE", "t"), ("QNT", "q"), ("Price", "m"),
-    ("Sales Amount", "m"), ("INVOICE_NO", "t"), ("Net Cost", "m"), ("Profit", "m"), ("GP", "m"), ("GP%", "p"),
-    ("GPM%", "p"), ("COGS", "m"),
+    ("Salesman Name", "t"), ("Channel", "t"), ("CUSTOMER CODE", "t"), ("CUSTOMER NAME", "t"),
+    ("DISTRIBUTOR SKU CODE", "t"), ("PRODUCT DESCRIPTION", "t"), ("SKU DES", "t"), ("CAT", "t"), ("Main CAT", "t"),
+    ("SALES TYPE", "t"), ("INVOICE DATE", "t"), ("YEAR", "t"), ("MONTH", "t"), ("UOM", "t"), ("QNT", "q"),
+    ("Price", "m"), ("Sales Amount", "m"), ("INVOICE_NO", "t"), ("Net Cost", "m"), ("Profit", "m"), ("GP", "m"),
+    ("GP%", "p"), ("GPM%", "p"), ("COGS", "m"),
 ]
-SALES_TYPE_SALE, SALES_TYPE_RETURN, SALES_TYPE_CREDIT = "Sales", "Return", "Credit Note"
+SMR = {h: i for i, (h, _) in enumerate(SALES_MGR_COLUMNS)}   # فهرس كل عمود بالاسم
+SALES_TYPE_SALE, SALES_TYPE_RETURN, SALES_TYPE_CREDIT = "REGULAR", "RETERN", "Credit Note"
+_MONTHS_EN = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+              "November", "December")
+HW_NO_LINES_DESC = "فاتورة HansaWorld بدون بنود أصناف مربوطة"
+
+
+def _table_exists(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _allocate(total, weights):
+    """توزيع مبلغ على أوزان بالتناسب مع تقريب لقرشين، وآخر سطر يأخذ فرق التقريب فيبقى المجموع = المبلغ تماماً."""
+    s = sum(weights)
+    if not weights:
+        return []
+    if s <= EPS:
+        weights, s = [1.0] * len(weights), float(len(weights))
+    out = [round(total * w / s, 2) for w in weights[:-1]]
+    return out + [round(total - sum(out), 2)]
+
+
+def _hw_sales_moves(conn, move_type, doc_types):
+    """حركات أصناف HansaWorld المربوطة بمستنداتها: {(رقم المستند، كود العميل): [(الصنف، الاسم، الوحدة، الكمية)]}.
+    الكمية موجبة دائماً (التسليم في HansaWorld بالسالب لأنه خروج من المخزن)."""
+    out = defaultdict(list)
+    if not _table_exists(conn, "hw_item_history"):
+        return out
+    q = ",".join("?" * len(doc_types))
+    for no, pcode, sku, name, unit, qty in conn.execute(
+            f"SELECT link_doc_no, party_code, item_code, item_name, unit, qty FROM hw_item_history "
+            f"WHERE move_type=? AND link_doc_type IN ({q}) AND link_doc_no IS NOT NULL ORDER BY src_row, hist_id",
+            (move_type, *doc_types)):
+        out[(str(no), pcode)].append((sku, name, unit, abs(qty or 0.0)))
+    return out
 
 
 def sales_manager_rows(d_from, d_to, rep=None, customer=None):
-    """سطور تقرير مدير المبيعات بالترتيب المطلوب حرفياً، من الحركات الفعلية:
-    - بنود فواتير المبيعات (Sales)، والمرتجعات (Return: كمية وقيمة وتكلفة بالسالب)،
-      والإشعارات الدائنة للعملاء (Credit Note: قيمة بالسالب بدون كمية ولا تكلفة) حتى يطابق الصافي قائمة الدخل.
-    - Price = صافي سعر الوحدة بعد الخصم الخاص، فيتحقق دائماً: QNT × Price = Sales Amount (قبل الضريبة).
-    - Net Cost = تكلفة الوحدة (متوسط مرجح وقت الصرف)، COGS = QNT × Net Cost.
-    - Profit = ربح الوحدة (Price - Net Cost)، GP = Sales Amount - COGS.
-    - GP% = GP ÷ COGS (نسبة الربح على التكلفة)، GPM% = GP ÷ Sales Amount (هامش الربح من المبيعات).
+    """سطور تقرير مدير المبيعات (سطر لكل صنف في كل فاتورة REGULAR ومرتجع RETERN، وسطر لكل إشعار دائن Credit Note):
+    - فواتير النظام من بنودها الفعلية، ومرتجعات النظام من مستند المرتجع.
+    - فواتير HansaWorld مستوردة بالإجمالي (بلا بنود)، فتُبنى بنودها من حركات الأصناف «Deld» المربوطة برقم الفاتورة
+      وتوزَّع قيمة الفاتورة قبل الضريبة على أصنافها بنسبة الكمية × سعر الصنف المرجعي (فاتورة الصنف الواحد مطابقة تماماً).
+      فاتورة بلا حركات مربوطة تظهر سطراً واحداً بقيمتها حتى يبقى إجمالي المبيعات كاملاً.
+    - إشعار HansaWorld الدائن المربوط بحركات «Cust. Ret.» = مرتجع (RETERN) موزع على أصنافه، والباقي إشعار دائن (Credit Note)
+      بقيمة سالبة بدون كمية ولا تكلفة.
+    - Price = صافي سعر الوحدة بعد الخصم، فيتحقق دائماً: QNT × Price = Sales Amount (قبل الضريبة).
+    - Net Cost = تكلفة الوحدة (متوسط مرجح وقت الصرف؛ ولبنود HansaWorld متوسط تكلفة الصنف من ملف التكلفة)، COGS = QNT × Net Cost.
     - المندوب حسب فترة إسناده الفعلية للعميل بتاريخ الحركة (نفس منطق تقرير أداء المناديب)."""
     out = []
+    cust_sql, cust_arg = (" AND {}=?", (customer,)) if customer else ("", ())
     with db() as conn:
         who = RepResolver(conn)
-        lines = conn.execute(
-            "SELECT h.invoice_date, h.customer_code, h.customer_name, l.item_code, l.item_name, l.quantity, l.subtotal, "
-            "l.unit_cost, COALESCE(h.invoice_no, h.invoice_id), h.sales_rep, h.invoice_id, l.line_id "
-            "FROM sales_invoice_lines l JOIN sales_invoices h ON h.invoice_id=l.invoice_id "
-            "WHERE h.invoice_date BETWEEN ? AND ?" + (" AND h.customer_code=?" if customer else "") +
-            " ORDER BY h.invoice_date, h.invoice_id, l.line_id", (d_from, d_to) + ((customer,) if customer else ())).fetchall()
-        for d, code, name, sku, desc, qty, sub, ucost, no, doc_rep, _iid, _lid in lines:
-            out.append(dict(rep=who(code, d, doc_rep), code=code, name=name, sku=sku, desc=desc, type=SALES_TYPE_SALE,
-                            date=d, qty=qty or 0.0, amount=sub or 0.0, no=str(no), ucost=ucost or 0.0))
-        rets = conn.execute(
-            "SELECT return_date, party_code, party_name, item_code, item_name, quantity, subtotal, unit_cost, return_id "
-            "FROM returns_invoices WHERE return_type=? AND return_date BETWEEN ? AND ?" +
-            (" AND party_code=?" if customer else "") + " ORDER BY return_date, return_id",
-            (SALES_RETURN, d_from, d_to) + ((customer,) if customer else ())).fetchall()
-        for d, code, name, sku, desc, qty, sub, ucost, rid in rets:
-            out.append(dict(rep=who(code, d), code=code, name=name, sku=sku, desc=desc, type=SALES_TYPE_RETURN, date=d,
-                            qty=-(qty or 0.0), amount=-(sub or 0.0), no=f"RET-{rid}", ucost=ucost or 0.0))
-        cns = conn.execute(
-            "SELECT d.discount_date, d.party_code, d.party_name, d.subtotal, COALESCE(d.discount_no, d.discount_id), "
-            "COALESCE(i.invoice_no, CAST(d.invoice_id AS TEXT), ''), COALESCE(d.reason,'') FROM post_discounts d "
-            "LEFT JOIN sales_invoices i ON i.invoice_id=d.invoice_id WHERE d.kind='sales' AND d.discount_date BETWEEN ? AND ?" +
-            (" AND d.party_code=?" if customer else "") + " ORDER BY d.discount_date, d.discount_id",
-            (d_from, d_to) + ((customer,) if customer else ())).fetchall()
-        for d, code, name, sub, no, inv_no, reason in cns:
+        items = {r[0]: r[1:] for r in conn.execute(
+            "SELECT item_code, item_name, unit, COALESCE(sku_desc,''), COALESCE(category,''), COALESCE(main_category,''), "
+            "COALESCE(cost_price,0), COALESCE(NULLIF(selling_price,0), NULLIF(cost_price,0), NULLIF(last_purchase_price,0), 1) "
+            "FROM inventory")}
+        channel = {c: ch for c, ch in conn.execute("SELECT partner_code, COALESCE(channel,'') FROM business_partners")}
+
+        def add(code, name, sku, desc, typ, d, qty, amount, no, ucost, unit=None, doc_rep=None, rep_name=None):
+            it = items.get(sku) or (desc, unit, "", "", "", 0.0, 1.0)
+            out.append(dict(rep=rep_name or who(code, d, doc_rep), channel=channel.get(code, ""), code=code, name=name,
+                            sku=sku or "", desc=desc or it[0] or "", sku_desc=it[2], cat=it[3], main_cat=it[4],
+                            type=typ, date=d, uom=(unit or it[1] or "") if sku else "", qty=qty, amount=amount,
+                            no=str(no), ucost=ucost))
+
+        def add_hw_items(code, name, typ, d, no, total, moves, sign, doc_rep=None, share=1.0):
+            weights = [q * items.get(sku, (0,) * 7)[6] if sku in items else q for sku, _, _, q in moves]
+            for (sku, iname, unit, q), amt in zip(moves, _allocate(total, weights)):
+                ucost = items[sku][5] if sku in items else 0.0
+                add(code, name, sku, iname, typ, d, sign * round(q * share, 4), sign * amt, no, ucost, unit, doc_rep)
+
+        # 1) فواتير المبيعات: بنود النظام الفعلية
+        for d, code, name, sku, desc, unit, qty, sub, ucost, no, doc_rep in conn.execute(
+                "SELECT h.invoice_date, h.customer_code, h.customer_name, l.item_code, l.item_name, l.unit, l.quantity, "
+                "l.subtotal, l.unit_cost, COALESCE(h.invoice_no, h.invoice_id), h.sales_rep "
+                "FROM sales_invoice_lines l JOIN sales_invoices h ON h.invoice_id=l.invoice_id "
+                "WHERE h.invoice_date BETWEEN ? AND ?" + cust_sql.format("h.customer_code") +
+                " ORDER BY h.invoice_date, h.invoice_id, l.line_id", (d_from, d_to) + cust_arg):
+            add(code, name, sku, desc, SALES_TYPE_SALE, d, qty or 0.0, sub or 0.0, no, ucost or 0.0, unit, doc_rep)
+        # 2) فواتير بلا بنود (مستوردة من HansaWorld بالإجمالي): بنودها من حركات الأصناف المربوطة
+        delivered = _hw_sales_moves(conn, "Deld", ("INV", "CASH"))
+        for d, code, name, sub, no, doc_rep in conn.execute(
+                "SELECT h.invoice_date, h.customer_code, h.customer_name, h.subtotal, "
+                "COALESCE(h.invoice_no, h.invoice_id), h.sales_rep FROM sales_invoices h "
+                "WHERE h.invoice_date BETWEEN ? AND ?" + cust_sql.format("h.customer_code") +
+                " AND NOT EXISTS (SELECT 1 FROM sales_invoice_lines l WHERE l.invoice_id=h.invoice_id) "
+                "ORDER BY h.invoice_date, h.invoice_id", (d_from, d_to) + cust_arg):
+            moves = delivered.get((str(no), code))
+            if moves:
+                add_hw_items(code, name, SALES_TYPE_SALE, d, no, round(sub or 0.0, 2), moves, 1, doc_rep)
+            else:
+                add(code, name, "", HW_NO_LINES_DESC, SALES_TYPE_SALE, d, 0.0, sub or 0.0, no, 0.0, doc_rep=doc_rep)
+        # 3) مرتجعات المبيعات المسجلة بالنظام
+        for d, code, name, sku, desc, qty, sub, ucost, rid in conn.execute(
+                "SELECT return_date, party_code, party_name, item_code, item_name, quantity, subtotal, unit_cost, return_id "
+                "FROM returns_invoices WHERE return_type=? AND return_date BETWEEN ? AND ?" + cust_sql.format("party_code") +
+                " ORDER BY return_date, return_id", (SALES_RETURN, d_from, d_to) + cust_arg):
+            add(code, name, sku, desc, SALES_TYPE_RETURN, d, -(qty or 0.0), -(sub or 0.0), f"RET-{rid}", ucost or 0.0)
+        # 4) الإشعارات الدائنة: المربوط منها بحركات مرتجع أصناف HansaWorld = مرتجع بأصنافه، والباقي Credit Note
+        returned = _hw_sales_moves(conn, "Cust. Ret.", ("CRED",))
+        base_total = defaultdict(float)   # الإشعار المقسّم «رقم/1، رقم/2» يوزَّع مرتجعه بنسبة كل جزء
+        if returned:
+            for no, code, sub in conn.execute("SELECT discount_no, party_code, subtotal FROM post_discounts WHERE kind='sales' "
+                                              "AND discount_no IS NOT NULL"):
+                base_total[(str(no).split("/")[0], code)] += sub or 0.0
+        for d, code, name, sub, no, inv_no, reason in conn.execute(
+                "SELECT d.discount_date, d.party_code, d.party_name, d.subtotal, COALESCE(d.discount_no, d.discount_id), "
+                "COALESCE(i.invoice_no, CAST(d.invoice_id AS TEXT), ''), COALESCE(d.reason,'') FROM post_discounts d "
+                "LEFT JOIN sales_invoices i ON i.invoice_id=d.invoice_id WHERE d.kind='sales' AND d.discount_date BETWEEN ? AND ?"
+                + cust_sql.format("d.party_code") + " ORDER BY d.discount_date, d.discount_id", (d_from, d_to) + cust_arg):
+            base = str(no).split("/")[0]
+            moves = returned.get((base, code))
+            if moves:
+                tot = base_total.get((base, code)) or 0.0
+                share = (sub or 0.0) / tot if abs(tot) > EPS else 1.0
+                add_hw_items(code, name, SALES_TYPE_RETURN, d, no, round(sub or 0.0, 2), moves, -1, share=share)
+                continue
             desc = "إشعار دائن / خصم لاحق" + (f" على فاتورة {inv_no}" if inv_no else "") + (f" - {reason}" if reason else "")
-            out.append(dict(rep=who(code, d), code=code, name=name, sku="", desc=desc, type=SALES_TYPE_CREDIT, date=d,
-                            qty=0.0, amount=-(sub or 0.0), no=str(no), ucost=0.0))
+            add(code, name, "", desc, SALES_TYPE_CREDIT, d, 0.0, -(sub or 0.0), no, 0.0)
     if rep:
         out = [r for r in out if r["rep"] == rep]
     out.sort(key=lambda r: (r["rep"], r["name"], r["date"], r["no"]))
@@ -7603,20 +7687,30 @@ def rep_sales_manager(p):
     data = sales_manager_rows(a, b, p.get("rep") or None, p.get("customer") or None)
     rows = []
     for r in data:
-        qty, amount = r["qty"], round(r["amount"], 2)
-        price = (amount / qty) if abs(qty) > EPS else None
+        qty, amount = round(r["qty"], 4), round(r["amount"], 2)
+        has_qty = abs(qty) > EPS
+        price = (amount / qty) if has_qty else None
         cogs = round(qty * r["ucost"], 2)
         gp = round(amount - cogs, 2)
         unit_profit = (price - r["ucost"]) if price is not None else None
-        rows.append((r["rep"], r["code"], r["name"], r["sku"], r["desc"], r["type"], r["date"], qty if abs(qty) > EPS else None,
-                     price, amount, r["no"], r["ucost"] if abs(qty) > EPS else None, unit_profit, gp,
+        y, m = int(r["date"][:4]), int(r["date"][5:7])
+        rows.append((r["rep"], r["channel"], r["code"], r["name"], r["sku"], r["desc"], r["sku_desc"], r["cat"],
+                     r["main_cat"], r["type"], r["date"], str(y), f"{_MONTHS_EN[m - 1]} , {y}", r["uom"],
+                     qty if has_qty else None, price, amount, r["no"], r["ucost"] if has_qty else None, unit_profit, gp,
                      _pct(gp, cogs) if abs(cogs) > EPS else None, _pct(gp, amount) if abs(amount) > EPS else None, cogs))
-    t_qty = sum(r[7] or 0 for r in rows)
-    t_amount = sum(r[9] for r in rows)
-    t_cogs = sum(r[16] for r in rows)
+    i_q, i_amt, i_gp, i_cogs = SMR["QNT"], SMR["Sales Amount"], SMR["GP"], SMR["COGS"]
+    t_qty = sum(r[i_q] or 0 for r in rows)
+    t_amount = sum(r[i_amt] for r in rows)
+    t_cogs = sum(r[i_cogs] for r in rows)
     t_gp = t_amount - t_cogs
-    total = ("الإجمالي", "", f"{len({r[1] for r in rows})} عميل", "", "", "", "", t_qty, None, t_amount, f"{len(rows)} سطر",
-             None, None, t_gp, _pct(t_gp, t_cogs) if t_cogs else None, _pct(t_gp, t_amount) if t_amount else None, t_cogs)
+    total = [""] * len(SALES_MGR_COLUMNS)
+    total[0], total[SMR["CUSTOMER NAME"]], total[SMR["INVOICE_NO"]] = (
+        "الإجمالي", f"{len({r[SMR['CUSTOMER CODE']] for r in rows})} عميل", f"{len(rows)} سطر")
+    total[i_q], total[i_amt], total[i_gp], total[i_cogs] = t_qty, t_amount, t_gp, t_cogs
+    total[SMR["GP%"]] = _pct(t_gp, t_cogs) if t_cogs else None
+    total[SMR["GPM%"]] = _pct(t_gp, t_amount) if t_amount else None
+    for h in ("Price", "Net Cost", "Profit"):
+        total[SMR[h]] = None
     flt = []
     if p.get("rep"):
         flt.append(f"المندوب: {p['rep']}")
@@ -7624,12 +7718,59 @@ def rep_sales_manager(p):
         flt.append(f"العميل: {p['customer']}")
     notes = ["Sales Amount = QNT × Price (صافي قبل الضريبة وبعد الخصم الخاص). COGS = QNT × Net Cost (متوسط التكلفة وقت الصرف).",
              "Profit = ربح الوحدة (Price − Net Cost)، GP = Sales Amount − COGS، GP% = GP ÷ COGS، GPM% = GP ÷ Sales Amount.",
-             "المرتجعات (Return) بالسالب، والإشعارات الدائنة (Credit Note) تخفض المبيعات بلا كمية ولا تكلفة؛ "
-             "فيطابق الإجمالي صافي المبيعات ومجمل الربح في قائمة الدخل للفترة.",
+             "REGULAR = بنود الفواتير، RETERN = المرتجعات بالسالب، Credit Note = إشعارات دائنة بلا كمية ولا تكلفة؛ "
+             "فيطابق إجمالي Sales Amount صافي المبيعات في قائمة الدخل للفترة.",
+             "فواتير ومرتجعات HansaWorld المستوردة بالإجمالي: أصنافها وكمياتها من حركات الأصناف المربوطة، وقيمتها موزعة على "
+             "الأصناف بالكمية × سعر الصنف المرجعي، وتكلفتها متوسط تكلفة الصنف (تقديرية؛ تكلفة القوائم المالية بالجرد الدوري).",
+             "Channel / SKU DES / CAT / Main CAT من بيانات العميل والصنف (تُستكمل من شيت Sales Report عبر "
+             "import_sales_report_attributes).",
              "المندوب حسب فترة إسناده الفعلية للعميل بتاريخ كل حركة."]
-    return Report("تقرير مدير المبيعات | Sales Manager Report", SALES_MGR_COLUMNS, rows, total, notes,
+    return Report("تقرير مدير المبيعات | Sales Manager Report", SALES_MGR_COLUMNS, rows, tuple(total), notes,
                   f"من {a} إلى {b}" + (" | " + " | ".join(flt) if flt else ""), chart=None,
-                  highlight=(9, 13), ltr=True)
+                  highlight=(i_amt, i_gp), ltr=True)
+
+
+def import_sales_report_attributes(src, overwrite=False):
+    """يستكمل Channel للعملاء وSKU DES / CAT / Main CAT للأصناف من أي شيت بأعمدة «Sales Report» (مثل manage sales.xlsx).
+    يملأ الحقول الفارغة فقط (أو يستبدلها مع overwrite) للأكواد الموجودة بالنظام. يرجع عدد العملاء والأصناف المحدَّثة."""
+    from openpyxl import load_workbook
+    wb = load_workbook(src, read_only=True, data_only=True)
+    chans, skus = {}, {}
+
+    def key(v):
+        if v is None:
+            return ""
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        return str(v).strip()
+
+    for ws in wb.worksheets:
+        head = None
+        for row in ws.iter_rows(values_only=True):
+            if head is None:
+                cells = [key(c) for c in row]
+                if "DISTRIBUTOR SKU CODE" in cells or ("CUSTOMER CODE" in cells and "Channel" in cells):
+                    head = {h: i for i, h in enumerate(cells) if h}
+                continue
+            if not any(c is not None for c in row):
+                break   # نهاية البيانات (الشيت قد يحمل ملايين الصفوف الفارغة)
+            get = lambda h: key(row[head[h]]) if h in head and head[h] < len(row) else ""   # noqa: E731
+            if get("CUSTOMER CODE") and get("Channel"):
+                chans.setdefault(get("CUSTOMER CODE"), get("Channel"))
+            if get("DISTRIBUTOR SKU CODE") and any(get(h) for h in ("SKU DES", "CAT", "Main CAT")):
+                skus.setdefault(get("DISTRIBUTOR SKU CODE"), (get("SKU DES"), get("CAT"), get("Main CAT")))
+    wb.close()
+    fill = (lambda col: "?") if overwrite else (lambda col: f"COALESCE(NULLIF({col},''), ?)")
+    n_c = n_i = 0
+    with db() as conn:
+        for code, ch in chans.items():
+            n_c += conn.execute(f"UPDATE business_partners SET channel={fill('channel')} WHERE partner_code=?",
+                                (ch, code)).rowcount
+        for code, (sd, cat, main) in skus.items():
+            n_i += conn.execute(f"UPDATE inventory SET sku_desc={fill('sku_desc')}, category={fill('category')}, "
+                                f"main_category={fill('main_category')} WHERE item_code=?",
+                                (sd or None, cat or None, main or None, code)).rowcount
+    return dict(customers=n_c, items=n_i)
 
 
 REPORT_CATALOG = [
