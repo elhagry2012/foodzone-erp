@@ -172,3 +172,29 @@ def test_later_period_never_rewrites_earlier_periods(erp, tmp_path):
     old_tb = H.run_hansa_import(balance=p1["balance"], tb_as_of="2026-11-25")
     assert any("أقدم من آخر ميزان" in p for p in old_tb["problems"])
     assert _period_view(F, "2026-11-01", "2026-11-29") == view2
+
+
+def test_import_recreates_missing_hansa_tables(erp, tmp_path):
+    """خادم Streamlit شغّال قبل التحديث (boot مخزّن فلم يُعِد init_db): الاستيراد ينشئ جداول اللقطات بنفسه ولا يفشل."""
+    F = erp
+    from elhagry_core import hansa_import as H
+    with F.db() as conn:
+        for t in ("hw_stock_snapshots", "hw_tb_snapshots"):
+            conn.execute(f"DROP TABLE {t}")
+    H.run_hansa_import(**_files(tmp_path, "p1", P1, H1, 70))
+    with F.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM hw_stock_snapshots").fetchone()[0] == 1
+
+
+def test_unexpected_error_is_logged_not_shown(erp):
+    """تفاصيل العطل غير المتوقع تُسجَّل محلياً ويُعرض للمستخدم رقم مرجعي فقط."""
+    import os
+    F = erp
+    try:
+        raise ValueError("no such column: secret_col")
+    except ValueError as e:
+        ref = F.log_error(e, "probe")
+    assert len(ref) == 8 and "secret" not in ref
+    with open(os.path.join(F.LOG_DIR, "app_errors.log"), encoding="utf-8") as f:
+        text = f.read()
+    assert f"REF {ref}" in text and "secret_col" in text

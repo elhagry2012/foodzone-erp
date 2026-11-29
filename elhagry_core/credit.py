@@ -29,14 +29,22 @@ class CreditLimitError(UserError):
         self.status = status
 
 
-def default_policy():
-    v = get_setting(DEFAULT_POLICY_SETTING, POLICY_WARN)
+def _setting(conn, key, default):
+    """إعداد من نفس الاتصال الجاري (بدل فتح اتصال جديد لكل عميل في التقارير)، أو باتصال جديد لو conn=None."""
+    if conn is None:
+        return get_setting(key, default)
+    row = conn.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row and row[0] is not None else default
+
+
+def default_policy(conn=None):
+    v = _setting(conn, DEFAULT_POLICY_SETTING, POLICY_WARN)
     return v if v in CREDIT_POLICIES else POLICY_WARN
 
 
-def default_credit_days():
+def default_credit_days(conn=None):
     try:
-        return int(float(get_setting(DEFAULT_DAYS_SETTING, str(DEFAULT_CREDIT_DAYS))))
+        return int(float(_setting(conn, DEFAULT_DAYS_SETTING, str(DEFAULT_CREDIT_DAYS))))
     except ValueError:
         return DEFAULT_CREDIT_DAYS
 
@@ -74,9 +82,9 @@ def partner_credit_terms(conn, code):
     r = conn.execute("SELECT COALESCE(credit_limit,0), credit_days, COALESCE(credit_policy,'') FROM business_partners "
                      "WHERE partner_code=?", (code,)).fetchone()
     if r is None:
-        return 0.0, default_credit_days(), default_policy(), ""
-    return (r[0] or 0.0, r[1] if r[1] is not None else default_credit_days(),
-            r[2] if r[2] in CREDIT_POLICIES else default_policy(), r[2] or "")
+        return 0.0, default_credit_days(conn), default_policy(conn), ""
+    return (r[0] or 0.0, r[1] if r[1] is not None else default_credit_days(conn),
+            r[2] if r[2] in CREDIT_POLICIES else default_policy(conn), r[2] or "")
 
 
 def _balance(conn, code):

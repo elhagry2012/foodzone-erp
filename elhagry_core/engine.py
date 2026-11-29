@@ -115,6 +115,23 @@ if os.path.abspath(DATA_DIR) != os.path.abspath(APP_DIR):   # إعدادات ا�
 DB_FILE = os.environ.get("ELHAGRY_DB") or os.path.join(DATA_DIR, 'accounting.db')
 EXCEL_PATH = os.path.join(APP_DIR, 'charts of account.xlsx')
 BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
+LOG_DIR = os.path.join(DATA_DIR, 'logs')   # داخل مجلد الشركة (clients/ في .gitignore): لا يُرفع لـ GitHub
+
+
+def log_error(exc, where=""):
+    """يسجل تفاصيل عطل غير متوقع (النوع والرسالة والتتبع) في ملف محلي ويرجع رقماً مرجعياً قصيراً يُعرض للمستخدم
+    بدل التفاصيل (التي قد تكشف أسماء جداول أو مسارات أو بيانات). لا يرمي أي خطأ أبداً."""
+    import traceback
+    import uuid
+    ref = uuid.uuid4().hex[:8].upper()
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, "app_errors.log"), "a", encoding="utf-8") as f:
+            f.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] REF {ref} {where} user={current_user_name()}\n")
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    except Exception:  # noqa: BLE001
+        pass
+    return ref
 # المرفقات تُحفظ كملفات في مجلد (خارج git) وقاعدة البيانات تحفظ بياناتها ومسارها فقط
 ATTACH_DIR = os.environ.get("ELHAGRY_ATTACH_DIR") or os.path.join(DATA_DIR, 'attachments')
 VAT_RATE = 0.15
@@ -551,6 +568,11 @@ CREATE INDEX IF NOT EXISTS idx_sal_cust ON sales_invoices(customer_code);
 CREATE INDEX IF NOT EXISTS idx_pur_supp ON purchase_invoices(supplier_code);
 CREATE INDEX IF NOT EXISTS idx_cash_party ON cash_transactions(party_code);
 CREATE INDEX IF NOT EXISTS idx_ret_party ON returns_invoices(party_code);
+-- فلاتر التقارير بالتاريخ والمصدر (القوائم المالية، تقارير الفترات، قيود النظام)
+CREATE INDEX IF NOT EXISTS idx_sal_date ON sales_invoices(invoice_date);
+CREATE INDEX IF NOT EXISTS idx_pur_date ON purchase_invoices(purchase_date);
+CREATE INDEX IF NOT EXISTS idx_cash_date ON cash_transactions(trans_date);
+CREATE INDEX IF NOT EXISTS idx_ret_date ON returns_invoices(return_date);
 """
 
 
@@ -833,6 +855,7 @@ CREATE INDEX IF NOT EXISTS idx_pol_order ON purchase_order_lines(order_id);
 CREATE INDEX IF NOT EXISTS idx_prl_rec ON purchase_receipt_lines(receipt_id);
 CREATE INDEX IF NOT EXISTS idx_prl_item ON purchase_receipt_lines(item_code);
 CREATE INDEX IF NOT EXISTS idx_jl_entry ON journal_lines(entry_id);
+CREATE INDEX IF NOT EXISTS idx_jl_account ON journal_lines(account_code);
 -- بنود فواتير / أوامر الخدمات من الموردين (حسابات مصروفات بلا أصناف ولا مخزن)
 CREATE TABLE IF NOT EXISTS purchase_service_lines (
     line_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1048,6 +1071,10 @@ def migrate_schema(conn):
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
         if cols and col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    # فهرس قيود النظام بالمصدر والتاريخ (العمود source_type يُضاف بالترحيل أعلاه في القواعد القديمة)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_je_source ON journal_entries(source_type, entry_date)")
+    # سداد الفاتورة من السندات المربوطة مباشرة: يُستعلم لكل فاتورة (فحص السلامة، توزيع سندات الاستيراد، تحديث المسدد)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cash_alloc ON cash_transactions(alloc_type, alloc_id)")
 
 
 def convert_legacy_orders(conn):
@@ -5025,12 +5052,13 @@ def discount_totals(conn, d_from, d_to, by_month=False):
 def post_discount_register(kind=None, d_from=None, d_to=None, party_code=None):
     """سجل الخصومات اللاحقة مع أثر كل إشعار: على رصيد الطرف، الضريبة، تكلفة المخزون، وقائمة الدخل."""
     out = []
-    for (did, no, k, d, pcode, pname, inv_no, method, sub, vat, tot, applied, reason) in list_post_discounts(
-            kind, party_code, d_from, d_to):
+    rows = list_post_discounts(kind, party_code, d_from, d_to)
+    with db() as conn:   # رقم القيد لكل الإشعارات باستعلام واحد (بدل اتصال لكل إشعار)
+        journal = dict(conn.execute("SELECT discount_id, journal_entry_id FROM post_discounts").fetchall())
+    for (did, no, k, d, pcode, pname, inv_no, method, sub, vat, tot, applied, reason) in rows:
         stock = applied if (k == DISC_PURCHASE and method == DISC_STOCK) else 0.0
         pl = (sub - stock) if k == DISC_PURCHASE else -sub
-        with db() as conn:
-            je = conn.execute("SELECT journal_entry_id FROM post_discounts WHERE discount_id=?", (did,)).fetchone()[0]
+        je = journal.get(did)
         out.append(dict(id=did, no=no, kind=k, date=d, party_code=pcode, party=pname, invoice=inv_no or "",
                         method=("إشعار دائن (يخفض المبيعات)" if k == DISC_SALES else
                                 ("تخفيض تكلفة المخزون" if method == DISC_STOCK else "خصم مكتسب مباشر")),
@@ -6867,7 +6895,7 @@ def rep_aging(kind, p):
 
 
 def rep_sales_period(p):
-    g, a, b = p["group"], p["d_from"], p["d_to"]
+    g, a, b = p.get("group") or "month", p["d_from"], p["d_to"]
     with db() as conn:
         s = {k: (n, sub or 0, vat or 0) for k, n, sub, vat in conn.execute(
             f"SELECT {_pe('invoice_date', g)}, COUNT(*), SUM(subtotal), SUM(vat_amount) FROM sales_invoices "
@@ -7099,7 +7127,7 @@ def rep_pur_item(p):
 
 def rep_open_orders(p):
     as_of = datetime.strptime(p["d_to"], "%Y-%m-%d").date()
-    late = p["late_days"]
+    late = int(p.get("late_days") or 0)
     rows = []
     with db() as conn:
         for kind, label in (("sales", "بيع"), ("purchase", "شراء")):
@@ -7255,7 +7283,7 @@ def stagnant_items(conn, as_of, days=STALE_DAYS_DEFAULT):
 
 
 def rep_dormant(p):
-    days = p["stale_days"]
+    days = int(p.get("stale_days") or STALE_DAYS_DEFAULT)
     with db() as conn:
         rows = stagnant_items(conn, p["d_to"], days)
     cols = [("الكود", "t"), ("الصنف", "t"), ("الوحدة", "t"), ("الرصيد", "q"), ("متوسط التكلفة", "m"), ("القيمة المحجوزة", "m"),
@@ -7343,7 +7371,7 @@ def rep_expiry(p):
 
 def rep_inactive_customers(p):
     ref = datetime.strptime(p["d_to"], "%Y-%m-%d").date()
-    days = p["stale_days"]
+    days = int(p.get("stale_days") or STALE_DAYS_DEFAULT)
     bal = {r["code"]: r["balance"] for r in partner_balances(p["d_to"])}
     with db() as conn:
         data = conn.execute("SELECT customer_code, MAX(customer_name), MAX(invoice_date), COUNT(*), SUM(subtotal) FROM sales_invoices "

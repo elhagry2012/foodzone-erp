@@ -14,3 +14,5 @@ gatherUsageStats = false
 
 [client]
 toolbarMode = "minimal"
+# أي استثناء لم يُعالج يظهر للمستخدم كرسالة عامة فقط؛ التتبع الكامل في الطرفية (لا تُكشف مسارات أو استعلامات)
+showErrorDetails = "none"

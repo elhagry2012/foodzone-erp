@@ -590,10 +590,13 @@ def run_safe(fn, *args, **kwargs):
     except F.UserError as e:
         st.error(str(e))
     except sqlite3.OperationalError as e:
-        st.error("قاعدة البيانات مشغولة أو مقفلة مؤقتاً، أعد المحاولة بعد لحظات." if "locked" in str(e)
-                 else f"خطأ في قاعدة البيانات: {e}")
+        if "locked" in str(e):
+            st.error("قاعدة البيانات مشغولة أو مقفلة مؤقتاً، أعد المحاولة بعد لحظات.")
+        else:   # التفاصيل (أسماء الجداول/الأعمدة) في سجل الأخطاء المحلي فقط
+            st.error(f"تعذّر تنفيذ العملية على قاعدة البيانات. رقم مرجعي للدعم: {F.log_error(e, fn.__name__)}")
     except Exception as e:  # noqa: BLE001
-        st.error(f"حدث خطأ غير متوقع: {e}")
+        st.error(f"حدث خطأ غير متوقع. رقم مرجعي للدعم: {F.log_error(e, getattr(fn, '__name__', ''))} "
+                 "(التفاصيل في سجل الأخطاء المحلي).")
     return False, None
 
 
@@ -661,6 +664,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
     quick_view: قائمة «خطوة معاينة» لكل صف (نفس ترتيب df) ← عمود 👁️ أول الجدول؛ النقر على العين يفتح المعاينة
     السريعة العائمة لهذا الصف دون مغادرة الصفحة (qv_key مفتاح ثابت للجدول عند عدم وجود select_key)."""
     if df is None or df.empty:
+        _drop_stale_selection(select_key or (qv_key if quick_view is not None else None), 0)
         st.caption("لا توجد بيانات.")
         return [] if select_key else None
     seen = {}
@@ -732,6 +736,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
     if height:
         kwargs["height"] = height
     show_cards = (not select_key and not eye_key) if cards is None else cards
+    _drop_stale_selection(eye_key or select_key, len(df))
     st.session_state["_tbl_seq"] = st.session_state.get("_tbl_seq", 0) + 1
     box = st.container(key=f"fzt_{'c' if show_cards else 'n'}_{st.session_state['_tbl_seq']}")
     with box:
@@ -751,7 +756,37 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
         if show_cards:
             st.markdown(_cards_html(raw, set(money_cols), set(qty_cols), set(pct_cols), numeric, set(highlight)),
                         unsafe_allow_html=True)
+    if rows is not None:   # فهارس صالحة فقط (0 <= i < عدد الصفوف) — كل من يستخدم rows[sel[0]] آمن
+        rows = [i for i in rows if isinstance(i, int) and 0 <= i < len(df)]
     return rows
+
+
+
+def _picked(rows, sel):
+    """الصف المختار من جدول، أو None لو لا تحديد أو الفهرس خارج حدود rows (تحديد قديم بعد تصفير أو فلترة)."""
+    i = sel[0] if sel else None
+    return rows[i] if isinstance(i, int) and 0 <= i < len(rows) else None
+
+
+def _drop_stale_selection(key, n_rows):
+    """تحديد صف قديم محفوظ (قبل تصفير البيانات أو فلترة/بحث قلّل الصفوف) قد يشير لصف لم يعد موجوداً:
+    يُعاد ضبطه بأمان قبل رسم الجدول (الصفوف/الخلايا الصالحة فقط) بدل إيقاف الصفحة."""
+    if not key:
+        return
+    state = st.session_state.get(key)
+    try:
+        sel = state["selection"]
+        rows = list(sel.get("rows", []) if isinstance(sel, dict) else getattr(sel, "rows", []))
+        cells = list(sel.get("cells", []) if isinstance(sel, dict) else getattr(sel, "cells", []))
+    except (KeyError, TypeError, AttributeError):
+        return
+    ok_rows = [i for i in rows if isinstance(i, int) and 0 <= i < n_rows]
+    ok_cells = [c for c in cells if c and isinstance(c[0], int) and 0 <= c[0] < n_rows]
+    if ok_rows != rows or ok_cells != cells:
+        try:
+            st.session_state[key] = {"selection": {"rows": ok_rows, "columns": [], "cells": ok_cells}}
+        except Exception:  # noqa: BLE001  نسخة لا تسمح بضبط التحديد برمجياً: يكفي تنقية الفهارس بعد الرسم
+            pass
 
 
 def open_once(key, value):
@@ -1849,7 +1884,7 @@ def page_reps():
                       columns=["الكود", "اسم المندوب", "الهاتف", "البريد", "المنطقة / خط السير", "المسمى", "العمولة %",
                                "عدد العملاء/الموردين", "تاريخ التعيين", "الحالة"])
     sel = table(df, height=320, select_key="reps_tbl")
-    rec = rows[sel[0]] if sel else None
+    rec = _picked(rows, sel)
     st.markdown(f"#### {'✏️ تعديل المندوب ' + rec[1] if rec else '➕ مندوب جديد (الكود يُعطى تلقائياً)'}")
     with st.form(f"rep_form_{rec[0] if rec else 'new'}"):
         c1, c2, c3 = st.columns(3)
@@ -2336,7 +2371,7 @@ def page_partners(role):
                "لإجراء المقاصة في الكشف الموحد).   🖱️ اختر صفاً للتعديل   •   👁️ العين = كشف الحساب السريع.")
     sel = table(df, height=380, select_key=f"pp_tbl_{role}",
                 quick_view=[{"t": "partner", "role": role, "code": r[0]} for r in rows])
-    rec = rows[sel[0]] if sel else None
+    rec = _picked(rows, sel)
     code = rec[0] if rec else None
     st.markdown(f"#### {'✏️ تعديل ' + code if code else '➕ ' + who + ' جديد (الكود يُولَّد تلقائياً)'}")
     if not code:
@@ -2566,6 +2601,13 @@ def hansa_results(out):
     st.divider()
     st.markdown(f"#### {'🔍 نتيجة المعاينة (لم يُحفظ شيء)' if out.get('dry_run') else '✅ نتيجة الاستيراد'} — "
                 f"تاريخ الميزان {out.get('as_of', '-')}")
+    if out.get("summary"):
+        until = out.get("existing_until")
+        st.markdown("##### 📊 ملخص الإضافة" + (f" (فوق بيانات حتى {until} — بلا تصفير)" if until else ""))
+        table(pd.DataFrame(out["summary"], columns=["البند", "أُضيف", "تُخطّي (موجود مسبقاً)"]),
+              qty_cols=["أُضيف", "تُخطّي (موجود مسبقاً)"], height=min(400, 60 + 35 * len(out["summary"])))
+        if out.get("backup"):
+            st.caption(f"💾 نسخة احتياطية قبل الاستيراد: {out['backup']}")
     st.caption(F.hansa_import.stats_text(out["stats"]))
     if out["problems"]:
         with st.expander(f"⚠️ ملاحظات القراءة والترحيل ({len(out['problems'])})"):
@@ -2598,13 +2640,6 @@ def cash_quick_form():
     with st.form("cash_opening_form"):
         d = st.date_input("تاريخ الأرصدة", date.fromisoformat(as_of) if as_of else date.today(), format="YYYY-MM-DD")
         cols = st.columns(3)
-    if out.get("summary"):
-        until = out.get("existing_until")
-        st.markdown("##### 📊 ملخص الإضافة" + (f" (فوق بيانات حتى {until} — بلا تصفير)" if until else ""))
-        table(pd.DataFrame(out["summary"], columns=["البند", "أُضيف", "تُخطّي (موجود مسبقاً)"]),
-              qty_cols=["أُضيف", "تُخطّي (موجود مسبقاً)"], height=min(400, 60 + 35 * len(out["summary"])))
-        if out.get("backup"):
-            st.caption(f"💾 نسخة احتياطية قبل الاستيراد: {out['backup']}")
         values = {}
         for i, name in enumerate(names):
             values[name] = cols[i % 3].number_input(f"{name} ({codes.get(name, '-')})", value=float(amounts.get(name, 0.0)),

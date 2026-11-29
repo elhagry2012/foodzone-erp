@@ -143,6 +143,15 @@ def setup_hansa(conn):
     _ensure_map_src(conn)
 
 
+def ensure_hw_schema(conn):
+    """جداول HansaWorld (ومنها لقطات الفترات) لقاعدة لم يُعِد خادمها init_db بعد التحديث (Streamlit يخزن boot في
+    cache_resource): CREATE IF NOT EXISTS أمراً أمراً داخل المعاملة الجارية (executescript كان سيُنهيها). آمن للتكرار."""
+    for stmt in HW_SQL.split(";"):
+        if stmt.strip() and any(ln.strip() and not ln.strip().startswith("--") for ln in stmt.splitlines()):
+            conn.execute(stmt)
+    _ensure_map_src(conn)
+
+
 if setup_hansa not in E.INIT_HOOKS:
     E.INIT_HOOKS.append(setup_hansa)
 
@@ -1670,7 +1679,7 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
     out = {}
     try:
         with db() as conn:
-            _ensure_map_src(conn)
+            ensure_hw_schema(conn)
             prev_cut, prev_map = conn.execute(
                 "SELECT MAX(CASE WHEN role IN ('customer','supplier') THEN doc_date END), COALESCE(MAX(map_id),0) "
                 "FROM hw_import_map").fetchone()
