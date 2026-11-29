@@ -107,8 +107,20 @@ CREATE TABLE IF NOT EXISTS hw_pl_reference (
 """
 
 
+def _ensure_map_src(conn):
+    """src_doc في hw_import_map: السند الذي استهلك جزء الإشعار الدائن المقسّم (CRED-SPLIT)، حتى يُعاد بناء تقسيمات سندات
+    التشغيل الحالي فقط عند الاستيراد التدريجي، وتبقى تقسيمات الفترات السابقة كما هي. آمن للتكرار."""
+    if "src_doc" not in {r[1] for r in conn.execute("PRAGMA table_info(hw_import_map)")}:
+        try:
+            conn.execute("ALTER TABLE hw_import_map ADD COLUMN src_doc TEXT")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():
+                raise
+
+
 def setup_hansa(conn):
     conn.executescript(HW_SQL)
+    _ensure_map_src(conn)
 
 
 if setup_hansa not in E.INIT_HOOKS:
@@ -526,8 +538,9 @@ def read_statement(src, role):
     for k in master:
         final.setdefault(k, last.get(k, 0.0))
     if opening:
-        problems.append(f"{label}: {len(opening)} طرف له رصيد مُرحَّل (Fwd Balance) غير صفري في الكشف — "
-                        "الاستيراد يفترض بداية من الصفر؛ راجع: " + "، ".join(f"{k}={fmt(v)}" for k, v in list(opening.items())[:8]))
+        problems.append(f"{label}: {len(opening)} طرف له رصيد مُرحَّل (Fwd Balance) غير صفري في الكشف — في الاستيراد "
+                        "التدريجي يُطابق مع رصيد النظام قبل بداية الكشف (تقرير المطابقة)، وفي الاستيراد الأول يلزم "
+                        "كشف من البداية؛ مثل: " + "، ".join(f"{k}={fmt(v)}" for k, v in list(opening.items())[:8]))
     out = dict(recs=recs, master=master, order=order, final=final, problems=problems, swapped=swap, opening=opening,
                sheet=title)
     if not is_c:
@@ -937,9 +950,17 @@ def _mapped(conn, role):
             conn.execute("SELECT doc_type, doc_no, party_code, target, target_id FROM hw_import_map WHERE role=?", (role,))}
 
 
-def _map(conn, role, typ, doc, hw_code, target, tid, d, amount):
-    conn.execute("INSERT INTO hw_import_map (role, doc_type, doc_no, party_code, target, target_id, doc_date, amount) "
-                 "VALUES (?,?,?,?,?,?,?,?)", (role, typ, doc, hw_code, target, tid, d, amount))
+def _map(conn, role, typ, doc, hw_code, target, tid, d, amount, src=None):
+    if src is None:
+        conn.execute("INSERT INTO hw_import_map (role, doc_type, doc_no, party_code, target, target_id, doc_date, amount) "
+                     "VALUES (?,?,?,?,?,?,?,?)", (role, typ, doc, hw_code, target, tid, d, amount))
+    else:
+        conn.execute("INSERT INTO hw_import_map (role, doc_type, doc_no, party_code, target, target_id, doc_date, amount, "
+                     "src_doc) VALUES (?,?,?,?,?,?,?,?,?)", (role, typ, doc, hw_code, target, tid, d, amount, src))
+
+
+def _voucher_tag(typ, doc, hw_code):
+    return f"{typ}:{doc}:{hw_code}"
 
 
 def _cash_account(conn, name, problems=None):
@@ -985,8 +1006,14 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
         if t in inv_types:
             invoices[d] = (tid, p)
         elif t == "CRED" and tid:
-            row = conn.execute("SELECT invoice_id FROM post_discounts WHERE discount_id=?", (tid,)).fetchone()
-            creds[d] = (tid, p, row is not None and row[0] is None)
+            row = conn.execute("SELECT invoice_id, discount_no FROM post_discounts WHERE discount_id=?", (tid,)).fetchone()
+            # تحت الحساب في HansaWorld: غير مربوط بفاتورة، أو مقسّم (التقسيم لا يحدث إلا لإشعار تحت الحساب، ولو
+            # استُهلك كله صار سطره الأصلي «/1» مربوطاً بفاتورة) — حتى يُعرف عند رفع فترة لاحقة تستهلك منه
+            split = row is not None and conn.execute(
+                "SELECT 1 FROM hw_import_map WHERE role=? AND doc_type='CRED-SPLIT' AND party_code=? "
+                "AND substr(doc_no, 1, ?)=?", (role, p, len(str(row[1]).split("/")[0]) + 1,
+                                               str(row[1]).split("/")[0] + "/")).fetchone() is not None
+            creds[d] = (tid, p, row is not None and (row[0] is None or split))
     # 1) الفواتير
     for r in recs:
         if r["type"] not in inv_types:
@@ -1133,16 +1160,22 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
                 stats["customer_refunds" if is_c else "supplier_refunds"] += 1
         else:   # إعادة توزيع فقط (لا نقدية): يُسجَّل للمطابقة ومنع التكرار
             _map(conn, role, key[0], g["doc"], g["code"], "reallocation", None, g["date"], 0.0)
+        tag = _voucher_tag(g["type"], g["doc"], g["code"])
         voucher_book.append(dict(key=(kind, g["type"], g["doc"], g["code"]), tid=tid, party=(kind, g["code"]),
-                                 date=g["date"], doc=g["doc"], cash=max(net, 0.0),
+                                 date=g["date"], doc=g["doc"], cash=max(net, 0.0), tag=tag,
                                  lines=sorted(((("inv", d), round(a, 2)) for d, a in g["lines"].items()),
                                               key=lambda x: x[1]), invoices=invoices, kind=kind, creds=creds,
-                                 credits=[(("CREDIT", d), round(a, 2)) for d, a in g["credits"].items() if a > 0.005]))
+                                 # مفتاح الإشعار يحمل السند المستهلك: كل سند يستهلك من الإشعار ما أعلنه هو فقط
+                                 credits=[(("CREDIT", d, tag), round(a, 2)) for d, a in g["credits"].items()
+                                          if a > 0.005]))
     return invoices
 
 
-def write_allocations(conn, voucher_book, stats, problems):
-    """إعادة كتابة توزيع كل سندات HansaWorld (حتمي وقابل للتكرار) ثم تحديث المسدد وحالة الفواتير."""
+def write_allocations(conn, voucher_book, stats, problems, cred_scope=None):
+    """إعادة كتابة توزيع سندات HansaWorld الواردة في هذا التشغيل (حتمي وقابل للتكرار) ثم تحديث المسدد وحالة الفواتير.
+    cred_scope {الدور: أرقام الإشعارات الدائنة في ملفات هذا التشغيل}: في الاستيراد التدريجي (فترة جديدة فقط) تبقى تقسيمات
+    الإشعارات التي استهلكتها سندات الفترات السابقة كما هي، ويُعاد بناء ما استهلكته سندات هذا التشغيل فقط."""
+    _ensure_map_src(conn)
     for kind in ("sales", "purchase"):
         vb = [v for v in voucher_book if v["kind"] == kind]
         if not vb:
@@ -1151,7 +1184,15 @@ def write_allocations(conn, voucher_book, stats, problems):
         invs = vb[0]["invoices"]
         creds = vb[0]["creds"]
         role = "customer" if kind == "sales" else "supplier"
-        undo_credit_splits(conn, role, kind)      # يُعاد بناء التقسيم من الصفر في كل تشغيل (حتمي بلا تكرار)
+        run_tags = {v["tag"] for v in vb}
+        scope = (cred_scope or {}).get(role)
+        scope = set(creds) if scope is None else scope
+
+        def drop(src, cred_doc, run_tags=run_tags, scope=scope):
+            # جزء من سند في هذا التشغيل، أو جزء قديم بلا وسم (قبل هذا الإصدار) لإشعار وارد في ملفات هذا التشغيل
+            return src in run_tags or (src is None and cred_doc in scope)
+
+        undo_credit_splits(conn, role, kind, drop)   # يُعاد البناء بلا تكرار، ويبقى ما استهلكته سندات خارج التشغيل
         tids = {v["key"]: v["tid"] for v in vb}
         hw_tids = [t for t in tids.values() if t]
         hw_set = set(hw_tids)
@@ -1179,7 +1220,7 @@ def write_allocations(conn, voucher_book, stats, problems):
         splits = defaultdict(list)
         for (vk, (_, doc)), (amt, d) in sim.items():
             if vk[0] == "CREDIT":
-                splits[vk[1]].append((doc, amt))
+                splits[vk[1]].append((doc, amt, vk[2] if len(vk) > 2 else None))
                 continue
             tid = tids.get(vk)
             if not tid:
@@ -1212,72 +1253,115 @@ def _discount_drop(conn, did):
     conn.execute("DELETE FROM post_discounts WHERE discount_id=?", (did,))
 
 
-def undo_credit_splits(conn, role, kind):
-    """إرجاع كل إشعار دائن قسّمه الاستيراد إلى أصله: رقمه وقيمته الكاملة تحت الحساب (ثم يُعاد التقسيم)."""
-    parts = conn.execute("SELECT map_id, doc_no, party_code, target_id, target FROM hw_import_map WHERE role=? "
-                         "AND doc_type='CRED-SPLIT'", (role,)).fetchall()
-    bases = set()
-    for map_id, no, party, did, target in parts:
+def _credit_bases(conn, role):
+    """{(رقم الإشعار الأساسي بالنظام، كود HW): (discount_id، رقم HW، القيمة الأصلية)} للإشعارات المستوردة."""
+    out = {}
+    for doc, party, did, total, no in conn.execute(
+            "SELECT m.doc_no, m.party_code, m.target_id, m.amount, d.discount_no FROM hw_import_map m "
+            "JOIN post_discounts d ON d.discount_id=m.target_id WHERE m.role=? AND m.doc_type='CRED' "
+            "AND m.target='post_discounts'", (role,)):
+        out[(str(no).split("/")[0], party)] = (did, doc, round(total or 0.0, 2))
+    return out
+
+
+def _resplit_credit(conn, role, kind, base, extra, drop, stats, problems):
+    """يعيد بناء تقسيم إشعار دائن واحد: الأجزاء الحالية التي لا يُسقطها drop(src، رقم HW) + الأجزاء الجديدة extra
+    [(invoice_id، المبلغ، وسم السند)] — مرقمة «رقم/1، رقم/2...» بترتيب تاريخ الفاتورة، والباقي تحت الحساب برقم الإشعار.
+    مجموع القيمة والضريبة يساوي الإشعار الأصلي تماماً. base = (رقم الإشعار بالنظام، كود HW، discount_id، رقم HW، القيمة)."""
+    no, hw_code, did, cred_doc, total = base
+    c = E.FLOW[kind]
+    pieces = conn.execute(
+        "SELECT map_id, doc_no, target, target_id, src_doc FROM hw_import_map WHERE role=? AND doc_type='CRED-SPLIT' "
+        "AND party_code=? AND substr(doc_no, 1, ?)=?", (role, hw_code, len(no) + 1, no + "/")).fetchall()
+    kept = []
+    for _map_id, _pno, target, tid, src in pieces:
+        pid = did if target == "post_discounts-base" else tid
+        r = conn.execute("SELECT invoice_id, total_amount FROM post_discounts WHERE discount_id=?", (pid,)).fetchone()
+        if r and r[0] and not drop(src, cred_doc):
+            kept.append((r[0], round(r[1], 2), src))
+    if not pieces and not extra:
+        return
+    used_kept = round(sum(a for _, a, _ in kept), 2)
+    used_new = round(sum(a for _, a, _ in extra if a > 0.005), 2)
+    if used_kept + used_new > total + 0.005:
+        problems.append(f"الإشعار {no}: الموزع منه ({fmt(used_kept + used_new)}) أكبر من قيمته ({fmt(total)}) — "
+                        f"بقي تقسيمه السابق ({fmt(used_kept)}) ولم يُضف الجديد.")
+        extra = []
+    for _map_id, _pno, target, tid, _src in pieces:
         if target != "post_discounts-base":   # السطر الأصلي نفسه لا يُحذف بل يُعاد لقيمته ورقمه
-            _discount_drop(conn, did)
-        conn.execute("DELETE FROM hw_import_map WHERE map_id=?", (map_id,))
-        bases.add((no.split("/")[0], party))
-    for base, party in bases:
-        r = conn.execute("SELECT target_id, amount FROM hw_import_map WHERE role=? AND doc_type='CRED' AND doc_no=? "
-                         "AND party_code=?", (role, base, party)).fetchone()
-        if not r:
-            continue
-        did, total = r
-        no = conn.execute("SELECT discount_no FROM post_discounts WHERE discount_id=?", (did,)).fetchone()[0]
-        _discount_set(conn, did, no.split("/")[0], None, round(total, 2), _split_vat(total)[1])
+            _discount_drop(conn, tid)
+        conn.execute("DELETE FROM hw_import_map WHERE map_id=?", (_map_id,))
+    vat = _split_vat(total)[1]
+    _discount_set(conn, did, no, None, total, vat)
+    allp = [p for p in kept + list(extra) if p[1] > 0.005]
+    if not allp:
+        return
+    row = conn.execute("SELECT discount_date, party_code, party_name, reason FROM post_discounts WHERE discount_id=?",
+                       (did,)).fetchone()
+    d, pcode, pname, reason = row
+    meta = {iid: conn.execute(f"SELECT {c['idate']}, COALESCE(invoice_no, {c['iid']}) FROM {c['inv']} WHERE {c['iid']}=?",
+                              (iid,)).fetchone() for iid, _, _ in allp}
+    allp.sort(key=lambda p: (meta[p[0]][0], p[0]))
+    rest = round(total - sum(a for _, a, _ in allp), 2)
+    vats = [_split_vat(a)[1] for _, a, _ in allp]
+    if rest > 0.005:
+        rest_vat = round(vat - sum(vats), 2)
+    else:
+        vats[-1] = round(vat - sum(vats[:-1]), 2)   # آخر جزء يأخذ فرق تقريب الضريبة
+    out = []
+    for i, ((iid, amt, src), v) in enumerate(zip(allp, vats), start=1):
+        pno = f"{no}/{i}"
+        label = meta[iid][1]
+        if i == 1 and rest <= 0.005:
+            _discount_set(conn, did, pno, iid, amt, v)
+            _map(conn, role, "CRED-SPLIT", f"{no}/1#base", hw_code, "post_discounts-base", did, d, amt, src)
+        else:
+            pid = conn.execute("INSERT INTO post_discounts (discount_no, kind, discount_date, party_code, party_name, "
+                               "invoice_id, method, subtotal, vat_amount, total_amount, reason, notes, created_by) "
+                               "VALUES (?,?,?,?,?,?,'pl',?,?,?,?,?,?)",
+                               (pno, kind, d, pcode, pname, iid, round(amt - v, 2), v, amt, reason,
+                                f"جزء من الإشعار {no} استُخدم في سداد الفاتورة {label} (HansaWorld)",
+                                "HansaWorld")).lastrowid
+            E.post_discount_journal(conn, pid)
+            _map(conn, role, "CRED-SPLIT", pno, hw_code, "post_discounts", pid, d, amt, src)
+        out.append(f"{pno} = {fmt(amt)} على {label}")
+    if rest > 0.005:
+        _discount_set(conn, did, no, None, rest, rest_vat)
+        out.append(f"الباقي {fmt(rest)} تحت الحساب برقم {no}")
+    stats["credit_splits"] += len(allp)
+    if extra:
+        problems.append(f"الإشعار الدائن {no} ({fmt(total)}) استُخدم في HansaWorld لسداد فواتير، فقُسّم: " + "، ".join(out) + ".")
+
+
+def undo_credit_splits(conn, role, kind, drop=None):
+    """إرجاع أجزاء الإشعارات الدائنة المقسّمة التي يُسقطها drop(وسم السند، رقم HW) (الافتراضي: كل الأجزاء) مع إبقاء
+    الباقي مرقماً ومربوطاً بفواتيره، ورجوع الإشعار لقيمته غير المستخدمة تحت الحساب."""
+    drop = drop or (lambda src, cred_doc: True)
+    bases = _credit_bases(conn, role)
+    hit = set()
+    for doc_no, party, src in conn.execute("SELECT doc_no, party_code, src_doc FROM hw_import_map WHERE role=? "
+                                           "AND doc_type='CRED-SPLIT'", (role,)).fetchall():
+        b = bases.get((doc_no.split("/")[0], party))
+        if b and drop(src, b[1]):
+            hit.add((doc_no.split("/")[0], party))
+    for key in sorted(hit):
+        did, cred_doc, total = bases[key]
+        _resplit_credit(conn, role, kind, (key[0], key[1], did, cred_doc, total), [], drop, defaultdict(int), [])
 
 
 def apply_credit_splits(conn, role, kind, splits, creds, invs, stats, problems):
-    """splits {رقم الإشعار: [(رقم الفاتورة، المبلغ)]}: الإشعار الدائن المستخدم في سداد عدة فواتير يُقسَّم لإشعارات فرعية
-    «رقم/1، رقم/2...» كل منها مربوط بفاتورته (بترتيب تاريخ الفاتورة). الباقي غير المستخدم يبقى تحت الحساب برقم الإشعار
-    الأصلي، ولو استُهلك كله يصبح سطره الأصلي هو «/1». مجموع القيمة والضريبة يساوي الإشعار الأصلي تماماً."""
-    c = E.FLOW[kind]
-    for base, pieces in splits.items():
-        did, hw_code, _ = creds[base]
-        row = conn.execute("SELECT discount_no, discount_date, party_code, party_name, total_amount, vat_amount, reason "
-                           "FROM post_discounts WHERE discount_id=?", (did,)).fetchone()
-        no, d, pcode, pname, total, vat, reason = row
-        dates = {doc: conn.execute(f"SELECT {c['idate']} FROM {c['inv']} WHERE {c['iid']}=?", (invs[doc][0],)).fetchone()[0]
-                 for doc, _ in pieces}
-        pieces = sorted(((doc, round(a, 2)) for doc, a in pieces if a > 0.005), key=lambda x: (dates[x[0]], x[0]))
-        used = round(sum(a for _, a in pieces), 2)
-        if used > total + 0.005:
-            problems.append(f"الإشعار {no}: الموزع منه ({fmt(used)}) أكبر من قيمته ({fmt(total)}) — لم يُقسَّم.")
+    """splits {رقم الإشعار: [(رقم الفاتورة، المبلغ، وسم السند)]}: الإشعار الدائن المستخدم في سداد عدة فواتير يُقسَّم لإشعارات
+    فرعية «رقم/1، رقم/2...» كل منها مربوط بفاتورته (بترتيب تاريخ الفاتورة)، مع أي تقسيم سابق باقٍ من سندات فترات سابقة.
+    الباقي غير المستخدم يبقى تحت الحساب برقم الإشعار الأصلي، ولو استُهلك كله يصبح سطره الأصلي هو «/1»."""
+    by_did = {v[0]: (k, v) for k, v in _credit_bases(conn, role).items()}
+    for cred_no, pieces in splits.items():
+        did = creds[cred_no][0]
+        if did not in by_did:
             continue
-        rest = round(total - used, 2)
-        vats = [_split_vat(a)[1] for _, a in pieces]
-        if rest > 0.005:
-            rest_vat = round(vat - sum(vats), 2)
-        else:
-            vats[-1] = round(vat - sum(vats[:-1]), 2)   # آخر جزء يأخذ فرق تقريب الضريبة
-        out = []
-        for i, ((doc, amt), v) in enumerate(zip(pieces, vats), start=1):
-            pno = f"{no}/{i}"
-            if i == 1 and rest <= 0.005:
-                _discount_set(conn, did, pno, invs[doc][0], amt, v)
-                pid = did
-            else:
-                pid = conn.execute("INSERT INTO post_discounts (discount_no, kind, discount_date, party_code, party_name, "
-                                   "invoice_id, method, subtotal, vat_amount, total_amount, reason, notes, created_by) "
-                                   "VALUES (?,?,?,?,?,?,'pl',?,?,?,?,?,?)",
-                                   (pno, kind, d, pcode, pname, invs[doc][0], round(amt - v, 2), v, amt, reason,
-                                    f"جزء من الإشعار {no} استُخدم في سداد الفاتورة {doc} (HansaWorld)",
-                                    "HansaWorld")).lastrowid
-                E.post_discount_journal(conn, pid)
-                _map(conn, role, "CRED-SPLIT", pno, hw_code, "post_discounts", pid, d, amt)
-            out.append(f"{pno} = {fmt(amt)} على {doc}")
-        if rest > 0.005:
-            _discount_set(conn, did, no, None, rest, rest_vat)
-            out.append(f"الباقي {fmt(rest)} تحت الحساب برقم {no}")
-        elif len(pieces) >= 1:
-            _map(conn, role, "CRED-SPLIT", f"{no}/1#base", hw_code, "post_discounts-base", did, d, pieces[0][1])
-        stats["credit_splits"] += len(pieces)
-        problems.append(f"الإشعار الدائن {no} ({fmt(total)}) استُخدم في HansaWorld لسداد فواتير، فقُسّم: " + "، ".join(out) + ".")
+        (no, hw_code), (_, cred_doc, total) = by_did[did]
+        extra = [(invs[doc][0], round(a, 2), src) for doc, a, src in pieces if a > 0.005]
+        _resplit_credit(conn, role, kind, (no, hw_code, did, cred_doc, total), extra,
+                        lambda src, doc: False, stats, problems)
 
 
 def import_item_history(conn, hist, cust, supp, codes, inv_maps, stats):
@@ -1304,8 +1388,21 @@ def import_item_history(conn, hist, cust, supp, codes, inv_maps, stats):
         if m["party"] and m["ref"]:
             ref_party.setdefault((m["type"], m["ref"]), m["party"])
     seen = defaultdict(int)
+    # منع التكرار بمفتاح طبيعي لا يعتمد على الرصيد الجاري (يتغير حسب بداية فترة التصدير): الصنف + التاريخ + النوع +
+    # المرجع + الكمية. الحركة رقم n من نفس المفتاح في الملف تُضاف فقط لو المحفوظ منه أقل من n — فرفع ملف فترة جديدة
+    # (أو ملف يتداخل مع فترة سابقة) يضيف الجديد فقط.
+    have = defaultdict(int)
+    for k in conn.execute("SELECT item_code, move_date, move_type, COALESCE(reference,''), ROUND(qty, 4) "
+                          "FROM hw_item_history"):
+        have[k] += 1
+    occ = defaultdict(int)
     linked = inserted = 0
     for m in hist["moves"]:
+        nk = (m["item"], m["date"], m["type"], m["ref"] or "", round(m["qty"], 4))
+        occ[nk] += 1
+        if occ[nk] <= have[nk]:
+            stats["skipped_existing"] += 1
+            continue
         role, link_types = HIST_LINKS.get(m["type"], (None, ()))
         party_text = m["party"] or (ref_party.get((m["type"], m["ref"])) if m["dup"] else None)
         hw = name_to.get(role, {}).get(norm_name(party_text)) if role and party_text else None
@@ -1322,6 +1419,8 @@ def import_item_history(conn, hist, cust, supp, codes, inv_maps, stats):
                     (l_type, l_no), method = cands[0], "الطرف + التاريخ (مستند وحيد)"
         base = f"{m['item']}|{m['date']}|{m['type']}|{m['ref'] or ''}|{m['qty']:.4f}|{m['balance']:.4f}"
         seen[base] += 1
+        while conn.execute("SELECT 1 FROM hw_item_history WHERE row_key=?", (f"{base}#{seen[base]}",)).fetchone():
+            seen[base] += 1   # حركة جديدة فعلاً (تجاوزت فحص المفتاح الطبيعي) لا تُفقد بتصادم row_key
         cur = conn.execute("INSERT OR IGNORE INTO hw_item_history (row_key, item_code, item_name, unit, move_date, move_type, "
                            "reference, party_text, party_code, is_duplicate, location, qty, balance, link_doc_type, "
                            "link_doc_no, link_method, src_row) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1352,13 +1451,29 @@ def _row(section, label, hw, sysv, tol=0.01, kind="m"):
 def build_reconciliation(conn, cust, supp, hist, costs, codes):
     """يرجع (Report الملخص، {اسم: DataFrame} للتفاصيل). يقارن ما في قاعدة البيانات الآن بأرقام HansaWorld."""
     rows, details = [], {}
-    bal = {b["code"]: b for b in E.partner_balances("9999-12-31", conn=conn)}
     for role, data, label in (("customer", cust, "العملاء"), ("supplier", supp, "الموردون")):
         if not data:
             continue
         kind = "sales" if role == "customer" else "purchase"
         c = E.FLOW[kind]
         sign = 1 if role == "customer" else -1      # رصيد المورد في النظام سالب (دائن)
+        # فترة الملف: مستندات النظام تُقارن بنفس الفترة فقط (الاستيراد التدريجي لفترة جديدة فوق بيانات سابقة)
+        dates = [r["date"] for r in data["recs"]] or [E.today()]
+        d1, d2 = min(dates), max(dates)
+        bal = {b["code"]: b for b in E.partner_balances(d2, conn=conn)}
+        if data.get("opening") is not None:   # كشف دوري: الرصيد المرحّل = رصيد النظام في اليوم السابق لبداية الكشف
+            prev = (datetime.strptime(d1, "%Y-%m-%d").date() - timedelta(days=1)).isoformat()
+            pbal = {b["code"]: b.get("balance", 0.0) * sign for b in E.partner_balances(prev, conn=conn)}
+            fwd = [(hw, codes[(role, hw)], round(data["opening"].get(hw, 0.0), 2),
+                    round(pbal.get(codes[(role, hw)], 0.0), 2)) for hw in data["order"]]
+            off = [f + (round(f[3] - f[2], 2),) for f in fwd if abs(f[3] - f[2]) > 0.01]
+            rows.append(_row(label, f"الرصيد المرحّل (Fwd Balance) = رصيد النظام في {prev}",
+                             round(sum(f[2] for f in fwd), 2), round(sum(f[3] for f in fwd), 2)))
+            rows.append((label, "أطراف رصيدها المرحّل غير مطابق", 0, len(off), len(off),
+                         "✅ مطابق" if not off else "❌ فرق"))
+            if off:
+                details[f"{label} - الرصيد المرحّل"] = pd.DataFrame(
+                    off, columns=["كود HansaWorld", "كود النظام", "Fwd Balance", f"رصيد النظام في {prev}", "الفرق"])
         det, bad = [], 0
         hw_total = sys_total = 0.0
         for hw in data["order"]:
@@ -1377,8 +1492,8 @@ def build_reconciliation(conn, cust, supp, hist, costs, codes):
         rows.append((label, "أطراف أرصدتها غير مطابقة", 0, bad, bad, "✅ مطابق" if not bad else "❌ فرق"))
         inv_types = ("INV", "CASH") if role == "customer" else ("PINV",)
         hw_inv = sum((r["debit"] if role == "customer" else r["credit"]) for r in data["recs"] if r["type"] in inv_types)
-        sys_inv = conn.execute(f"SELECT COALESCE(SUM(total_amount),0), COUNT(*) FROM {c['inv']} WHERE source_type=?",
-                               (HW_SOURCE,)).fetchone()
+        sys_inv = conn.execute(f"SELECT COALESCE(SUM(total_amount),0), COUNT(*) FROM {c['inv']} WHERE source_type=? "
+                               f"AND {c['idate']} BETWEEN ? AND ?", (HW_SOURCE, d1, d2)).fetchone()
         n_hw_inv = len({r["doc"] for r in data["recs"] if r["type"] in inv_types
                         and (r["debit"] if role == "customer" else r["credit"]) > 0})
         rows.append(_row(label, "إجمالي الفواتير", round(hw_inv, 2), round(sys_inv[0], 2)))
@@ -1387,8 +1502,8 @@ def build_reconciliation(conn, cust, supp, hist, costs, codes):
         hw_cred = sum(((r["credit"] - r["debit"]) if role == "customer" else (r["debit"] - r["credit"]))
                       for r in data["recs"] if r["type"] == "CRED")
         sys_cred = conn.execute("SELECT COALESCE(SUM(d.total_amount),0) FROM post_discounts d JOIN hw_import_map m "
-                                "ON m.target='post_discounts' AND m.target_id=d.discount_id WHERE d.kind=?",
-                                (kind,)).fetchone()[0]
+                                "ON m.target='post_discounts' AND m.target_id=d.discount_id WHERE d.kind=? "
+                                "AND d.discount_date BETWEEN ? AND ?", (kind, d1, d2)).fetchone()[0]
         rows.append(_row(label, "إجمالي الإشعارات الدائنة", round(hw_cred, 2), round(sys_cred, 2)))
         pay = "REC" if role == "customer" else "PAYM"
         hw_pay = sum(((r["credit"] - r["debit"]) if role == "customer" else (r["debit"] - r["credit"]))
@@ -1397,7 +1512,7 @@ def build_reconciliation(conn, cust, supp, hist, costs, codes):
         sys_pay = conn.execute(
             "SELECT COALESCE(SUM(CASE WHEN t.trans_type=? THEN t.amount ELSE -t.amount END),0) FROM cash_transactions t "
             "JOIN hw_import_map m ON m.target='cash_transactions' AND m.target_id=t.trans_id "
-            "WHERE m.role=? AND m.doc_type=?", (in_t, role, pay)).fetchone()[0]
+            "WHERE m.role=? AND m.doc_type=? AND t.trans_date BETWEEN ? AND ?", (in_t, role, pay, d1, d2)).fetchone()[0]
         rows.append(_row(label, "صافي التحصيلات" if role == "customer" else "صافي المدفوعات", round(hw_pay, 2),
                          round(sys_pay, 2)))
         # المتبقي المتوقع لكل فاتورة من Applied To مقابل المتبقي الفعلي في النظام
@@ -1411,8 +1526,8 @@ def build_reconciliation(conn, cust, supp, hist, costs, codes):
         exp_rem = sys_rem = 0.0
         mism = []
         for no, iid, tot, paid in conn.execute(
-                f"SELECT h.invoice_no, h.{c['iid']}, h.total_amount, h.paid_amount FROM {c['inv']} h WHERE h.source_type=?",
-                (HW_SOURCE,)).fetchall():
+                f"SELECT h.invoice_no, h.{c['iid']}, h.total_amount, h.paid_amount FROM {c['inv']} h WHERE h.source_type=? "
+                f"AND h.{c['idate']} BETWEEN ? AND ?", (HW_SOURCE, d1, d2)).fetchall():
             e = round(min(max(tot - applied.get(no, 0.0), 0.0), tot), 2)   # الفاتورة لا يزيد متبقيها عن إجماليها
             s = max(round(tot - paid - E.invoice_discount_total(conn, kind, iid), 2), 0.0)   # نفس تعريف النظام للمتبقي
             exp_rem += e
@@ -1463,8 +1578,9 @@ def build_reconciliation(conn, cust, supp, hist, costs, codes):
                      sum(1 for k in set(end) | set(cost) if k in inv), 0, "✅ مطابق"
                      if all(k in inv for k in set(end) | set(cost)) else "❌ فرق"))
         if hist:
-            n, lk, dup = conn.execute("SELECT COUNT(*), SUM(link_doc_no IS NOT NULL), SUM(is_duplicate) FROM hw_item_history"
-                                      ).fetchone()
+            hd = [m["date"] for m in hist["moves"]] or [E.today()]
+            n, lk, dup = conn.execute("SELECT COUNT(*), SUM(link_doc_no IS NOT NULL), SUM(is_duplicate) FROM hw_item_history "
+                                      "WHERE move_date BETWEEN ? AND ?", (min(hd), max(hd))).fetchone()
             rows.append(("المخزون", "حركات الأصناف المحفوظة", len(hist["moves"]), n or 0, (n or 0) - len(hist["moves"]),
                          "✅ مطابق" if (n or 0) == len(hist["moves"]) else "❌ فرق"))
             rows.append(("المخزون", "حركات مربوطة بمستند / «مكرر»", None, lk or 0, None, f"منها «مكرر»: {dup or 0}"))
@@ -1526,11 +1642,14 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
         problems.insert(0, "تم اكتشاف تواريخ حوّلها إكسيل بقراءة شهر/يوم في ملف " + "، ".join(swapped) +
                         " (مثل 08/09/2025 ← 2025-08-09) وتم تصحيحها إلى يوم/شهر، مع قراءة التواريخ النصية بصيغة يوم/شهر/سنة.")
     stats = defaultdict(int)
-    if not dry_run:
-        E.backup_database("before_hansaworld")
+    backup = None if dry_run else E.backup_database("before_hansaworld")
     out = {}
     try:
         with db() as conn:
+            _ensure_map_src(conn)
+            prev_cut, prev_map = conn.execute(
+                "SELECT MAX(CASE WHEN role IN ('customer','supplier') THEN doc_date END), COALESCE(MAX(map_id),0) "
+                "FROM hw_import_map").fetchone()
             codes = sync_partners(conn, cust["master"] if cust else {}, supp["master"] if supp else {}, stats, problems) \
                 if (cust or supp) else {}
             # الأطراف غير المعرّفة في هذا التشغيل (استيراد على مراحل): من الكود القديم المحفوظ
@@ -1555,7 +1674,9 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                     if data:
                         inv_maps[role] = import_party_docs(conn, role, data, codes, acct, stats, problems, book, banks,
                                                            services if role == "supplier" else None)
-                write_allocations(conn, book, stats, problems)
+                scope = {role: {r["doc"] for r in d["recs"] if r["type"] == "CRED"}
+                         for role, d in (("customer", cust), ("supplier", supp)) if d}
+                write_allocations(conn, book, stats, problems, scope)
                 E.stamp_voucher_reps(conn)
             if hist:
                 import_item_history(conn, hist, cust, supp, codes, inv_maps, stats)
@@ -1563,6 +1684,7 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                 apply_tb_cash_openings(conn, tb, as_of, stats, problems)
             if cust or supp or cost or tb:
                 sync_hw_closing_stock_entry(conn)
+            incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, problems, backup)
             bridge_rows = []
             if tb and led:
                 w = stale_pl_reference_warning(conn, as_of)
@@ -1616,6 +1738,41 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
     except E._DryRun:
         pass
     return out
+
+
+HW_COST_AS_OF_SETTING = "hw_cost_as_of"
+
+
+def incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, problems, backup=None):
+    """ملخص الإضافة التدريجية (فترة جديدة فوق بيانات سابقة) وتنبيهاتها، في أول ملاحظات الاستيراد:
+    - البيانات الموجودة حتى prev_cut، وفترة الملفات، وعدد المستندات الجديدة والموجودة مسبقاً (تُخطّى بلا تكرار).
+    - مستندات جديدة بتاريخ قبل آخر استيراد (مستندات بأثر رجعي في HansaWorld) للمراجعة.
+    - قيد المخزون الختامي يُبنى بتاريخ آخر مستند من آخر ملف تكلفة: لو تقدّم التاريخ بلا ملف تكلفة جديد ← تنبيه."""
+    new_cut = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')").fetchone()[0]
+    if cost and new_cut:
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)", (HW_COST_AS_OF_SETTING, new_cut))
+    notes = []
+    if backup:
+        notes.append(f"نسخة احتياطية قبل الاستيراد: {backup}")
+    if prev_cut:
+        dates = [r["date"] for d in (cust, supp) if d for r in d["recs"]] +                 ([m["date"] for m in hist["moves"]] if hist else [])
+        span = f"{min(dates)} → {max(dates)}" if dates else "—"
+        new_docs, back = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(doc_date <= ?),0) FROM hw_import_map WHERE map_id > ? "
+            "AND role IN ('customer','supplier') AND doc_type != 'CRED-SPLIT'", (prev_cut, prev_map)).fetchone()
+        notes.append(f"إضافة تدريجية: البيانات الموجودة حتى {prev_cut}، وملفات هذا التشغيل تغطي {span}. "
+                     f"مستندات جديدة: {new_docs}، وموجودة مسبقاً (تخطّي بلا تكرار): {stats.get('skipped_existing', 0)}، "
+                     f"وحركات أصناف جديدة: {stats.get('history_rows', 0)}.")
+        if back:
+            notes.append(f"⚠ {back} مستند جديد بتاريخ حتى {prev_cut} (قبل آخر استيراد) — مستندات بأثر رجعي في HansaWorld؛ "
+                         "راجعها في تقرير المطابقة.")
+        row = conn.execute("SELECT value FROM app_settings WHERE key=?", (HW_COST_AS_OF_SETTING,)).fetchone()
+        cost_as_of = (row[0] if row else "") or prev_cut
+        if not cost and new_cut and new_cut > cost_as_of:
+            notes.append(f"⚠ لم يُرفع ملف تسعير الأصناف (التكلفة) لهذه الفترة: المخزون الختامي ما زال من ملف {cost_as_of} "
+                         f"ويُرحَّل بتاريخ {new_cut}، فتكلفة مبيعات الفترة الجديدة تشمل كل مشترياتها. ارفع ملف التكلفة الحالي "
+                         "مع الملفات لتصحيح المخزون الختامي وتكلفة المبيعات.")
+    problems[:0] = notes
 
 
 # ============================================================

@@ -2499,7 +2499,16 @@ def hansa_import_tab():
     if not can("import"):
         st.info("الاستيراد يحتاج صلاحية «مركز استيراد البيانات».")
         return
-    with st.expander("🧹 الخطوة 1: التصفير (كامل أو للحركات) بعد نسخة احتياطية تلقائية", expanded=True):
+    with F.db() as conn:
+        have_until = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')"
+                                  ).fetchone()[0]
+    if have_until:
+        st.info(f"📅 بيانات HansaWorld الموجودة حتى **{have_until}**. لإضافة فترة جديدة ارفع ملفاتها مباشرة **بدون تصفير**: "
+                "المستندات وحركات الأصناف الموجودة تُتخطّى بلا تكرار، وتبقى توزيعات السندات وتقسيمات الإشعارات القديمة كما هي، "
+                "وتُؤخذ نسخة احتياطية تلقائياً قبل الاستيراد. ارفع ملف تسعير الأصناف الحالي وميزان المراجعة التراكمي حتى "
+                "آخر يوم في الفترة.")
+    with st.expander("🧹 (اختياري) التصفير الكامل أو للحركات قبل استيراد من البداية — لا يلزم لإضافة فترة جديدة",
+                     expanded=not have_until):
         reset_panel("hw")
     st.markdown("##### الخطوة 2: الملفات الثمانية")
     src_mode = st.segmented_control("مصدر الملفات", ["upload", "folder"], default="upload", required=True, key="hw_src",
