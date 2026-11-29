@@ -4190,7 +4190,13 @@ class ElhagryERP(Phase2Mixin):
                 self.refresh_all()
             except Exception:  # noqa: BLE001
                 pass
-            messagebox.showinfo("تم", "تم استيراد بيانات HansaWorld. راجع تقرير المطابقة وصدّره إلى Excel للتفاصيل.")
+            summary = "\n".join(f"• {lbl}: أُضيف {a:,}" + (f" — تُخطّي (موجود) {s:,}" if s else "")
+                                for lbl, a, s in out.get("summary", []) if a or s)
+            messagebox.showinfo("تم", "تم استيراد بيانات HansaWorld (إضافة بلا تكرار فوق البيانات الموجودة"
+                                + (f" حتى {out['existing_until']}" if out.get("existing_until") else "") + ").\n\n"
+                                + (summary + "\n\n" if summary else "")
+                                + (f"نسخة احتياطية: {out['backup']}\n\n" if out.get("backup") else "")
+                                + "راجع تقرير المطابقة وصدّره إلى Excel للتفاصيل.")
 
     def _hw_export(self):
         out = self.hw.get("res")

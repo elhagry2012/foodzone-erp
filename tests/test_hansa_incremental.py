@@ -94,3 +94,81 @@ def test_new_period_without_cost_file_warns(erp, tmp_path):
     assert any("لم يُرفع ملف تسعير الأصناف" in p for p in dry["problems"])
     with F.db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM sales_invoices").fetchone()[0] == 2   # المعاينة لا تحفظ
+
+
+SUPP_COLS = ["Supplier Code", "Supplier Name", "VAT No", "Currency", "Trans Date", "Type", "Type Description", "Doc No",
+             "Applied To Invoice", "Debit (SAR)", "Credit (SAR)", "Balance (SAR)", "Source Row"]
+
+
+def _tb(tmp_path, tag, rows):
+    """ميزان مبسط متوازن: [(الحساب، الاسم، الرصيد مدين موجب)]."""
+    hdr = ["Account", None, None, "B/Fwd Bal", "Per Deb", "Per Cred", "Acc Deb", "Acc Cred", "Balance", None]
+    body = [[c, n, None, None, max(b, 0), max(-b, 0), max(b, 0), max(-b, 0), b if b > 0 else None,
+             -b if b < 0 else None] for c, n, b in rows]
+    path = str(tmp_path / f"{tag}_tb.xlsx")
+    pd.DataFrame(body, columns=hdr).to_excel(path, sheet_name="Analytical Balance Report", index=False)
+    return path
+
+
+def _period_files(tmp_path, tag, cust, supp, hist, stock, tb_rows):
+    f = _files(tmp_path, tag, cust, hist, stock)
+    f["suppliers"] = str(tmp_path / f"{tag}_supp.xlsx")
+    with pd.ExcelWriter(f["suppliers"]) as xw:
+        pd.DataFrame(supp, columns=SUPP_COLS).to_excel(xw, sheet_name="Supplier Transactions", index=False)
+    f["balance"] = _tb(tmp_path, tag, tb_rows)
+    return f
+
+
+def _period_view(F, a, b):
+    """كل ما يخص فترة سابقة: تكلفة مبيعاتها وقائمة دخلها وفتراتها المرجعية وقيود النظام المؤرخة داخلها."""
+    with F.db() as conn:
+        segs = [(s["d_from"], s["d_to"], sorted(s["amounts"].items())) for s in F.hw_ref_segments(conn) if s["d_to"] <= b]
+        cogs = F.hw_cogs(conn, a, b)[""]
+        entries = conn.execute(
+            "SELECT e.source_type, e.entry_date, l.account_code, ROUND(l.debit,2), ROUND(l.credit,2) FROM journal_entries e "
+            "JOIN journal_lines l ON l.entry_id=e.entry_id WHERE e.entry_date<=? ORDER BY 1,2,3,4,5", (b,)).fetchall()
+    f = F.income_figures(a, b)
+    return segs, dict(cogs), entries, (round(f["net_sales"], 2), round(f["cogs"], 2), round(f["net_profit"], 2))
+
+
+def test_later_period_never_rewrites_earlier_periods(erp, tmp_path):
+    """القاعدة الدائمة: كل فترة لاحقة (مستندات + ملف تكلفة + ميزان تراكمي) تُضاف فوق السابقة، وتبقى تكلفة مبيعات الفترة
+    السابقة وقائمة دخلها وفتراتها المرجعية وقيودها (المخزون الختامي، تسويات الميزان، تجميع المصروفات) كما هي تماماً."""
+    F = erp
+    from elhagry_core import hansa_import as H
+    s1 = [["C0060", "مورد تدريجي", "300000000000060", "SAR", D(2026, 11, 5), "PINV", "Purchase Invoice", 26000601,
+           None, 0, 2300, 2300, 1]]
+    tb1 = [("11111", "صندوق", 1200), ("31110", "مبيعات", -500), ("41110", "تكلفة المبيعات", 1300),
+           ("43101", "رواتب", 300), ("22101", "موردين", -2300)]
+    p1 = _period_files(tmp_path, "p1", P1, s1, H1, 70, tb1)
+    H.run_hansa_import(**p1, tb_as_of="2026-11-25")
+    H.post_tb_expense_aggregate()
+    before = _period_view(F, "2026-11-01", "2026-11-25")
+    assert before[1]["closing"] == 70 * 20                     # المخزون الختامي للفترة الأولى
+
+    s2 = s1 + [["C0060", "مورد تدريجي", "300000000000060", "SAR", D(2026, 11, 27), "PINV", "Purchase Invoice",
+                26000602, None, 0, 1150, 3450, 2]]
+    tb2 = [("11111", "صندوق", 1500), ("31110", "مبيعات", -800), ("41110", "تكلفة المبيعات", 2600),
+           ("43101", "رواتب", 450), ("22101", "موردين", -3750)]
+    p2 = _period_files(tmp_path, "p2", P2, s2, H2, 65, tb2)
+    out = H.run_hansa_import(**p2, tb_as_of="2026-11-29")
+    H.post_tb_expense_aggregate()
+    assert _period_view(F, "2026-11-01", "2026-11-25") == before    # لا شيء من الفترة السابقة تغيّر
+    summary = {r[0]: r[1:] for r in out["summary"]}
+    assert summary["فواتير مبيعات"] == (1, 0) and summary["فواتير مشتريات"] == (1, 1)
+    assert summary["حركات أصناف"] == (1, 1)
+    with F.db() as conn:
+        new = F.hw_cogs(conn, "2026-11-26", "2026-11-29")[""]
+        segs = [(s["d_from"], s["d_to"]) for s in F.hw_ref_segments(conn)]
+        snaps = conn.execute("SELECT as_of, value FROM hw_stock_snapshots ORDER BY as_of").fetchall()
+    # الفترة الجديدة بالجرد الدوري: مشترياتها + مخزون أولها (ختامي السابقة) − مخزون آخرها
+    assert (new["opening"], new["closing"]) == (1400, 1300) and new["purchases"] == 1000
+    assert segs[-1] == ("2026-11-26", "2026-11-29") and snaps == [("2026-11-25", 1400.0), ("2026-11-29", 1300.0)]
+    # إعادة رفع الفترة الجديدة لا تغيّر شيئاً، وميزان أقدم من آخر ميزان يُرفض ولا يعيد كتابة الفترات
+    view2 = _period_view(F, "2026-11-01", "2026-11-29")
+    H.run_hansa_import(**p2, tb_as_of="2026-11-29")
+    H.post_tb_expense_aggregate()
+    assert _period_view(F, "2026-11-01", "2026-11-29") == view2
+    old_tb = H.run_hansa_import(balance=p1["balance"], tb_as_of="2026-11-25")
+    assert any("أقدم من آخر ميزان" in p for p in old_tb["problems"])
+    assert _period_view(F, "2026-11-01", "2026-11-29") == view2

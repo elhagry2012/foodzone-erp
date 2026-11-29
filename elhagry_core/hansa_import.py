@@ -23,7 +23,12 @@
       من Applied To (سطور الخصم السالبة تُلغي تسويات سابقة وتعيد توزيعها) — نفس جدول توزيع السندات في شاشة الخزينة.
     - الأصناف: تعريف كل الأصناف، والرصيد الافتتاحي = In Stock بتكلفة Cost Pr. (والباقي صفر)، وآخر سعر شراء = Last Price.
       حركات الأصناف التفصيلية تُحفظ في hw_item_history للمرجعية والمطابقة (لا تُكرر حركة المخزون).
-    - منع التكرار: hw_import_map (مستند لكل دور ونوع ورقم وطرف) و row_key فريد لكل حركة صنف — إعادة الاستيراد آمنة.
+    - منع التكرار: hw_import_map (مستند لكل دور ونوع ورقم وطرف) وحركات الأصناف بمفتاح طبيعي (صنف + تاريخ + نوع + مرجع +
+      كمية) — إعادة الاستيراد آمنة.
+    - القاعدة الدائمة لأي فترة لاحقة: إضافة تدريجية فوق الموجود بلا تصفير (نسخة احتياطية قبل كل تشغيل، وملخص بما أُضيف
+      وما تُخطّي). لا تُعاد كتابة الفترات السابقة: تقسيمات الإشعارات موسومة بسندها، وكل ملف تكلفة = لقطة مخزون بتاريخ نهاية
+      فترته (hw_stock_snapshots)، وكل ميزان = لقطة بتاريخه (hw_tb_snapshots) تضيف فترة مرجعية بفرق أرصدته، وقيد تسويات
+      الميزان يُبنى لتاريخه فقط. ميزان أو ملف تكلفة أقدم من آخر فترة مستوردة يُرفض بتنبيه.
     - المعاينة (dry_run) تنفذ كل شيء داخل معاملة ثم تتراجع عنها، وتعرض نفس الإحصاءات وتقرير المطابقة.
 """
 import math
@@ -91,6 +96,21 @@ CREATE TABLE IF NOT EXISTS hw_tb_reference (
     per_credit REAL NOT NULL DEFAULT 0,
     balance REAL NOT NULL DEFAULT 0,
     as_of TEXT,
+    imported_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+-- لقطات الموازين المستوردة (ميزان لكل تاريخ): كل ميزان لاحق يضيف فترة بفرق أرصدته ولا يعيد كتابة الفترات السابقة
+CREATE TABLE IF NOT EXISTS hw_tb_snapshots (
+    as_of TEXT NOT NULL,
+    account_code TEXT NOT NULL,
+    account_name TEXT,
+    balance REAL NOT NULL DEFAULT 0,
+    imported_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (as_of, account_code)
+);
+-- لقطات المخزون الختامي (ملف تكلفة لكل تاريخ نهاية فترة) لتكلفة المبيعات بالجرد الدوري لكل فترة
+CREATE TABLE IF NOT EXISTS hw_stock_snapshots (
+    as_of TEXT PRIMARY KEY,
+    value REAL NOT NULL DEFAULT 0,
     imported_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 -- قوائم دخل HansaWorld لفترات جزئية (مثل 2026-01-01 → 2026-11-19): تقسم فترة الميزان إلى فترات مرجعية.
@@ -1022,6 +1042,7 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
         total = round(r["debit"] if is_c else r["credit"], 2)
         if key in done:
             stats["skipped_existing"] += 1
+            stats["skip_sales_invoices" if is_c else "skip_purchase_invoices"] += 1
             continue
         if total <= 0:
             problems.append(f"{r['type']} {r['doc']} ({r['code']}) بقيمة صفر أو سالبة — تم تجاهله.")
@@ -1077,6 +1098,7 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
         total = round((r["credit"] - r["debit"]) if is_c else (r["debit"] - r["credit"]), 2)
         if key in done:
             stats["skipped_existing"] += 1
+            stats["skip_sales_credits" if is_c else "skip_supplier_credits"] += 1
             continue
         if total <= 0:
             problems.append(f"إشعار {r['doc']} ({r['code']}) بقيمة صفر أو عكسية ({fmt(total)}) — تم تجاهله.")
@@ -1141,6 +1163,7 @@ def import_party_docs(conn, role, data, codes, cash_account, stats, problems, vo
         tid = done.get(key, (None, None))[1]
         if key in done:
             stats["skipped_existing"] += 1
+            stats["skip_receipts" if is_c else "skip_payments"] += 1
         elif abs(net) > 0.005:
             in_cash = net > 0
             t_type = ("قبض" if in_cash else "صرف") if is_c else ("صرف" if in_cash else "قبض")
@@ -1402,6 +1425,7 @@ def import_item_history(conn, hist, cust, supp, codes, inv_maps, stats):
         occ[nk] += 1
         if occ[nk] <= have[nk]:
             stats["skipped_existing"] += 1
+            stats["skip_history"] += 1
             continue
         role, link_types = HIST_LINKS.get(m["type"], (None, ()))
         party_text = m["party"] or (ref_party.get((m["type"], m["ref"])) if m["dup"] else None)
@@ -1650,6 +1674,13 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
             prev_cut, prev_map = conn.execute(
                 "SELECT MAX(CASE WHEN role IN ('customer','supplier') THEN doc_date END), COALESCE(MAX(map_id),0) "
                 "FROM hw_import_map").fetchone()
+            run_end = max([r["date"] for d in (cust, supp) if d for r in d["recs"]] +
+                          ([m["date"] for m in hist["moves"]] if hist else []), default=None)
+            seed_snapshots(conn, prev_cut)
+            if cost and prev_cut and run_end and run_end < prev_cut:
+                problems.append(f"⚠ ملف تسعير الأصناف مرفوع مع ملفات تنتهي في {run_end} قبل البيانات الموجودة ({prev_cut}): "
+                                "لم يُعتمد حتى لا يُعاد كتابة مخزون فترة لاحقة (ارفعه مع ملفات أحدث فترة).")
+                cost = None
             codes = sync_partners(conn, cust["master"] if cust else {}, supp["master"] if supp else {}, stats, problems) \
                 if (cust or supp) else {}
             # الأطراف غير المعرّفة في هذا التشغيل (استيراد على مراحل): من الكود القديم المحفوظ
@@ -1660,7 +1691,12 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
             if hist or cost:
                 sync_items(conn, hist, cost, stats, problems)
             as_of = tb_as_of or (max((x["date"] for x in led["lines"] if x["date"]), default=None) if led else None) \
-                or _cutover_date(conn)
+                or run_end or _cutover_date(conn)
+            last_tb = conn.execute("SELECT MAX(as_of) FROM hw_tb_snapshots").fetchone()[0]
+            if tb and last_tb and as_of < last_tb:
+                problems.append(f"⚠ ميزان المراجعة بتاريخ {as_of} أقدم من آخر ميزان مستورد ({last_tb}): لم يُعتمد ولم تُرحَّل "
+                                "تسوياته حتى لا تُعاد كتابة فترات سابقة (ارفع الميزان التراكمي حتى نهاية الفترة الجديدة).")
+                tb = None
             if tb:   # حسابات الميزان (الخزائن والبنوك والمصروفات...) تُعرَّف قبل السندات حتى تُوجَّه لبنوكها
                 sync_tb_accounts(conn, tb, as_of, stats, problems)
             clearing = clearing_account(conn, problems)
@@ -1682,6 +1718,15 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                 import_item_history(conn, hist, cust, supp, codes, inv_maps, stats)
             if tb and apply_cash_openings:
                 apply_tb_cash_openings(conn, tb, as_of, stats, problems)
+            if cost:   # لقطة المخزون الختامي بتاريخ نهاية الفترة (إعادة رفع نفس الفترة تستبدلها)
+                # نهاية الفترة = الأحدث بين آخر مستند وآخر حركة صنف في الملفات وتاريخ الميزان المرفوع معها
+                cut = max(filter(None, (conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN "
+                                                     "('customer','supplier')").fetchone()[0],
+                                        run_end, as_of if tb else None)), default=None)
+                if cut:
+                    (val,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
+                    conn.execute("INSERT OR REPLACE INTO hw_stock_snapshots (as_of, value) VALUES (?,?)",
+                                 (cut, round(val or 0.0, 2)))
             if cust or supp or cost or tb:
                 sync_hw_closing_stock_entry(conn)
             incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, problems, backup)
@@ -1699,6 +1744,9 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                 bridge_rows = write_tb_bridge(conn, tb, as_of, clearing)
                 stats["bridge_lines"] = sum(1 for r in bridge_rows if r[4])
             rep, details = build_reconciliation(conn, cust, supp, hist, cost, codes)
+            summary = import_summary(stats)
+            details = {"ملخص الإضافة والتخطي": pd.DataFrame(summary, columns=["البند", "أُضيف", "تُخطّي (موجود مسبقاً)"]),
+                       **details}
             if tb or led:
                 rep.rows.extend(build_cash_reconciliation(conn, tb, led))
             for label, j, typ in (("المقبوضات", rj, "REC"), ("السدادات", pj, "PAYM")):
@@ -1732,7 +1780,7 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
             conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)",
                          (HW_DONE_SETTING, f"{datetime.now():%Y-%m-%d %H:%M} — {rep.notes[-1]}"))
             out = dict(stats=dict(stats), problems=problems, report=rep, details=details, dry_run=dry_run, swapped=swapped,
-                       as_of=as_of, clearing=clearing)
+                       as_of=as_of, clearing=clearing, summary=summary, backup=backup, existing_until=prev_cut)
             if dry_run:
                 raise E._DryRun()
     except E._DryRun:
@@ -1740,7 +1788,37 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
     return out
 
 
-HW_COST_AS_OF_SETTING = "hw_cost_as_of"
+SUMMARY_ROWS = (   # (البند، مفاتيح المُضاف، مفتاح المُتخطّى لتكراره)
+    ("فواتير مبيعات", ("sales_invoices",), "skip_sales_invoices"),
+    ("إشعارات دائنة للعملاء", ("sales_credits",), "skip_sales_credits"),
+    ("سندات قبض / رد للعملاء", ("receipts", "customer_refunds"), "skip_receipts"),
+    ("فواتير مشتريات", ("purchase_invoices",), "skip_purchase_invoices"),
+    ("إشعارات خصم موردين", ("supplier_credits",), "skip_supplier_credits"),
+    ("سندات صرف / رد من الموردين", ("payments", "supplier_refunds"), "skip_payments"),
+    ("حركات أصناف", ("history_rows",), "skip_history"),
+    ("شركاء جدد", ("partners_created",), None),
+    ("أصناف جديدة", ("items_created",), None),
+)
+
+
+def import_summary(stats):
+    """[(البند، أُضيف، تُخطّي لتكراره)] لما أضافه التشغيل وما تجاهله لأنه موجود مسبقاً."""
+    return [(label, sum(stats.get(k, 0) for k in add), stats.get(skip, 0) if skip else None)
+            for label, add, skip in SUMMARY_ROWS]
+
+
+def seed_snapshots(conn, prev_cut):
+    """قاعدة استُوردت قبل لقطات الفترات: تُثبَّت حالتها الحالية لقطةً أولى (المخزون الختامي بتاريخ آخر مستند، والميزان
+    الحالي بتاريخه) قبل إضافة أي فترة جديدة، فتبقى أرقام الفترات السابقة كما هي. آمن للتكرار."""
+    if prev_cut and not conn.execute("SELECT 1 FROM hw_stock_snapshots LIMIT 1").fetchone():
+        (v,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
+        if (v or 0) > 0.005:
+            conn.execute("INSERT INTO hw_stock_snapshots (as_of, value) VALUES (?,?)", (prev_cut, round(v, 2)))
+    if not conn.execute("SELECT 1 FROM hw_tb_snapshots LIMIT 1").fetchone():
+        (d,) = conn.execute("SELECT MAX(as_of) FROM hw_tb_reference").fetchone()
+        if d:
+            conn.execute("INSERT INTO hw_tb_snapshots (as_of, account_code, account_name, balance) "
+                         "SELECT ?, account_code, account_name, balance FROM hw_tb_reference", (d,))
 
 
 def incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, problems, backup=None):
@@ -1749,8 +1827,6 @@ def incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, p
     - مستندات جديدة بتاريخ قبل آخر استيراد (مستندات بأثر رجعي في HansaWorld) للمراجعة.
     - قيد المخزون الختامي يُبنى بتاريخ آخر مستند من آخر ملف تكلفة: لو تقدّم التاريخ بلا ملف تكلفة جديد ← تنبيه."""
     new_cut = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')").fetchone()[0]
-    if cost and new_cut:
-        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)", (HW_COST_AS_OF_SETTING, new_cut))
     notes = []
     if backup:
         notes.append(f"نسخة احتياطية قبل الاستيراد: {backup}")
@@ -1766,8 +1842,7 @@ def incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, p
         if back:
             notes.append(f"⚠ {back} مستند جديد بتاريخ حتى {prev_cut} (قبل آخر استيراد) — مستندات بأثر رجعي في HansaWorld؛ "
                          "راجعها في تقرير المطابقة.")
-        row = conn.execute("SELECT value FROM app_settings WHERE key=?", (HW_COST_AS_OF_SETTING,)).fetchone()
-        cost_as_of = (row[0] if row else "") or prev_cut
+        cost_as_of = conn.execute("SELECT MAX(as_of) FROM hw_stock_snapshots").fetchone()[0] or prev_cut
         if not cost and new_cut and new_cut > cost_as_of:
             notes.append(f"⚠ لم يُرفع ملف تسعير الأصناف (التكلفة) لهذه الفترة: المخزون الختامي ما زال من ملف {cost_as_of} "
                          f"ويُرحَّل بتاريخ {new_cut}، فتكلفة مبيعات الفترة الجديدة تشمل كل مشترياتها. ارفع ملف التكلفة الحالي "
@@ -1895,7 +1970,9 @@ def write_tb_bridge(conn, tb, as_of, clearing):
     منفصلين: الحساب ↔ وسيط ترحيل HansaWorld (يذكر الحساب في البيان) — فيُراجع كل بند في كشف الوسيط وحده.
     قابل لإعادة البناء بلا تكرار. يرجع صفوف المراجعة [(الحساب، الاسم، الميزان، النظام قبل التسوية، الفرق المرحّل، الحالة)]."""
     from . import ledger as _ledger
-    for (eid,) in conn.execute("SELECT entry_id FROM journal_entries WHERE source_type=?", (HW_BRIDGE_SOURCE,)).fetchall():
+    # قيود الموازين السابقة تبقى كما هي؛ يُعاد بناء قيد هذا التاريخ فقط (فرق الميزان عن النظام شاملاً القيود السابقة)
+    for (eid,) in conn.execute("SELECT entry_id FROM journal_entries WHERE source_type=? AND entry_date>=?",
+                               (HW_BRIDGE_SOURCE, as_of)).fetchall():
         conn.execute("DELETE FROM journal_lines WHERE entry_id=?", (eid,))
         conn.execute("DELETE FROM journal_entries WHERE entry_id=?", (eid,))
     _ledger.process_gl_queue(conn)
@@ -2109,7 +2186,8 @@ def stale_pl_reference_warning(conn, as_of):
 
 
 def stats_text(stats):
-    return "  •  ".join(f"{STAT_LABELS.get(k, k)}: {v:,}" for k, v in stats.items() if v)
+    return "  •  ".join(f"{STAT_LABELS.get(k, k)}: {v:,}" for k, v in stats.items()
+                        if v and not k.startswith("skip_"))   # تفصيل المُتخطّى في جدول «ملخص الإضافة والتخطي»
 
 
 def last_import_summary():
@@ -2241,6 +2319,12 @@ def sync_tb_accounts(conn, tb, as_of, stats, problems):
             created.append(f"{code} {a['name']} (تحت {parent})")
         elif chart[code][1]:
             problems.append(f"الحساب {code} في الميزان حساب تجميعي في دليل النظام؛ يُقارن بمجموع فروعه.")
+    # لقطة الميزان بتاريخه (إعادة رفع نفس التاريخ تستبدلها)، والمرجع الحالي hw_tb_reference = آخر ميزان كاملاً
+    conn.execute("DELETE FROM hw_tb_snapshots WHERE as_of=?", (as_of,))
+    conn.executemany("INSERT INTO hw_tb_snapshots (as_of, account_code, account_name, balance) VALUES (?,?,?,?)",
+                     [(as_of, code, a["name"], a["balance"]) for code, a in tb["accounts"].items()])
+    conn.execute("DELETE FROM hw_tb_reference")
+    for code, a in tb["accounts"].items():
         group = next((g for g in sorted(tb["groups"], key=len, reverse=True) if code.startswith(g)), None)
         conn.execute("INSERT OR REPLACE INTO hw_tb_reference (account_code, account_name, group_code, per_debit, per_credit, "
                      "balance, as_of) VALUES (?,?,?,?,?,?,?)",
@@ -2696,12 +2780,15 @@ def sync_hw_closing_stock_entry(conn):
                      (eid, cogs, names[cogs], max(-amount, 0.0), max(amount, 0.0), memo_cogs))
         return eid
 
-    (closing,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
-    closing = round(closing or 0.0, 2)
     eid = None
-    if closing > 0.005:
-        eid = post(cutover, f"قيد نظام — تسوية تكلفة مبيعات فترة HansaWorld بالمخزون الختامي في {cutover} (جرد دوري)", closing,
-                   "المخزون الختامي لفترة HansaWorld (مقابل رصيده الافتتاحي)", "تخفيض تكلفة المبيعات بالمخزون الختامي (جرد دوري)")
+    for day, value, kind in E.hw_stock_events(conn):   # لقطة لكل فترة: ختامي يومها، وأول مدة للفترة التالية
+        if kind == "closing":
+            eid = post(day, f"قيد نظام — تسوية تكلفة مبيعات فترة HansaWorld بالمخزون الختامي في {day} (جرد دوري)", value,
+                       "المخزون الختامي لفترة HansaWorld (مقابل رصيده الافتتاحي)",
+                       "تخفيض تكلفة المبيعات بالمخزون الختامي (جرد دوري)")
+        else:
+            post(day, f"قيد نظام — مخزون أول المدة لفترة HansaWorld التالية في {day} (= المخزون الختامي للفترة السابقة)",
+                 -value, "عكس المخزون الختامي للفترة السابقة", "مخزون أول المدة يُضاف لتكلفة مبيعات الفترة (جرد دوري)")
     for a in E.hw_cogs_ref_adjustments(conn):
         if abs(a["adj"]) <= 0.005:
             continue

@@ -2598,6 +2598,13 @@ def cash_quick_form():
     with st.form("cash_opening_form"):
         d = st.date_input("تاريخ الأرصدة", date.fromisoformat(as_of) if as_of else date.today(), format="YYYY-MM-DD")
         cols = st.columns(3)
+    if out.get("summary"):
+        until = out.get("existing_until")
+        st.markdown("##### 📊 ملخص الإضافة" + (f" (فوق بيانات حتى {until} — بلا تصفير)" if until else ""))
+        table(pd.DataFrame(out["summary"], columns=["البند", "أُضيف", "تُخطّي (موجود مسبقاً)"]),
+              qty_cols=["أُضيف", "تُخطّي (موجود مسبقاً)"], height=min(400, 60 + 35 * len(out["summary"])))
+        if out.get("backup"):
+            st.caption(f"💾 نسخة احتياطية قبل الاستيراد: {out['backup']}")
         values = {}
         for i, name in enumerate(names):
             values[name] = cols[i % 3].number_input(f"{name} ({codes.get(name, '-')})", value=float(amounts.get(name, 0.0)),

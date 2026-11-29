@@ -2257,6 +2257,7 @@ def build_income_report(d_from, d_to):
            line("صافي المبيعات", net_sales), thin,
            *([line("مشتريات فترة HansaWorld (قبل الضريبة)", hw["purchases"], 3),
               line("(-) إشعارات خصم الموردين المستوردة", hw["credits"], 3),
+              *([line("(+) مخزون أول المدة (لقطة الفترة السابقة)", hw["opening"], 3)] if hw["opening"] > 0.005 else []),
               line("(-) المخزون الختامي في تاريخ الترحيل", hw["closing"], 3),
               *([line("± تسوية لدفتر HansaWorld (41110 + 41201)", hw["ref_adj"], 3)] if abs(hw["ref_adj"]) > 0.005 else []),
               line("= تكلفة مبيعات فترة HansaWorld (جرد دوري" + (" مُسوّى لدفترها)" if abs(hw["ref_adj"]) > 0.005 else ")"),
@@ -4754,7 +4755,7 @@ def hw_cogs(conn, d_from, d_to, by_month=False):
     ويُطرح في الفترة/الشهر الذي يقع فيه تاريخ الترحيل. إشعارات الموردين المستوردة تدخل هنا (تسوية مشتريات) فتُستبعد من
     «الخصم المكتسب» في الإيرادات الأخرى حتى لا تُحسب مرتين.
     يرجع {مفتاح الشهر أو '': dict(purchases, credits, closing, cogs)} — فارغ لو لم يُستورد شيء من HansaWorld."""
-    out = defaultdict(lambda: dict(purchases=0.0, credits=0.0, closing=0.0, ref_adj=0.0, cogs=0.0))
+    out = defaultdict(lambda: dict(purchases=0.0, credits=0.0, opening=0.0, closing=0.0, ref_adj=0.0, cogs=0.0))
     try:
         cutover = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')").fetchone()[0]
     except sqlite3.OperationalError:
@@ -4770,14 +4771,41 @@ def hw_cogs(conn, d_from, d_to, by_month=False):
                              f"AND discount_date BETWEEN ? AND ? AND discount_id IN (SELECT target_id FROM hw_import_map "
                              f"WHERE role='supplier' AND target='post_discounts') GROUP BY 1", (d_from, d_to)):
         out[k]["credits"] += v or 0.0
-    if d_from <= cutover <= d_to:
-        (closing,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
-        out[cutover[:7] if by_month else ""]["closing"] += closing or 0.0
+    for d, v, kind in hw_stock_events(conn):   # مخزون ختامي لكل لقطة، ومخزون أول المدة للفترة التالية لها
+        if d_from <= d <= d_to:
+            out[d[:7] if by_month else ""][kind] += v
     for a in hw_cogs_ref_adjustments(conn):
         if d_from <= a["date"] <= d_to and abs(a["adj"]) > 0.005:
             out[a["date"][:7] if by_month else ""]["ref_adj"] += a["adj"]
     for o in out.values():
-        o["cogs"] = round(o["purchases"] - o["credits"] - o["closing"] + o["ref_adj"], 2)
+        o["cogs"] = round(o["purchases"] - o["credits"] + o["opening"] - o["closing"] + o["ref_adj"], 2)
+    return out
+
+
+def hw_stock_snapshots(conn):
+    """لقطات المخزون الختامي لفترات HansaWorld [(التاريخ، القيمة)] بترتيب التاريخ: لقطة لكل ملف تكلفة مستورد بتاريخ نهاية
+    ملفاته، فتبقى تكلفة مبيعات كل فترة سابقة ثابتة عند إضافة فترة جديدة. قاعدة بلا لقطات (قبل هذا الإصدار): لقطة واحدة =
+    قيمة المخزون الحالية بتاريخ آخر مستند (السلوك السابق)."""
+    rows = _safe_rows(conn, "SELECT as_of, value FROM hw_stock_snapshots ORDER BY as_of")
+    if rows:
+        return [(d, round(v or 0.0, 2)) for d, v in rows]
+    cut = _safe_rows(conn, "SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')")
+    if not cut or not cut[0][0]:
+        return []
+    (v,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
+    return [(cut[0][0], round(v or 0.0, 2))] if (v or 0) > 0.005 else []
+
+
+def hw_stock_events(conn):
+    """[(التاريخ، القيمة، 'closing'|'opening')]: كل لقطة مخزون تُطرح من تكلفة مبيعات يومها، وتعود مخزون أول مدة في اليوم
+    التالي إن تلتها لقطة أحدث (جرد دوري: تكلفة الفترة = مشترياتها + مخزون أولها − مخزون آخرها)."""
+    snaps = hw_stock_snapshots(conn)
+    out = []
+    for i, (d, v) in enumerate(snaps):
+        if v > 0.005:
+            out.append((d, v, "closing"))
+            if i < len(snaps) - 1:
+                out.append((_shift_day(d, 1), v, "opening"))
     return out
 
 
@@ -4805,19 +4833,52 @@ def hw_ref_segments(conn):
     - كل قائمة دخل مستوردة لفترة (مثل 2026-01-01 → 2026-11-19) = فترة بأرقامها كما هي.
     - الباقي (الميزان − مجموع القوائم) = الفترة غير المغطاة (مثل 2025-07-31 → 2025-12-31).
     يرجع [dict(d_from, d_to, src: tb|pl|tb_rest, amounts={الكود: (الاسم، المبلغ مدين موجب)})] مرتبة، أو [] بلا ميزان."""
-    tb = [r for r in _safe_rows(conn, "SELECT account_code, account_name, balance, as_of FROM hw_tb_reference")
-          if str(r[0])[:1] in ("3", "4", "5")]
-    if not tb:
+    snaps = hw_tb_snapshots(conn)
+    if not snaps:
         return []
-    tb_to = max((r[3] or "" for r in tb), default="") or today()
     first = _safe_rows(conn, "SELECT MIN(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')")
-    tb_from = min((first[0][0] if first and first[0][0] else None) or "1900-01-01", tb_to)
     pl = defaultdict(dict)
     for f, t, code, name, amt in _safe_rows(conn, "SELECT period_from, period_to, account_code, account_name, amount "
                                                   "FROM hw_pl_reference"):
         pl[(f, t)][code] = (name, round(amt or 0.0, 2))
+    # كل قائمة دخل تتبع أول ميزان يغطي نهايتها (وإلا الأخير)
+    owner = {k: next((i for i, (d, _) in enumerate(snaps) if k[1] <= d), len(snaps) - 1) for k in pl}
+    out, prev, prev_to = [], {}, None
+    for i, (as_of, accounts) in enumerate(snaps):   # كل ميزان لاحق = فترة بفرق أرصدته عن السابق (الفترات السابقة ثابتة)
+        if prev_to is None:
+            d_from = min((first[0][0] if first and first[0][0] else None) or "1900-01-01", as_of)
+        else:
+            d_from = _shift_day(prev_to, 1)
+        delta = {c: (n, round(b - prev.get(c, (n, 0.0))[1], 2)) for c, (n, b) in accounts.items()}
+        for c, (n, b) in prev.items():
+            if c not in accounts:
+                delta[c] = (n, round(-b, 2))
+        out += _tb_interval_segments(d_from, as_of, delta, {k: v for k, v in pl.items() if owner[k] == i})
+        prev, prev_to = accounts, as_of
+    return sorted(out, key=lambda x: x["d_from"])
+
+
+def hw_tb_snapshots(conn):
+    """موازين HansaWorld المستوردة [(التاريخ، {الحساب: (الاسم، الرصيد)})] لحسابات قائمة الدخل (3/4/5) بترتيب التاريخ.
+    قاعدة بلا لقطات (قبل هذا الإصدار): ميزان واحد من hw_tb_reference."""
+    rows = _safe_rows(conn, "SELECT as_of, account_code, account_name, balance FROM hw_tb_snapshots ORDER BY as_of")
+    if not rows:
+        ref = _safe_rows(conn, "SELECT as_of, account_code, account_name, balance FROM hw_tb_reference")
+        if not ref:
+            return []
+        to = max((r[0] or "" for r in ref), default="") or today()
+        rows = [(to, *r[1:]) for r in ref]
+    snaps = defaultdict(dict)
+    for d, code, name, bal in rows:
+        if str(code)[:1] in ("3", "4", "5"):
+            snaps[d][code] = (name, round(bal or 0.0, 2))
+    return sorted(snaps.items())
+
+
+def _tb_interval_segments(tb_from, tb_to, balances, pl):
+    """فترة ميزان واحدة [tb_from، tb_to] بأرصدتها (أو فرقها عن الميزان السابق) مقسومة بقوائم الدخل الواقعة داخلها."""
     segs = [dict(d_from=f, d_to=t, src="pl", amounts=acc) for (f, t), acc in sorted(pl.items())]
-    rest = {code: (name, round(bal or 0.0, 2)) for code, name, bal, _ in tb}
+    rest = dict(balances)
     for sg in segs:
         for code, (name, amt) in sg["amounts"].items():
             n0, b0 = rest.get(code, (name, 0.0))
@@ -4832,7 +4893,7 @@ def hw_ref_segments(conn):
     if gaps:   # باقي الميزان يُنسب لأول فترة غير مغطاة (الحالة المعتادة: فترة واحدة قبل أول قائمة دخل)
         segs.append(dict(d_from=gaps[0][0], d_to=gaps[0][1], src="tb_rest" if pl else "tb",
                          amounts={c: v for c, v in rest.items() if abs(v[1]) > 0.005 or not pl}))
-    return sorted(segs, key=lambda x: x["d_from"])
+    return segs
 
 
 def hw_segment_totals(amounts):
@@ -4870,9 +4931,11 @@ def hw_cogs_ref_adjustments(conn):
         return []
     row = _safe_rows(conn, "SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')")
     cutover = row[0][0] if row else None
-    if not cutover or cutover > segs[-1]["d_to"]:
+    if not cutover:
         return []
-    (closing,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
+    if not _safe_rows(conn, "SELECT 1 FROM hw_stock_snapshots LIMIT 1") and cutover > segs[-1]["d_to"]:
+        return []   # قاعدة قبل لقطات المخزون: المخزون الختامي بعد آخر ميزان (السلوك السابق)
+    events = hw_stock_events(conn)
     out = []
     for i, sg in enumerate(segs):
         a, b = ("0000-01-01" if i == 0 else sg["d_from"]), sg["d_to"]
@@ -4882,9 +4945,10 @@ def hw_cogs_ref_adjustments(conn):
         (cr,) = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM post_discounts WHERE kind='purchase' AND discount_date "
                              "BETWEEN ? AND ? AND discount_id IN (SELECT target_id FROM hw_import_map WHERE role='supplier' "
                              "AND target='post_discounts')", (a, b)).fetchone()
-        cl = (closing or 0.0) if a <= cutover <= b else 0.0
+        cl = sum(v for d, v, k in events if k == "closing" and a <= d <= b)
+        op = sum(v for d, v, k in events if k == "opening" and a <= d <= b)
         ref = round(sum(amt for c, (_, amt) in sg["amounts"].items() if c.startswith(HW_COGS_PREFIXES)), 2)
-        periodic = round(pur - cr - cl, 2)
+        periodic = round(pur - cr + op - cl, 2)
         out.append(dict(seg=sg, date=b, ref=ref, periodic=periodic, purchases=round(pur, 2), credits=round(cr, 2),
                         closing=round(cl, 2), adj=round(ref - periodic, 2)))
     return out
@@ -8341,8 +8405,9 @@ def dashboard_sources():
     hw, dsc = f["hw"], f["dsc"]
     hw_txt = ""
     if abs(hw["purchases"]) + abs(hw["closing"]) + abs(hw["ref_adj"]) > 0.005:
-        hw_txt = (f"فترة HansaWorld (جرد دوري): مشتريات {fmt(hw['purchases'])} − إشعارات موردين {fmt(hw['credits'])} − "
-                  f"مخزون ختامي {fmt(hw['closing'])}" +
+        hw_txt = (f"فترة HansaWorld (جرد دوري): مشتريات {fmt(hw['purchases'])} − إشعارات موردين {fmt(hw['credits'])} " +
+                  (f"+ مخزون أول المدة {fmt(hw['opening'])} " if hw["opening"] > 0.005 else "") +
+                  f"− مخزون ختامي {fmt(hw['closing'])}" +
                   (f" ± تسوية لدفتر HansaWorld (41110+41201) {fmt(hw['ref_adj'])}" if abs(hw["ref_adj"]) > 0.005 else "") +
                   f" = {fmt(hw['cogs'])}")
     og = f["opex_groups"]
