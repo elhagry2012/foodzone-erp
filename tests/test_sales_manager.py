@@ -100,6 +100,8 @@ def test_hansaworld_invoices_rebuilt_per_item(world):
     assert (g(a, "Price"), g(a, "Net Cost"), g(a, "COGS"), g(a, "GP"), g(a, "Profit")) == (30, 20, 400, 200, 10)
     only = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003022"]   # فاتورة بلا حركات: سطر واحد بقيمتها كاملة
     assert len(only) == 1 and g(only[0], "Sales Amount") == 500 and g(only[0], "QNT") is None
+    # بلا بنود ولا تسليمات: تكلفة تقديرية بنسبة تكلفة الفترة (800 ÷ 1000) لا ربح 100%
+    assert g(only[0], "COGS") == pytest.approx(400) and g(only[0], "GP") == pytest.approx(100)
     ret = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003078"]
     assert [(g(r, "SALES TYPE"), g(r, "QNT"), g(r, "Price"), g(r, "Sales Amount"), g(r, "COGS")) for r in ret] == \
         [("RETERN", -3, 30, -90, -60)]
@@ -209,3 +211,61 @@ def test_old_db_without_sales_report_columns(world):
         for table, c in F.SALES_REPORT_COLUMNS:
             assert c in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         assert F.ensure_sales_report_columns(conn)["inventory"] >= {"sku_desc", "category", "main_category"}
+
+
+def _hw_invoice(conn, table, no, d, party, sub):
+    if table == "sales":
+        conn.execute("INSERT INTO sales_invoices (invoice_date, customer_code, customer_name, subtotal, vat_amount, "
+                     "total_amount, paid_amount, status, invoice_no, source_type) VALUES (?,?,?,?,?,?,0,'مفتوحة',?,"
+                     "'HansaWorld')", (d, party[0], party[1], sub, sub * .15, sub * 1.15, no))
+    else:
+        conn.execute("INSERT INTO purchase_invoices (purchase_date, supplier_code, supplier_name, subtotal, vat_amount, "
+                     "total_amount, paid_amount, status, invoice_no, source_type) VALUES (?,?,?,?,?,?,0,'مفتوحة',?,"
+                     "'HansaWorld')", (d, party[0], party[1], sub, sub * .15, sub * 1.15, no))
+
+
+def test_net_cost_never_left_zero(world):
+    """صنف نفد من ملف التكلفة (Cost Pr. = Last Pr. = 0): Net Cost = آخر سعر شراء من فواتير مشتريات HansaWorld المربوطة
+    حتى تاريخ البيع (وفاتورة عدة أصناف تعطي الصنف المجهول بالباقي)؛ وفاتورة بيع بلا حركات تُربط بتسليمات نفس العميل
+    واليوم غير المربوطة؛ فلا يبقى سطر بكمية وتكلفة صفرية ولا يتضخم GP."""
+    F, cust, supp = world["F"], world["cust"], world["supp"]
+    with F.db() as conn:
+        conn.execute("UPDATE inventory SET cost_price=0, last_purchase_price=0, selling_price=0")
+        conn.execute("INSERT INTO inventory (item_code, item_name, unit, opening_qty, opening_cost, quantity, cost_price) "
+                     "VALUES ('ELH-T3','صنف ثالث','KG',0,0,0,8)")
+        _hw_invoice(conn, "purchase", "P1", "2026-04-01", supp, 1000)    # ELH-T1: 100 × 10
+        _hw_invoice(conn, "purchase", "P2", "2026-05-20", supp, 1200)    # ELH-T1: 100 × 12 (بعد البيع)
+        _hw_invoice(conn, "purchase", "P3", "2026-04-02", supp, 380)     # ELH-T3 10 × 8 + ELH-T2 بالباقي 300 ÷ 20 = 15
+        _hw_move(conn, 1, "ELH-T1", "2026-04-01", "G.Rec.", "P1", supp[0], 100, "PINV", "P1")
+        _hw_move(conn, 2, "ELH-T1", "2026-05-20", "G.Rec.", "P2", supp[0], 100, "PINV", "P2")
+        _hw_move(conn, 3, "ELH-T3", "2026-04-02", "G.Rec.", "P3", supp[0], 10, "PINV", "P3")
+        _hw_move(conn, 4, "ELH-T2", "2026-04-02", "G.Rec.", "P3", supp[0], 20, "PINV", "P3")
+        _hw_invoice(conn, "sales", "S1", "2026-05-01", cust, 300)        # 20 × 15
+        _hw_move(conn, 5, "ELH-T1", "2026-05-01", "Deld", "D1", cust[0], -20, "INV", "S1")
+        # فاتورتان لنفس العميل في نفس اليوم بلا ربط: تُربطان بالتسليمين الأقرب قيمة
+        _hw_invoice(conn, "sales", "S2", "2026-05-02", cust, 400)        # 10 × 40 من ELH-T2 (تكلفة 15 = 150)
+        _hw_invoice(conn, "sales", "S3", "2026-05-02", cust, 130)        # 10 × 13 من ELH-T1 (تكلفة 10 = 100)
+        _hw_move(conn, 6, "ELH-T1", "2026-05-02", "Deld", "D2", cust[0], -10, None, None)
+        _hw_move(conn, 7, "ELH-T2", "2026-05-02", "Deld", "D3", cust[0], -10, None, None)
+    rep = F.run_report("sales_mgr", P)
+    g = lambda r, h: r[C[h]]   # noqa: E731
+    by = {g(r, "INVOICE_NO"): r for r in rep.rows}
+    assert (g(by["S1"], "Net Cost"), g(by["S1"], "COGS"), g(by["S1"], "GP")) == (10, 200, 100)   # آخر شراء قبل البيع
+    assert (g(by["S2"], "DISTRIBUTOR SKU CODE"), g(by["S2"], "QNT"), g(by["S2"], "Net Cost")) == ("ELH-T2", 10, 15)
+    assert (g(by["S3"], "DISTRIBUTOR SKU CODE"), g(by["S3"], "QNT"), g(by["S3"], "COGS")) == ("ELH-T1", 10, 100)
+    assert not [r for r in rep.rows if g(r, "QNT") and not g(r, "Net Cost")]
+    assert rep.total[C["COGS"]] == pytest.approx(200 + 150 + 100)
+    assert rep.total[C["GP"]] == pytest.approx(830 - 450)
+    assert any("فواتير مشتريات HansaWorld" in n and "3 سطر" in n for n in rep.notes)
+
+
+def test_unknown_cost_is_excluded_not_profit(world):
+    """لا تكلفة في أي مصدر ولا سطر معلوم التكلفة في الفترة: COGS فارغة والسطر خارج GP بدل احتسابه ربحاً كاملاً."""
+    F, cust = world["F"], world["cust"]
+    with F.db() as conn:
+        _hw_invoice(conn, "sales", "S9", "2026-06-01", cust, 700)
+    rep = F.run_report("sales_mgr", P)
+    r = [x for x in rep.rows if x[C["INVOICE_NO"]] == "S9"][0]
+    assert r[C["COGS"]] is None and r[C["GP"]] is None
+    assert rep.total[C["Sales Amount"]] == pytest.approx(700) and rep.total[C["GP"]] == pytest.approx(0)
+    assert any("مستبعدة من GP" in n for n in rep.notes)
