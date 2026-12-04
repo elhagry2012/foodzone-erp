@@ -351,7 +351,33 @@ def parse_discount(text, gross):
 # قاعدة البيانات
 # ============================================================
 # مهلة انتظار القفل: في الويب يعمل أكثر من مستخدم على نفس الملف؛ ننتظر بدلاً من فشل فوري «database is locked»
-DB_TIMEOUT = 30
+DB_TIMEOUT = 10
+DB_BUSY_TIMEOUT_MS = 10000
+# التشغيل المشترك: WAL يسمح بالقراءة أثناء كتابة مستخدم آخر (القارئ لا ينتظر الكاتب)، و synchronous=NORMAL آمن مع WAL
+# (لا تلف للقاعدة عند انقطاع البرنامج). يُضبط WAL مرة عند التهيئة (يبقى محفوظاً في ملف القاعدة)، والباقي لكل اتصال.
+# تنبيه: WAL يتطلب أن يكون ملف القاعدة على قرص جهاز الخادم نفسه، لا على مجلد شبكة مشترك.
+DB_JOURNAL_MODE = "WAL"
+
+
+def _tune_connection(conn):
+    """إعدادات كل اتصال: مهلة انتظار القفل، ودرجة المزامنة المناسبة لـ WAL، والمفاتيح الأجنبية."""
+    conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
+def enable_wal(path=None):
+    """يحوّل ملف القاعدة إلى WAL (دائم في الملف؛ لا يغيّر البيانات). يرجع الوضع الفعلي. لو تعذّر التحويل لأن اتصالاً
+    آخر مفتوح يبقى الوضع الحالي ويُعاد المحاولة في التهيئة التالية (لا يوقف التشغيل)."""
+    conn = sqlite3.connect(path or DB_FILE, timeout=DB_TIMEOUT)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+        try:
+            return conn.execute(f"PRAGMA journal_mode = {DB_JOURNAL_MODE}").fetchone()[0].lower()
+        except sqlite3.OperationalError:
+            return conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    finally:
+        conn.close()
 
 
 # المستخدم الحالي لسجل التدقيق: لكل جلسة/خيط قيمته (الويب: جلسة Streamlit، سطح المكتب: المستخدم المسجّل)
@@ -403,7 +429,7 @@ def db():
     """اتصال آمن: حفظ تلقائي عند النجاح، تراجع كامل عند أي خطأ، وإغلاق دائماً.
     قبل الحفظ تُنفَّذ COMMIT_HOOKS داخل نفس المعاملة (الترحيل الآلي للدفتر العام)، فالمستند وقيده يُحفظان معاً."""
     conn = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
-    conn.execute("PRAGMA foreign_keys = ON")
+    _tune_connection(conn)
     _register_functions(conn)
     try:
         yield conn
@@ -1120,6 +1146,7 @@ def init_db():
     legacy = archive_legacy_db()
     if not legacy:
         _backup_before_upgrade()
+    enable_wal()
     with db() as conn:
         old_version = conn.execute("PRAGMA user_version").fetchone()[0]
         conn.executescript(SCHEMA_SQL)
@@ -1583,10 +1610,19 @@ def backup_database(reason="manual"):
         return None
     os.makedirs(BACKUP_DIR, exist_ok=True)
     path = os.path.join(BACKUP_DIR, f"accounting_{reason}_{datetime.now():%Y%m%d_%H%M%S}.db")
-    src = sqlite3.connect(DB_FILE)
+    copy_database(path)
+    return path
+
+
+def copy_database(path):
+    """نسخة متسقة من القاعدة (sqlite3.backup تقرأ لقطة ثابتة حتى أثناء كتابة الآخرين في WAL). النسخة تُحفظ بوضع
+    DELETE: ملف واحد مستقل يُنقل ويُفتح ويُستعاد دون ملفات ‎-wal/‎-shm مرافقة."""
+    src = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
     dst = sqlite3.connect(path)
     try:
+        src.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
         src.backup(dst)
+        dst.execute("PRAGMA journal_mode = DELETE")
     finally:
         dst.close()
         src.close()
@@ -6402,7 +6438,7 @@ def integrity_check():
     conn = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
     _register_functions(conn)
     try:
-        conn.execute("PRAGMA foreign_keys = ON")
+        _tune_connection(conn)
         q = lambda sql, p=(): conn.execute(sql, p).fetchall()  # noqa: E731
         # 1) سلامة ملف قاعدة البيانات
         res = q("PRAGMA integrity_check")
@@ -7831,6 +7867,30 @@ def ensure_sales_ref_table(conn):
 
 
 INIT_HOOKS.append(ensure_sales_ref_table)
+
+# منشئ المستند (التشغيل المتوازي): اسم المستخدم المسجل للدخول وقت الإنشاء، يُملأ بمشغّل بعد الإضافة فيشمل كل طرق
+# الإنشاء (الإدخال، الإصدار من الأذون، الاستيراد، الترحيل الآلي) دون تعديل كل دالة. المستندات القديمة تبقى فارغة.
+CREATED_BY_TABLES = ("sales_invoices", "purchase_invoices", "cash_transactions", "journal_entries")
+CREATED_BY_UNKNOWN = "— (قبل تفعيل التتبع)"
+
+
+def ensure_created_by(conn):
+    """يضيف created_by ومشغّل تعبئته للجداول (آمن للتكرار، لا يلمس الصفوف الموجودة)."""
+    for t in CREATED_BY_TABLES:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
+        if not cols:
+            continue
+        if "created_by" not in cols:
+            conn.execute(f"ALTER TABLE {t} ADD COLUMN created_by TEXT")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS created_by_{t} AFTER INSERT ON {t} WHEN NEW.created_by IS NULL "
+                     f"BEGIN UPDATE {t} SET created_by = app_user() WHERE rowid = NEW.rowid; END")
+
+
+def created_by_label(value):
+    return value or CREATED_BY_UNKNOWN
+
+
+INIT_HOOKS.append(ensure_created_by)
 
 
 def _sales_ref_data(conn):

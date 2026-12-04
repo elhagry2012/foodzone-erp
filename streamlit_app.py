@@ -1167,13 +1167,13 @@ def invoices_table(kind):
             f"SELECT h.{c['iid']}, COALESCE(h.invoice_no, h.{c['iid']}), h.{c['idate']}, h.{c['pcode']}, h.{c['pname']}, "
             f"h.subtotal, h.vat_amount, h.total_amount, h.paid_amount, "
             f"COALESCE((SELECT SUM(total_amount) FROM post_discounts d WHERE d.kind=? AND d.invoice_id=h.{c['iid']}),0), "
-            f"h.status, COALESCE(h.source_type,'مباشر') FROM {c['inv']} h WHERE h.{c['idate']} BETWEEN ? AND ? "
+            f"h.status, COALESCE(h.source_type,'مباشر'), h.created_by FROM {c['inv']} h WHERE h.{c['idate']} BETWEEN ? AND ? "
             f"ORDER BY h.{c['idate']} DESC, h.{c['iid']} DESC", (kind, d1, d2)).fetchall()
     att = F.attachment_counts("purchase") if not sales else {}
-    data = [(r[1], r[2], f"{r[3]} - {r[4]}", r[5], r[6], r[7], r[8], r[9], max(r[7] - r[8] - r[9], 0), r[10], r[11])
-            + (() if sales else (f"📎 {att[r[0]]}" if att.get(r[0]) else "-",)) for r in rows]
+    data = [(r[1], r[2], f"{r[3]} - {r[4]}", r[5], r[6], r[7], r[8], r[9], max(r[7] - r[8] - r[9], 0), r[10], r[11],
+             F.created_by_label(r[12])) + (() if sales else (f"📎 {att[r[0]]}" if att.get(r[0]) else "-",)) for r in rows]
     cols = ["رقم الفاتورة", "التاريخ", "العميل" if sales else "المورد", "قبل الضريبة", "الضريبة", "الإجمالي", "المسدد",
-            "خصومات لاحقة", "المتبقي", "الحالة", "المصدر"] + ([] if sales else ["المرفقات"])
+            "خصومات لاحقة", "المتبقي", "الحالة", "المصدر", "أنشأها"] + ([] if sales else ["المرفقات"])
     df = pd.DataFrame(data, columns=cols)
     if not can_fin("customer" if sales else "supplier") and not df.empty:
         df = df.drop(columns=["المسدد", "خصومات لاحقة", "المتبقي"])
@@ -1207,13 +1207,14 @@ def invoice_body(kind, inv_id, on_pay=None):
     sales = kind == "sales"
     with F.db() as conn:
         h = conn.execute(f"SELECT COALESCE(invoice_no, {c['iid']}), {c['idate']}, {c['pcode']}, {c['pname']}, subtotal, "
-                         f"vat_amount, total_amount, paid_amount, status, COALESCE(notes,'') FROM {c['inv']} WHERE {c['iid']}=?",
-                         (inv_id,)).fetchone()
+                         f"vat_amount, total_amount, paid_amount, status, COALESCE(notes,''), created_by, created_at "
+                         f"FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()
     if not h:
         st.error("الفاتورة غير موجودة.")
         return
     st.markdown(f"### {'فاتورة ضريبية' if sales else 'فاتورة مشتريات'} {h[0]}")
-    st.caption(f"{h[1]}   |   {h[2]} - {h[3]}   |   الحالة: {h[8]}" + (f"   |   {h[9]}" if h[9] else ""))
+    st.caption(f"{h[1]}   |   {h[2]} - {h[3]}   |   الحالة: {h[8]}" + (f"   |   {h[9]}" if h[9] else "")
+               + f"   |   👤 أنشأها: {F.created_by_label(h[10])}" + (f" ({h[11]})" if h[10] and h[11] else ""))
     m = st.columns(4)
     m[0].metric("قبل الضريبة", money(h[4]))
     m[1].metric("الضريبة 15%", money(h[5]))
@@ -2347,13 +2348,14 @@ def page_journal():
     with F.db() as conn:
         heads = conn.execute(
             "SELECT e.entry_id, e.entry_date, COALESCE(e.description,''), COALESCE(SUM(l.debit),0), "
-            "CASE WHEN e.source_type IS NULL THEN 'يدوي' ELSE 'آلي' END FROM journal_entries e "
+            "CASE WHEN e.source_type IS NULL THEN 'يدوي' ELSE 'آلي' END, e.created_by FROM journal_entries e "
             "LEFT JOIN journal_lines l ON l.entry_id=e.entry_id WHERE e.entry_date BETWEEN ? AND ? "
             "GROUP BY e.entry_id ORDER BY e.entry_date DESC, e.entry_id DESC", (d1, d2)).fetchall()
     st.caption("👁️ انقر العين للمعاينة السريعة (السطور، الإجماليات والاتزان، المستخدم، قيد عكسي وطباعة)، "
                "أو اختر الصف لعرض بنوده ومرفقاته أسفل الجدول.")
-    sel = table(pd.DataFrame([h + (f"📎 {att[h[0]]}" if att.get(h[0]) else "-",) for h in heads],
-                             columns=["رقم القيد", "التاريخ", "البيان", "الإجمالي", "النوع", "المرفقات"]),
+    sel = table(pd.DataFrame([h[:5] + (F.created_by_label(h[5]), f"📎 {att[h[0]]}" if att.get(h[0]) else "-")
+                              for h in heads],
+                             columns=["رقم القيد", "التاريخ", "البيان", "الإجمالي", "النوع", "أنشأه", "المرفقات"]),
                 money_cols=["الإجمالي"], select_key="jv_tbl", quick_view=[{"t": "journal", "id": h[0]} for h in heads])
     if sel:
         eid = heads[sel[0]][0]
@@ -2997,7 +2999,17 @@ def _restore_db(data):
         if missing:
             raise F.UserError("الملف ليس قاعدة بيانات نظام الحاجري المالي (جداول ناقصة: " + "، ".join(sorted(missing)) + ").")
         F.backup_database("before_restore")
-        src, dst = sqlite3.connect(tmp), sqlite3.connect(F.DB_FILE)
+        with F.db() as live:
+            page = live.execute("PRAGMA page_size").fetchone()[0]
+        conn = sqlite3.connect(tmp)
+        try:   # النسخ إلى قاعدة WAL يرفض اختلاف حجم الصفحة: يُوحَّد على الملف المؤقت فقط (VACUUM)
+            if conn.execute("PRAGMA page_size").fetchone()[0] != page:
+                conn.execute("PRAGMA journal_mode = DELETE")
+                conn.execute(f"PRAGMA page_size = {int(page)}")
+                conn.execute("VACUUM")
+        finally:
+            conn.close()
+        src, dst = sqlite3.connect(tmp), sqlite3.connect(F.DB_FILE, timeout=F.DB_TIMEOUT)
         try:
             src.backup(dst)
         finally:
@@ -3137,12 +3149,7 @@ def integrity_tab():
 
 
 def _copy_db(path):
-    src, dst = sqlite3.connect(F.DB_FILE), sqlite3.connect(path)
-    try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
+    F.copy_database(path)
 
 
 # ============================================================
@@ -3765,8 +3772,8 @@ def cash_registers():
         with F.db() as conn:
             bal = F.cash_balances(conn)
             rows = conn.execute("SELECT trans_id, trans_date, trans_type, account_bank, category, party_name, amount, "
-                                "COALESCE(description,'') FROM cash_transactions ORDER BY trans_date DESC, trans_id DESC "
-                                "LIMIT 300").fetchall()
+                                "COALESCE(description,''), created_by FROM cash_transactions "
+                                "ORDER BY trans_date DESC, trans_id DESC LIMIT 300").fetchall()
         st.markdown("#### 🏦 أرصدة الخزينة والبنوك")
         items = [(k, v) for k, v in bal.items() if abs(v) > 0.005] or [("لا توجد أرصدة", 0.0)]
         for i in range(0, len(items), 4):
@@ -3775,8 +3782,9 @@ def cash_registers():
                 col.metric(k, money(v))
         st.markdown("#### 📒 آخر السندات")
         att = F.attachment_counts("voucher")
-        table(pd.DataFrame([r + (f"📎{att[r[0]]}" if att.get(r[0]) else "",) for r in rows],
-                           columns=["رقم السند", "التاريخ", "النوع", "الحساب", "التصنيف", "الطرف", "المبلغ", "البيان", "📎"]),
+        table(pd.DataFrame([r[:8] + (F.created_by_label(r[8]), f"📎{att[r[0]]}" if att.get(r[0]) else "") for r in rows],
+                           columns=["رقم السند", "التاريخ", "النوع", "الحساب", "التصنيف", "الطرف", "المبلغ", "البيان",
+                                    "أنشأه", "📎"]),
               money_cols=["المبلغ"], height=420)
         if rows:
             pick = st.selectbox("📎 مرفقات سند (رفع / معاينة / تحميل)", [r[0] for r in rows], index=None,
@@ -4297,9 +4305,16 @@ def _qv_facts(pairs):
 
 
 def _doc_user(table_name, ref):
-    """أول من سجّل المستند ووقته من سجل التدقيق (إن وُجد)."""
+    """منشئ المستند ووقته: عمود created_by للجداول المتتبَّعة، وإلا أول من عدّله في سجل التدقيق (إن وُجد)."""
+    keys = {"journal_entries": "entry_id", "sales_invoices": "invoice_id", "purchase_invoices": "purchase_id",
+            "cash_transactions": "trans_id"}
     try:
         with F.db() as conn:
+            if table_name in keys:
+                r = conn.execute(f"SELECT created_by, created_at FROM {table_name} WHERE {keys[table_name]}=?",
+                                 (ref,)).fetchone()
+                if r and r[0]:
+                    return r
             r = conn.execute("SELECT username, logged_at FROM audit_log WHERE table_name=? AND doc_ref=? "
                              "ORDER BY log_id LIMIT 1", (table_name, str(ref))).fetchone()
         return r or (None, None)
@@ -4666,8 +4681,8 @@ def _qv_invoice(step):
     sales = kind == "sales"
     with F.db() as conn:
         h = conn.execute(f"SELECT COALESCE(invoice_no, {c['iid']}), {c['idate']}, {c['pcode']}, {c['pname']}, subtotal, "
-                         f"vat_amount, total_amount, paid_amount, status, COALESCE(notes,''), COALESCE(source_type,'مباشر') "
-                         f"FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()
+                         f"vat_amount, total_amount, paid_amount, status, COALESCE(notes,''), COALESCE(source_type,'مباشر'), "
+                         f"created_by, created_at FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()
         fuls = conn.execute(f"SELECT {c['fid']}, order_id FROM {c['ful']} WHERE invoice_id=? ORDER BY {c['fid']}",
                             (inv_id,)).fetchall() if h else []
     if not h:
@@ -4682,7 +4697,8 @@ def _qv_invoice(step):
     chips.append((h[10], "info"))
     _qv_head(f"{n['inv']} {h[0]}", f"{h[2]} - {h[3]}", chips)
     _qv_facts([("التاريخ", h[1]), (n["party"], f"{h[2]} - {h[3]}"), ("العملة", "ريال سعودي (SAR)"), ("الحالة", h[8]),
-               ("المصدر", h[10]), ("ملاحظات", h[9] or "-")])
+               ("المصدر", h[10]), ("ملاحظات", h[9] or "-"), ("أنشأها", F.created_by_label(h[11])),
+               ("وقت الإنشاء", h[12] or "-")])
     m = st.columns(4)
     m[0].metric("قبل الضريبة", money(h[4]))
     m[1].metric("الضريبة 15%", money(h[5]))

@@ -103,7 +103,7 @@ def _create_triggers(conn):
             conn.execute(f"DROP TRIGGER IF EXISTS audit_{table}_{kind}")
         if not cols:
             continue
-        tracked = [c for c in cols if c not in ignore]
+        tracked = [c for c in cols if c not in ignore and c != "created_by"]   # تعبئة المنشئ ليست تعديلاً
         changed = " || ".join(f"CASE WHEN OLD.{c} IS NOT NEW.{c} THEN {_sql_quote(c + ', ')} ELSE '' END" for c in tracked)
         when_u = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in tracked) or "0"
         cond_old = f" AND ({cond.replace('R.', 'OLD.')})" if cond else ""
