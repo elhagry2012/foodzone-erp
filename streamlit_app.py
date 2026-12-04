@@ -2599,10 +2599,13 @@ def page_import():
         '<span class="fz-chip">الموردون: S0001</span><span class="fz-chip">الكود القديم يُحفظ كمرجع</span></div>',
         unsafe_allow_html=True)
     kinds = ["items", "customers", "suppliers", "cash"]
-    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية"] + [f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds])
+    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية", "📋 مرجع Sales Report"]
+                   + [f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds])
     with tabs[0]:
         hansa_import_tab()
-    for tab, kind in zip(tabs[1:], kinds):
+    with tabs[1]:
+        sales_ref_tab()
+    for tab, kind in zip(tabs[2:], kinds):
         with tab:
             if kind == "cash":
                 cash_quick_form()
@@ -2610,6 +2613,35 @@ def page_import():
 
 
 HW_FOLDER_SETTING = "hw_import_folder"
+
+
+def sales_ref_tab():
+    """رفع مرجع Sales Report (manage sales.xlsx) لاستكمال تقرير مدير المبيعات — مرجع تحليلي لا يغيّر أي مستند."""
+    st.markdown("#### 📋 مرجع Sales Report لتقرير مدير المبيعات")
+    st.caption("يُكمل أصناف وكميات وNet Cost فواتير HansaWorld التي لا حركات أصناف لها (بنفس رقم الفاتورة ونفس العميل "
+               "وإجمالي مطابق)، وتكلفة الأصناف التي لا مصدر آخر لتكلفتها. مرجع تحليلي فقط: لا يغيّر الفواتير ولا القيود "
+               "ولا المخزون. تدريجي: الفواتير المستوردة سابقاً تبقى كما هي وتُضاف الجديدة فقط.")
+    if not can("import"):
+        st.info("الاستيراد يحتاج صلاحية «مركز استيراد البيانات».")
+        return
+    stt = F.sales_ref_status()
+    if stt["invoices"]:
+        st.info(f"📅 المرجع الحالي: **{stt['invoices']:,}** فاتورة ({stt['lines']:,} سطر) من {stt['first']} إلى "
+                f"**{stt['last']}** — الملفات: {'، '.join(stt['files'])}")
+    else:
+        st.warning("لم يُستورد مرجع Sales Report بعد.")
+    up = st.file_uploader("ملف Sales Report (مثل manage sales.xlsx) — كما هو بدون تعديل", type=["xlsx"], key="sref_up")
+    replace = st.checkbox("استبدال سطور الفواتير الموجودة سابقاً بنسخة هذا الملف (للتصحيح فقط)", key="sref_replace",
+                          help="بدون تحديد: تُضاف الفواتير الجديدة فقط ولا تُمس المستوردة سابقاً.")
+    if up and st.button("📥 استيراد المرجع", type="primary", key="sref_go"):
+        with st.spinner("جاري قراءة المرجع…"):
+            F.backup_database("before_sales_ref")
+            ok, res = run_safe(F.import_sales_report_reference, io.BytesIO(up.getvalue()), up.name, replace)
+        if ok:
+            st.success(f"✅ قُرئ {res['read']:,} سطر لـ {res['invoices']:,} فاتورة: أُضيفت {res['added']:,} فاتورة "
+                       f"({res['lines']:,} سطر)، تُخطّيت {res['skipped']:,} موجودة"
+                       + (f"، استُبدلت {res['replaced']:,}" if res["replaced"] else "")
+                       + f". استُكمل Channel لـ {res['customers']} عميل وتصنيفات {res['items']} صنف.")
 
 
 def reset_panel(key):
