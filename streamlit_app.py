@@ -37,6 +37,7 @@ def _secrets_to_env():
 
 _secrets_to_env()
 import elhagry_core as F  # noqa: E402
+import ui_themes as T  # noqa: E402   (ثيمات العرض فقط)
 
 APP_TITLE = F.BRAND_FULL
 SESSION_TIMEOUT_MIN = 30
@@ -427,6 +428,11 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
   border-radius:999px; padding:1px 8px; white-space:nowrap;
 }}
 [data-testid="stSidebar"] .st-key-nav_btn_discounts button p {{ color:#f3d78b !important; }}
+[data-testid="stSidebar"] .st-key-ui_theme_pick [data-baseweb="select"] > div {{
+  background:#ffffff !important; border:1px solid rgba(243,215,139,.55) !important; border-radius:12px !important; }}
+[data-testid="stSidebar"] .st-key-ui_theme_pick :is(input, svg, [data-baseweb="select"] *) {{ color:#0f172a !important;
+  -webkit-text-fill-color:#0f172a !important; opacity:1 !important; }}
+[data-testid="stSidebar"] .st-key-ui_theme_pick {{ margin-bottom:6px; }}
 [data-testid="stSidebar"] .st-key-logout_btn button:hover {{ background:rgba(239,68,68,.18) !important; border-color:rgba(239,68,68,.5) !important; }}
 
 /* ---------- محدد الأقسام داخل الصفحات (أزرار حبوب) */
@@ -4851,6 +4857,44 @@ NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخ
               ("الإدارة", ["company", "users", "audit"])]
 
 
+def current_theme():
+    """ثيم الجلسة: المحفوظ للمستخدم (أو آخر ثيم على هذا الجهاز لشاشة الدخول)، أو اختيار لم يُحفظ لتعذّر الكتابة."""
+    unsaved = st.session_state.get("_theme_unsaved")
+    if unsaved in T.THEMES:
+        return unsaved
+    u = U()
+    return T.saved_theme(F.DATA_DIR, u["username"] if u else None)
+
+
+def apply_theme():
+    css = T.theme_css(current_theme())
+    if css:
+        st.html(css)
+
+
+def _on_theme_change():
+    key = st.session_state.get("ui_theme_pick")
+    if key not in T.THEMES:
+        return
+    u = U()
+    try:
+        T.save_theme(F.DATA_DIR, u["username"] if u else None, key)
+        st.session_state.pop("_theme_unsaved", None)
+    except OSError:   # مجلد للقراءة فقط: يبقى الثيم لهذه الجلسة
+        st.session_state["_theme_unsaved"] = key
+
+
+def theme_switcher():
+    """اختيار الثيم أسفل القائمة الجانبية: يتبدّل فوراً ويُحفظ للمستخدم ليبقى عند إعادة فتح البرنامج."""
+    names = T.theme_names()
+    keys = list(names)
+    cur = current_theme()
+    st.markdown('<div class="fz-nav-h">🎨 الثيم</div>', unsafe_allow_html=True)
+    st.selectbox("الثيم", keys, index=keys.index(cur), format_func=names.get, key="ui_theme_pick",
+                 on_change=_on_theme_change, label_visibility="collapsed",
+                 help="يُحفظ تلقائياً لحسابك. «الافتراضي» يعيد التصميم الأصلي في أي وقت.")
+
+
 def sidebar_brand():
     uri = logo_data_uri(300)
     img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else ""
@@ -4861,6 +4905,7 @@ def sidebar_brand():
 def main():
     boot()
     daily_backup(date.today().isoformat())
+    apply_theme()
     if not check_session():
         login_page()
         return
@@ -4890,6 +4935,7 @@ def main():
                 st.button(allowed[k][0], key=f"nav_btn_{k}", width="stretch",
                           type="primary" if k == current else "secondary", on_click=go_to, args=(k,))
         st.divider()
+        theme_switcher()
         if st.button("🚪 تسجيل الخروج", width="stretch", key="logout_btn"):
             st.session_state.clear()
             st.rerun()
