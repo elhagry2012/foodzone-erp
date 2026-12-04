@@ -2601,13 +2601,15 @@ def page_import():
         '<span class="fz-chip">الموردون: S0001</span><span class="fz-chip">الكود القديم يُحفظ كمرجع</span></div>',
         unsafe_allow_html=True)
     kinds = ["items", "customers", "suppliers", "cash"]
-    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية", "📋 مرجع Sales Report"]
+    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية", "📋 مرجع Sales Report", "📑 مرجع P&L (مقارنة فقط)"]
                    + [f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds])
     with tabs[0]:
         hansa_import_tab()
     with tabs[1]:
         sales_ref_tab()
-    for tab, kind in zip(tabs[2:], kinds):
+    with tabs[2]:
+        pl_compare_tab()
+    for tab, kind in zip(tabs[3:], kinds):
         with tab:
             if kind == "cash":
                 cash_quick_form()
@@ -2644,6 +2646,77 @@ def sales_ref_tab():
                        f"({res['lines']:,} سطر)، تُخطّيت {res['skipped']:,} موجودة"
                        + (f"، استُبدلت {res['replaced']:,}" if res["replaced"] else "")
                        + f". استُكمل Channel لـ {res['customers']} عميل وتصنيفات {res['items']} صنف.")
+
+
+def _iso(d):
+    return d.isoformat() if d else None
+
+
+def pl_compare_tab():
+    """مرجع قائمة الدخل (P&L) من HansaWorld Standard ERP للمقارنة فقط: معاينة قبل الحفظ، استبدال صريح لنفس الفترة،
+    وتقرير الفروقات بالريال. لا يُرحَّل ولا يُحتسب في حسابات النظام."""
+    st.markdown("#### 📑 مرجع قائمة الدخل (P&L) — للمقارنة والمطابقة فقط")
+    st.caption("ارفع تقرير Profit & Loss من HansaWorld Standard ERP (Excel أو PDF) كما هو. يُحفظ في مسار مستقل للمقارنة "
+               "فقط: لا قيود ولا حركات ولا مبيعات ولا مصروفات تُضاف لحسابات النظام. العملة: SAR. "
+               "إشارة التصدير (الإيرادات والربح بالسالب) تُضبط تلقائياً: الربح يظهر ربحاً.")
+    refs = F.list_pl_compare_refs()
+    if refs:
+        st.dataframe(pd.DataFrame([(f"{a} → {b}", f"{c} → {d}" if c else "—", n, src, by, at)
+                                   for _, a, b, c, d, n, src, by, at in refs],
+                                  columns=["الفترة", "التراكمي", "عدد البنود", "الملف", "استورده", "وقت الاستيراد"]),
+                     hide_index=True, width="stretch")
+    if can("import"):
+        up = st.file_uploader("تقرير P&L (p&l.xlsx / p&l.pdf / CSV / نص منسوخ)", type=["xlsx", "xls", "csv", "pdf", "txt"],
+                              key="plc_up")
+        with st.expander("تحديد الفترة يدوياً (عند غياب Period / Acc Period في الملف، مثل تصدير Excel)"):
+            c1, c2, c3, c4 = st.columns(4)
+            pf = c1.date_input("الفترة من", value=None, key="plc_pf")
+            pt = c2.date_input("الفترة إلى", value=None, key="plc_pt")
+            af = c3.date_input("التراكمي من", value=None, key="plc_af")
+            at_ = c4.date_input("التراكمي إلى", value=None, key="plc_at")
+        if up:
+            ok, pv = run_safe(F.preview_pl_reference, io.BytesIO(up.getvalue()), up.name, _iso(pf), _iso(pt),
+                              _iso(af), _iso(at_))
+            if ok:
+                f, t = pv["period"]
+                acc = pv["acc_period"]
+                st.info(f"🔎 معاينة بدون حفظ: الفترة **{f} → {t}**" + (f" • التراكمي {acc[0]} → {acc[1]}" if acc else "")
+                        + f" • {pv['accounts']} بند • {len(pv['ignored'])} سطر ترويسة/تذييل متجاهل • نمط الإشارة: {pv['mode']}")
+                for n in pv["notes"]:
+                    st.caption("ℹ️ " + n)
+                st.dataframe(pd.DataFrame([(a, b, c, s) for a, b, c, s in pv["checks"]],
+                                          columns=["الإجمالي في التقرير", "قيمته (SAR، الربح موجب)", "مجموع البنود",
+                                                   "التحقق"]), hide_index=True, width="stretch")
+                replace = False
+                if pv["exists"]:
+                    st.warning(f"يوجد مرجع مستورد لنفس الفترة {f} → {t}.")
+                    replace = st.checkbox("استبدال المرجع الموجود بهذا الملف", key="plc_replace")
+                if st.button("📥 حفظ المرجع للمقارنة", type="primary", key="plc_go",
+                             disabled=pv["exists"] and not replace):
+                    ok2, res = run_safe(F.import_pl_reference_compare, io.BytesIO(up.getvalue()), up.name, _iso(pf),
+                                        _iso(pt), _iso(af), _iso(at_), replace)
+                    if ok2:
+                        st.success(f"✅ حُفظ مرجع {res['accounts']} بند للفترة {f} → {t}"
+                                   + (" (استُبدل المرجع السابق)" if res["replaced"] else "") + ".")
+                        refs = F.list_pl_compare_refs()
+    else:
+        st.info("استيراد المرجع يحتاج صلاحية «مركز استيراد البيانات».")
+    if not refs:
+        return
+    labels = {r[0]: f"{r[1]} → {r[2]}" + (f" (تراكمي {r[3]} → {r[4]})" if r[3] else "") for r in refs}
+    rid = st.selectbox("المرجع المعروض", list(labels), format_func=labels.get, key="plc_pick")
+    ok, rep = run_safe(F.pl_compare_report, rid)
+    if ok:
+        render_report(rep, f"plc_{rid}")
+    if can("import"):
+        with st.expander("🗑️ حذف هذا المرجع"):
+            st.caption("يحذف مرجع المقارنة المحدد فقط (بعد نسخة احتياطية). لا يمس أي قيود أو حسابات أو بيانات أخرى.")
+            sure = st.checkbox(f"أؤكد حذف مرجع {labels[rid]}", key=f"plc_del_ok_{rid}")
+            if st.button("حذف المرجع", key=f"plc_del_{rid}", disabled=not sure):
+                ok3, n = run_safe(F.remove_pl_compare_ref, rid)
+                if ok3 and n:
+                    st.success("تم حذف المرجع.")
+                    st.rerun()
 
 
 def reset_panel(key):

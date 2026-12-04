@@ -33,6 +33,9 @@ from .ifrs import zakat_provision  # noqa: F401
 from . import debts  # noqa: F401
 from . import insights  # noqa: F401   (تفاصيل المصروفات والحركات، أفضل عميل/مورد/صنف، الأصناف الراكدة)
 from . import hansa_import  # noqa: F401   (مستورد HansaWorld: جداول الترحيل + تقرير المطابقة)
+from .pl_compare import (preview_pl_reference, import_pl_reference_compare, list_pl_compare_refs,  # noqa: F401
+                         remove_pl_compare_ref, compare_report as pl_compare_report)   # مرجع P&L للمقارنة فقط
+from . import pl_compare  # noqa: F401
 from .audit import *  # noqa: F401,F403   (آخر وحدة: مشغلات التدقيق تُنشأ بعد كل الجداول)
 from . import audit, ledger, credit, planning, controls  # noqa: F401
 
