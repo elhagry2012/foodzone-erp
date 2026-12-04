@@ -6,7 +6,9 @@
   (سطح المكتب أو الويب) أو أي كود أن يعدّل/يحذف دون أن يُسجَّل: اسم المستخدم، التوقيت، الواجهة، نوع المستند ورقمه،
   القيم قبل التعديل وبعده، والحقول التي تغيّرت.
 - بنود المستندات المركبة (بنود الفواتير وأسطر القيود) تُسجَّل كلقطة كاملة قبل/بعد من المحرك نفسه (audit_event).
-- السجل غير قابل للتعديل أو الحذف: مشغلات تمنع UPDATE و DELETE على الجدول نفسه.
+- السجل غير قابل للتعديل أو الحذف: مشغلات تمنع UPDATE و DELETE على الجدول نفسه. الاستثناء الوحيد: سطر «معلّق»
+  كتبه مشغّل في المعاملة الجارية (بلا بصمة بعد) يُختم مرة واحدة قبل الحفظ (المستخدم والواجهة والوقت والبصمة فقط).
+- المشغلات لا تستدعي أي دالة مسجلة من بايثون (غير مدعومة في libSQL/Turso): seal_pending يختم من بايثون.
 - سلسلة بصمات SHA-256 (كل سطر يحمل بصمة السطر السابق): أي تلاعب خارجي بالملف (حذف/تعديل سطر أو إسقاط المشغلات)
   يكشفه verify_audit_chain().
 """
@@ -35,8 +37,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(logged_at);
 CREATE INDEX IF NOT EXISTS idx_audit_doc ON audit_log(table_name, doc_ref);
+CREATE INDEX IF NOT EXISTS idx_audit_pending ON audit_log(log_id) WHERE row_hash IS NULL;
 DROP TRIGGER IF EXISTS audit_log_no_update;
 CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+WHEN OLD.row_hash IS NOT NULL OR NEW.log_id IS NOT OLD.log_id OR NEW.action IS NOT OLD.action
+  OR NEW.doc_type IS NOT OLD.doc_type OR NEW.table_name IS NOT OLD.table_name OR NEW.doc_ref IS NOT OLD.doc_ref
+  OR NEW.old_values IS NOT OLD.old_values OR NEW.new_values IS NOT OLD.new_values
+  OR NEW.changed_fields IS NOT OLD.changed_fields OR NEW.row_hash IS NULL
 BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للتعديل'); END;
 DROP TRIGGER IF EXISTS audit_log_no_delete;
 CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
@@ -110,14 +117,11 @@ def _create_triggers(conn):
 
         def body(action, old_json, new_json, ch, ref_alias):
             r = ref.replace("R.", f"{ref_alias}.")
+            # سطر معلّق: المستخدم والواجهة والوقت والبصمة تُختم من بايثون قبل الحفظ (seal_pending)
             return (f"INSERT INTO audit_log (logged_at, username, source, action, doc_type, table_name, doc_ref, old_values, "
-                    f"new_values, changed_fields, row_hash) "
-                    f"SELECT ts, u, s, a, dt, tn, rf, o, n, ch, audit_hash(prev, ts||'|'||u||'|'||a||'|'||tn||'|'||"
-                    f"COALESCE(rf,'')||'|'||COALESCE(o,'')||'|'||COALESCE(n,'')) FROM ("
-                    f"SELECT strftime('%Y-%m-%d %H:%M:%S','now','localtime') AS ts, app_user() AS u, app_source() AS s, "
-                    f"{_sql_quote(action)} AS a, {_sql_quote(label)} AS dt, {_sql_quote(table)} AS tn, CAST({r} AS TEXT) AS rf, "
-                    f"{old_json} AS o, {new_json} AS n, {ch} AS ch, "
-                    f"(SELECT row_hash FROM audit_log ORDER BY log_id DESC LIMIT 1) AS prev);")
+                    f"new_values, changed_fields, row_hash) VALUES (strftime('%Y-%m-%d %H:%M:%S','now','localtime'), "
+                    f"NULL, NULL, {_sql_quote(action)}, {_sql_quote(label)}, {_sql_quote(table)}, CAST({r} AS TEXT), "
+                    f"{old_json}, {new_json}, {ch}, NULL);")
 
         conn.execute(f"CREATE TRIGGER audit_{table}_u AFTER UPDATE ON {table} WHEN ({when_u}){cond_old} BEGIN "
                      + body(ACT_UPDATE, _json_expr("OLD", tracked, secret), _json_expr("NEW", tracked, secret),
@@ -131,32 +135,61 @@ def setup_audit(conn):
 
 
 def _register(conn):
-    conn.create_function("audit_hash", 2, _hash)
+    """للتوافق مع مشغلات قاعدة قديمة لم تُرقَّ بعد (sqlite3 فقط)."""
+    if hasattr(conn, "create_function"):
+        conn.create_function("audit_hash", 2, _hash)
+
+
+def seal_pending(conn):
+    """يختم سطور سجل التدقيق المعلّقة في المعاملة الجارية بترتيبها: المستخدم والواجهة ووقت بايثون المحلي لسطور
+    المشغلات، ثم بصمة SHA-256 متسلسلة (نفس معادلة verify_audit_chain). آخر خطوة قبل الحفظ."""
+    try:
+        rows = conn.execute("SELECT log_id, logged_at, username, source, action, table_name, doc_ref, old_values, "
+                            "new_values FROM audit_log WHERE row_hash IS NULL ORDER BY log_id").fetchall()
+    except sqlite3.OperationalError:
+        return
+    if not rows:
+        return
+    prev = conn.execute("SELECT row_hash FROM audit_log WHERE row_hash IS NOT NULL AND log_id < ? "
+                        "ORDER BY log_id DESC LIMIT 1", (rows[0][0],)).fetchone()
+    prev = prev[0] if prev else None
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    user, src = E.current_user_name(), E.current_user_source()
+    for lid, ts, u, s, a, tn, rf, o, n in rows:
+        if u is None:   # سطر من مشغّل: يُختم بالمستخدم الحالي ووقت البرنامج (لا وقت خادم Turso)
+            ts, u, s = now, user, src
+        h = _hash(prev, f"{ts}|{u}|{a}|{tn or ''}|{rf or ''}|{o or ''}|{n or ''}")
+        conn.execute("UPDATE audit_log SET logged_at=?, username=?, source=?, row_hash=? WHERE log_id=?",
+                     (ts, u, s, h, lid))
+        prev = h
 
 
 E.CONNECT_HOOKS.append(_register)
 E.INIT_HOOKS.append(setup_audit)   # آخر وحدة تُهيأ: بعد إنشاء كل الجداول
+E.FINALIZE_HOOKS.append(seal_pending)
 
 
 def audit_event(conn, action, doc_type, doc_ref="", old=None, new=None, table_name="", changed=""):
     """تسجيل حدث من المحرك (لقطة بنود مستند قبل/بعد، تصفير، استعادة، إعادة ترحيل...). داخل نفس المعاملة."""
-    try:
-        prev = conn.execute("SELECT row_hash FROM audit_log ORDER BY log_id DESC LIMIT 1").fetchone()
-    except sqlite3.OperationalError:
-        return
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     u, src = E.current_user_name(), E.current_user_source()
     o = json.dumps(old, ensure_ascii=False, default=str) if old is not None else None
     n = json.dumps(new, ensure_ascii=False, default=str) if new is not None else None
     ref = str(doc_ref or "")
-    h = _hash(prev[0] if prev else None, f"{ts}|{u}|{action}|{table_name}|{ref}|{o or ''}|{n or ''}")
-    conn.execute("INSERT INTO audit_log (logged_at, username, source, action, doc_type, table_name, doc_ref, old_values, "
-                 "new_values, changed_fields, row_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                 (ts, u, src, action, doc_type, table_name, ref, o, n, changed, h))
+    try:   # البصمة تُحسب عند الختم قبل الحفظ (seal_pending) بترتيب السجل
+        conn.execute("INSERT INTO audit_log (logged_at, username, source, action, doc_type, table_name, doc_ref, "
+                     "old_values, new_values, changed_fields, row_hash) VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+                     (ts, u, src, action, doc_type, table_name, ref, o, n, changed))
+    except sqlite3.OperationalError:
+        return
 
 
 AUDIT_GUARD_SQL = """
 CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
+WHEN OLD.row_hash IS NOT NULL OR NEW.log_id IS NOT OLD.log_id OR NEW.action IS NOT OLD.action
+  OR NEW.doc_type IS NOT OLD.doc_type OR NEW.table_name IS NOT OLD.table_name OR NEW.doc_ref IS NOT OLD.doc_ref
+  OR NEW.old_values IS NOT OLD.old_values OR NEW.new_values IS NOT OLD.new_values
+  OR NEW.changed_fields IS NOT OLD.changed_fields OR NEW.row_hash IS NULL
 BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للتعديل'); END;
 CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للحذف'); END;

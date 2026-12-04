@@ -2981,6 +2981,8 @@ REQUIRED_TABLES = {"business_partners", "inventory", "sales_invoices", "purchase
 
 
 def _restore_db(data):
+    if F.using_turso():
+        raise F.UserError("القاعدة محفوظة على Turso: الاستعادة تتم من لوحة Turso (استعادة لنقطة زمنية) لا من هنا.")
     if not data.startswith(b"SQLite format 3\x00"):
         raise F.UserError("الملف ليس قاعدة بيانات SQLite صالحة.")
     fd, tmp = tempfile.mkstemp(suffix=".db")
@@ -3097,10 +3099,12 @@ def page_settings():
                     flash("تم حفظ الحسابات وإعادة بناء القيود الآلية.")
                     st.rerun()
     with t3:
-        if ON_STREAMLIT_CLOUD:
+        if F.using_turso():
+            st.success("🟢 البيانات محفوظة بشكل دائم على Turso (السحابة)، ونسخة طبق الأصل محلية للقراءة السريعة.")
+        elif ON_STREAMLIT_CLOUD:
             st.warning("تنبيه: ملفات Streamlit Cloud مؤقتة؛ قد تُفقد البيانات عند إعادة تشغيل التطبيق أو تحديثه. "
                        "نزّل نسخة احتياطية بانتظام، واستعدها من هنا عند الحاجة.")
-        st.caption(f"قاعدة البيانات النشطة: {os.path.basename(F.DB_FILE)}")
+        st.caption(f"قاعدة البيانات النشطة: {os.path.basename(F.DB_FILE)}" + (" (Turso)" if F.using_turso() else ""))
         download_on_demand("نسخة احتياطية من قاعدة البيانات", "dbbackup",
                            lambda path: _copy_db(path), ".db", "application/octet-stream",
                            f"elhagry_backup_{date.today():%Y%m%d}.db")

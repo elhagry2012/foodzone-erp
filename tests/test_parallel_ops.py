@@ -13,8 +13,12 @@ from conftest import ROOT, buy, sell
 
 APP = os.path.join(ROOT, "streamlit_app.py")
 D = "2026-03-01"
+# WAL ومزامنة القرص وحجم الصفحة إعدادات SQLite المحلي فقط (مع Turso/libsql تديرها Turso)
+sqlite_only = pytest.mark.skipif(os.environ.get("ELHAGRY_DB_DRIVER", "").lower() == "libsql",
+                                 reason="إعداد خاص بـ SQLite المحلي")
 
 
+@sqlite_only
 def test_wal_and_connection_settings(erp):
     F = erp
     with F.db() as conn:
@@ -93,11 +97,15 @@ def test_upgrade_keeps_old_documents_untouched(tmp_path):
     E.ensure_created_by(conn)                                                 # آمن للتكرار
     assert conn.execute("SELECT invoice_no, subtotal, created_by FROM sales_invoices").fetchone() == ("OLD-1", 100, None)
     conn.execute("INSERT INTO sales_invoices (invoice_no, subtotal) VALUES ('NEW-1', 50)")
+    assert conn.execute("SELECT created_by FROM sales_invoices WHERE invoice_no='NEW-1'").fetchone()[0] == E.CREATED_BY_PENDING
+    E.stamp_created_by(conn)                                                  # ما يفعله db() قبل الحفظ
     assert conn.execute("SELECT created_by FROM sales_invoices WHERE invoice_no='NEW-1'").fetchone()[0] == "النظام"
+    assert conn.execute("SELECT created_by FROM sales_invoices WHERE invoice_no='OLD-1'").fetchone()[0] is None
     conn.close()
     assert E.created_by_label(None) == E.CREATED_BY_UNKNOWN and E.created_by_label("momar") == "momar"
 
 
+@sqlite_only
 def test_restore_aligns_page_size_for_wal(world):
     """استعادة ملف بحجم صفحة مختلف إلى قاعدة WAL (كان سيفشل) تنجح وتعيد بياناته."""
     F = world["F"]

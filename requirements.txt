@@ -6,3 +6,4 @@ reportlab>=4.0
 pillow>=10.0
 arabic-reshaper>=3.0
 python-bidi>=0.4.2
+libsql==0.1.11   # Turso: يُستخدم فقط عند ضبط ELHAGRY_TURSO_URL في Secrets

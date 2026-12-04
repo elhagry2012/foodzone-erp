@@ -26,6 +26,7 @@ import math
 import re
 import sys
 import os
+import time
 import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -359,16 +360,160 @@ DB_BUSY_TIMEOUT_MS = 10000
 DB_JOURNAL_MODE = "WAL"
 
 
+# ------------------------------------------------------------ Turso (libSQL) — اختياري
+# بدون ELHAGRY_TURSO_URL يبقى كل شيء sqlite3 محلياً كما هو. مع ELHAGRY_TURSO_URL (+ ELHAGRY_TURSO_TOKEN) يُفتح ملف
+# القاعدة المحلي كنسخة طبق الأصل (Embedded Replica) تُزامَن مع Turso: القراءة محلية والكتابة تُرسل لقاعدة Turso
+# الدائمة. ELHAGRY_DB_DRIVER=libsql يشغّل مكتبة libsql محلياً بلا مزامنة (لاختبار التوافق فقط).
+TURSO_SYNC_SECONDS_DEFAULT = 30
+_SYNC_STATE = {"at": 0.0}
+
+
+def turso_settings():
+    """(الرابط، الرمز، فترة المزامنة بالثواني) من متغيرات البيئة/Secrets وقت الاستدعاء."""
+    url = (os.environ.get("ELHAGRY_TURSO_URL") or "").strip()
+    token = (os.environ.get("ELHAGRY_TURSO_TOKEN") or "").strip()
+    try:
+        every = float(os.environ.get("ELHAGRY_TURSO_SYNC_SECONDS") or TURSO_SYNC_SECONDS_DEFAULT)
+    except ValueError:
+        every = TURSO_SYNC_SECONDS_DEFAULT
+    return url, token, every
+
+
+def using_turso():
+    return bool(turso_settings()[0])
+
+
+def db_driver():
+    """sqlite3 (الافتراضي) أو libsql (Turso، أو اختبار التوافق المحلي)."""
+    return "libsql" if using_turso() or os.environ.get("ELHAGRY_DB_DRIVER", "").lower() == "libsql" else "sqlite3"
+
+
+_INTEGRITY_HINTS = ("constraint failed", "constraint violation", "not unique", "may not be null")
+
+
+def _as_sqlite_error(e):
+    """أخطاء libsql تصل ValueError عاماً: تُحوَّل لأنواع sqlite3 التي يلتقطها البرنامج في كل مكان."""
+    if isinstance(e, sqlite3.Error):
+        return e
+    msg = str(e)
+    # رسائل SQLite نفسها إنجليزية؛ رسائل مشغلات المنع في البرنامج (RAISE(ABORT, '...')) عربية = IntegrityError كما في sqlite3
+    blocked = any(h in msg.lower() for h in _INTEGRITY_HINTS) or any(ord(ch) > 127 for ch in msg)
+    cls = sqlite3.IntegrityError if blocked else sqlite3.OperationalError
+    err = cls(msg)
+    err.__cause__ = e
+    return err
+
+
+class _LibsqlCursor:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+    def __iter__(self):
+        return iter(self._cur.fetchall())
+
+    def fetchone(self):
+        try:
+            return self._cur.fetchone()
+        except ValueError as e:
+            raise _as_sqlite_error(e) from e
+
+    def fetchall(self):
+        try:
+            return self._cur.fetchall()
+        except ValueError as e:
+            raise _as_sqlite_error(e) from e
+
+
+def _libsql_params(params):
+    """libsql لا يقبل memoryview/bytearray (sqlite3.Binary للمرفقات): تُحوَّل إلى bytes."""
+    return tuple(bytes(v) if isinstance(v, (memoryview, bytearray)) else v for v in params)
+
+
+class _LibsqlConnection:
+    """واجهة sqlite3 فوق اتصال libsql: نفس الدوال التي يستخدمها البرنامج، وأخطاء sqlite3 المعتادة."""
+
+    def __init__(self, conn, synced):
+        self._conn, self.synced = conn, synced
+
+    def _call(self, fn, *args):
+        try:
+            return fn(*args)
+        except ValueError as e:
+            raise _as_sqlite_error(e) from e
+
+    def execute(self, sql, params=()):
+        return _LibsqlCursor(self._call(self._conn.execute, sql, _libsql_params(params)))
+
+    def executemany(self, sql, seq):
+        return _LibsqlCursor(self._call(self._conn.executemany, sql, [_libsql_params(p) for p in seq]))
+
+    def executescript(self, script):
+        return self._call(self._conn.executescript, script)
+
+    def commit(self):
+        return self._call(self._conn.commit)
+
+    def rollback(self):
+        return self._call(self._conn.rollback)
+
+    def close(self):
+        return self._conn.close()
+
+    def cursor(self):
+        return _LibsqlCursor(self._conn.cursor())
+
+    def sync(self):
+        return self._call(self._conn.sync)
+
+    @property
+    def in_transaction(self):
+        return self._conn.in_transaction
+
+
+def _connect(path=None, timeout=None):
+    """فتح اتصال بالقاعدة حسب المشغّل (sqlite3 محلياً، أو libsql/Turso عند ضبطه)."""
+    path = path or DB_FILE
+    if db_driver() == "sqlite3":
+        return sqlite3.connect(path, timeout=DB_TIMEOUT if timeout is None else timeout)
+    import libsql   # يُستورد فقط عند استخدام Turso (غير مطلوب للتشغيل المحلي)
+    url, token, every = turso_settings()
+    if not url:
+        return _LibsqlConnection(libsql.connect(path), False)
+    raw = libsql.connect(path, sync_url=url, auth_token=token)
+    conn = _LibsqlConnection(raw, True)
+    if time.time() - _SYNC_STATE["at"] >= every:   # سحب آخر تحديثات Turso (ليس مع كل اتصال: تقليل زمن الشبكة)
+        conn.sync()
+        _SYNC_STATE["at"] = time.time()
+    return conn
+
+
+def turso_sync_now():
+    """مزامنة فورية مع Turso (بعد الاستيراد أو عند الطلب). بدون Turso لا تفعل شيئاً."""
+    if not using_turso():
+        return False
+    _SYNC_STATE["at"] = 0.0
+    conn = _connect()
+    conn.close()
+    return True
+
+
 def _tune_connection(conn):
-    """إعدادات كل اتصال: مهلة انتظار القفل، ودرجة المزامنة المناسبة لـ WAL، والمفاتيح الأجنبية."""
-    conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
-    conn.execute("PRAGMA synchronous = NORMAL")
+    """إعدادات كل اتصال: مهلة انتظار القفل، ودرجة المزامنة المناسبة لـ WAL، والمفاتيح الأجنبية.
+    مع libsql/Turso: المفاتيح الأجنبية فقط (WAL والمزامنة تديرها Turso)."""
+    if isinstance(conn, sqlite3.Connection):
+        conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
 
 
 def enable_wal(path=None):
     """يحوّل ملف القاعدة إلى WAL (دائم في الملف؛ لا يغيّر البيانات). يرجع الوضع الفعلي. لو تعذّر التحويل لأن اتصالاً
-    آخر مفتوح يبقى الوضع الحالي ويُعاد المحاولة في التهيئة التالية (لا يوقف التشغيل)."""
+    آخر مفتوح يبقى الوضع الحالي ويُعاد المحاولة في التهيئة التالية (لا يوقف التشغيل). مع Turso: لا شيء."""
+    if db_driver() != "sqlite3":
+        return "libsql"
     conn = sqlite3.connect(path or DB_FILE, timeout=DB_TIMEOUT)
     try:
         conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
@@ -385,7 +530,9 @@ _CURRENT_USER = contextvars.ContextVar("elhagry_current_user", default=None)
 # دوال تُستدعى قبل حفظ أي معاملة فيها تعديل (مثل الترحيل الآلي للدفتر العام) وبعد تهيئة قاعدة البيانات
 COMMIT_HOOKS = []
 INIT_HOOKS = []
-CONNECT_HOOKS = []   # تسجيل دوال SQL إضافية على كل اتصال (مثل بصمة سجل التدقيق)
+CONNECT_HOOKS = []   # تسجيل دوال SQL إضافية على كل اتصال (sqlite3 فقط؛ لا تعتمد عليها المشغلات)
+# آخر ما يُنفَّذ قبل الحفظ بعد COMMIT_HOOKS (ختم سجل التدقيق: المستخدم والوقت وسلسلة البصمات) داخل نفس المعاملة
+FINALIZE_HOOKS = []
 
 
 _CURRENT_PERMS = contextvars.ContextVar("elhagry_current_perms", default=None)
@@ -418,6 +565,10 @@ def current_user_source():
 
 
 def _register_functions(conn):
+    """دوال SQL للتوافق مع مشغلات قاعدة قديمة لم تُرقَّ بعد (sqlite3 فقط). المشغلات الحالية لا تعتمد على أي دالة
+    مسجلة من بايثون (غير مدعومة في libsql/Turso): المستخدم والبصمات تُختم من بايثون قبل الحفظ."""
+    if not hasattr(conn, "create_function"):
+        return
     conn.create_function("app_user", 0, current_user_name)
     conn.create_function("app_source", 0, current_user_source)
     for hook in CONNECT_HOOKS:
@@ -428,13 +579,15 @@ def _register_functions(conn):
 def db():
     """اتصال آمن: حفظ تلقائي عند النجاح، تراجع كامل عند أي خطأ، وإغلاق دائماً.
     قبل الحفظ تُنفَّذ COMMIT_HOOKS داخل نفس المعاملة (الترحيل الآلي للدفتر العام)، فالمستند وقيده يُحفظان معاً."""
-    conn = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
+    conn = _connect()
     _tune_connection(conn)
     _register_functions(conn)
     try:
         yield conn
         if conn.in_transaction:
             for hook in COMMIT_HOOKS:
+                hook(conn)
+            for hook in FINALIZE_HOOKS:
                 hook(conn)
         conn.commit()
     except Exception:
@@ -1141,6 +1294,17 @@ def _backup_before_upgrade():
         backup_database(f"before_v{SCHEMA_VERSION}")
 
 
+UDF_NAMES = ("app_user(", "app_source(", "audit_hash(")
+
+
+def _drop_udf_triggers(conn):
+    """مشغلات قاعدة قديمة تستدعي دوال مسجلة من بايثون (غير مدعومة في libSQL/Turso): تُحذف أول التهيئة، وتُعاد بصيغتها
+    الجديدة (بلا دوال) في نهاية نفس التهيئة (INIT_HOOKS). لا تمس أي بيانات."""
+    for name, sql in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall():
+        if sql and any(f in sql for f in UDF_NAMES):
+            conn.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+
+
 def init_db():
     global MIGRATION_NOTE
     legacy = archive_legacy_db()
@@ -1148,6 +1312,7 @@ def init_db():
         _backup_before_upgrade()
     enable_wal()
     with db() as conn:
+        _drop_udf_triggers(conn)
         old_version = conn.execute("PRAGMA user_version").fetchone()[0]
         conn.executescript(SCHEMA_SQL)
         conn.executescript(SCHEMA_SQL_V3)
@@ -1617,7 +1782,11 @@ def backup_database(reason="manual"):
 def copy_database(path):
     """نسخة متسقة من القاعدة (sqlite3.backup تقرأ لقطة ثابتة حتى أثناء كتابة الآخرين في WAL). النسخة تُحفظ بوضع
     DELETE: ملف واحد مستقل يُنقل ويُفتح ويُستعاد دون ملفات ‎-wal/‎-shm مرافقة."""
-    src = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
+    if db_driver() == "libsql":   # النسخة طبق الأصل المحلية ملف SQLite عادي: تُنسخ للقراءة فقط
+        turso_sync_now()
+        src = sqlite3.connect(f"file:{os.path.abspath(DB_FILE)}?mode=ro", uri=True, timeout=DB_TIMEOUT)
+    else:
+        src = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
     dst = sqlite3.connect(path)
     try:
         src.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
@@ -6435,7 +6604,7 @@ def integrity_check():
         rows = list(rows)
         out.append((level if rows else "سليم", area, desc, len(rows), ", ".join(str(r) for r in rows[:8])))
 
-    conn = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
+    conn = _connect()
     _register_functions(conn)
     try:
         _tune_connection(conn)
@@ -7872,25 +8041,41 @@ INIT_HOOKS.append(ensure_sales_ref_table)
 # الإنشاء (الإدخال، الإصدار من الأذون، الاستيراد، الترحيل الآلي) دون تعديل كل دالة. المستندات القديمة تبقى فارغة.
 CREATED_BY_TABLES = ("sales_invoices", "purchase_invoices", "cash_transactions", "journal_entries")
 CREATED_BY_UNKNOWN = "— (قبل تفعيل التتبع)"
+CREATED_BY_PENDING = "\u29d7pending"   # علامة داخلية لصف أُضيف في المعاملة الجارية ولم يُختم باسم منشئه بعد
 
 
 def ensure_created_by(conn):
-    """يضيف created_by ومشغّل تعبئته للجداول (آمن للتكرار، لا يلمس الصفوف الموجودة)."""
+    """يضيف created_by ومشغّل تعليمه للجداول (آمن للتكرار، لا يلمس الصفوف الموجودة). المشغّل لا يستدعي أي دالة من
+    بايثون (غير مدعومة في Turso): يضع علامة مؤقتة، ويختمها stamp_created_by باسم المستخدم قبل الحفظ."""
     for t in CREATED_BY_TABLES:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
         if not cols:
             continue
         if "created_by" not in cols:
             conn.execute(f"ALTER TABLE {t} ADD COLUMN created_by TEXT")
-        conn.execute(f"CREATE TRIGGER IF NOT EXISTS created_by_{t} AFTER INSERT ON {t} WHEN NEW.created_by IS NULL "
-                     f"BEGIN UPDATE {t} SET created_by = app_user() WHERE rowid = NEW.rowid; END")
+        conn.execute(f"DROP TRIGGER IF EXISTS created_by_{t}")
+        conn.execute(f"CREATE TRIGGER created_by_{t} AFTER INSERT ON {t} WHEN NEW.created_by IS NULL "
+                     f"BEGIN UPDATE {t} SET created_by = '{CREATED_BY_PENDING}' WHERE rowid = NEW.rowid; END")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{t}_created_pending ON {t}(created_by) "
+                     f"WHERE created_by = '{CREATED_BY_PENDING}'")
+
+
+def stamp_created_by(conn):
+    """يختم صفوف المعاملة الجارية باسم المستخدم المسجّل (أول خطوة قبل الحفظ، قبل الترحيل الآلي)."""
+    user = current_user_name()
+    for t in CREATED_BY_TABLES:
+        try:
+            conn.execute(f"UPDATE {t} SET created_by=? WHERE created_by=?", (user, CREATED_BY_PENDING))
+        except sqlite3.OperationalError:   # قاعدة لم تُرقَّ بعد (لا عمود)
+            pass
 
 
 def created_by_label(value):
-    return value or CREATED_BY_UNKNOWN
+    return value if value and value != CREATED_BY_PENDING else CREATED_BY_UNKNOWN
 
 
 INIT_HOOKS.append(ensure_created_by)
+COMMIT_HOOKS.insert(0, stamp_created_by)   # قبل الترحيل الآلي للدفتر (لا يُعاد ترحيل السند بسبب الختم)
 
 
 def _sales_ref_data(conn):
