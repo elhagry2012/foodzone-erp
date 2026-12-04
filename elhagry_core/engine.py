@@ -1380,6 +1380,37 @@ def _drop_udf_triggers(conn):
             conn.execute(f'DROP TRIGGER IF EXISTS "{name}"')
 
 
+SCHEMA_VERSION_KEY = "schema_version"
+
+
+def read_schema_version(conn):
+    """إصدار هيكل القاعدة: الأعلى بين PRAGMA user_version ونسخته المحفوظة في app_settings (libsql/Turso قد يرفض أو لا
+    يحفظ PRAGMA user_version). أي قراءة متعذرة = 0؛ لا يوقف التهيئة."""
+    found = [0]
+    try:
+        found.append(int(conn.execute("PRAGMA user_version").fetchone()[0] or 0))
+    except (sqlite3.Error, ValueError, TypeError):
+        pass
+    try:
+        row = conn.execute("SELECT value FROM app_settings WHERE key=?", (SCHEMA_VERSION_KEY,)).fetchone()
+        found.append(int(row[0]) if row and str(row[0]).strip().isdigit() else 0)
+    except (sqlite3.Error, ValueError, TypeError):   # جدول الإعدادات غير موجود بعد (قاعدة جديدة)
+        pass
+    return max(found)
+
+
+def write_schema_version(conn, version):
+    """يحفظ الإصدار في PRAGMA user_version إن قُبل، ودائماً في app_settings (يُكتب فقط لو تغيّر)."""
+    version = int(version)
+    try:
+        conn.execute(f"PRAGMA user_version = {version}")
+    except (sqlite3.Error, ValueError):   # libsql/Turso: يكفي الحفظ في app_settings
+        pass
+    row = conn.execute("SELECT value FROM app_settings WHERE key=?", (SCHEMA_VERSION_KEY,)).fetchone()
+    if not row or str(row[0]) != str(version):
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)", (SCHEMA_VERSION_KEY, str(version)))
+
+
 def init_db():
     global MIGRATION_NOTE
     legacy = archive_legacy_db()
@@ -1388,7 +1419,7 @@ def init_db():
     enable_wal()
     with db() as conn:
         _drop_udf_triggers(conn)
-        old_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        old_version = read_schema_version(conn)
         conn.executescript(SCHEMA_SQL)
         conn.executescript(SCHEMA_SQL_V3)
         conn.executescript(POST_DISCOUNT_SQL)
@@ -1425,7 +1456,7 @@ def init_db():
                 ps = [x for x in (perms or "").split(",") if x]
                 if ("customers" in ps or "suppliers" in ps) and "reps" not in ps:
                     conn.execute("UPDATE users SET permissions=? WHERE user_id=?", (",".join(ps + ["reps"]), uid))
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        write_schema_version(conn, SCHEMA_VERSION)
         secure_secret_settings(conn)
         if conn.execute("SELECT COUNT(*) FROM company_profile").fetchone()[0] == 0:
             conn.execute(f"INSERT INTO company_profile (id, {', '.join(COMPANY_FIELDS)}) VALUES (1, {', '.join('?' * len(COMPANY_FIELDS))})",
