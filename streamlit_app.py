@@ -819,18 +819,78 @@ def build_file(builder, suffix, *args):
             pass
 
 
-def download_on_demand(label, key, builder, suffix, mime, filename, *args):
-    """يجهّز الملف عند الطلب فقط (لا يُبنى PDF مع كل تحديث للصفحة)."""
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+EXPORT_KEEP_DAYS = 7   # نسخ «فتح مباشر» في مجلد exports للشركة تُحذف تلقائياً بعد أسبوع
+
+
+def can_open_locally():
+    """المتصفح على نفس جهاز الخادم (localhost) في ويندوز: يمكن فتح الملف مباشرة ببرنامجه (Excel / قارئ PDF).
+    من جهاز آخر على الشبكة يبقى التنزيل من المتصفح (الفتح هنا كان سيظهر على جهاز الخادم لا جهاز المستخدم)."""
+    if ON_STREAMLIT_CLOUD or not hasattr(os, "startfile"):
+        return False
+    force = os.environ.get("ELHAGRY_OPEN_LOCAL", "").strip()   # 1 = فتح مباشر دائماً، 0 = تنزيل من المتصفح دائماً
+    if force in ("0", "1"):
+        return force == "1"
+    try:
+        return st.context.ip_address is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def export_dir():
+    d = os.path.join(F.DATA_DIR, "exports")   # داخل مجلد بيانات الشركة (خارج git)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def open_locally(data, filename):
+    """يحفظ نسخة باسم فريد (لا تتعارض مع ملف مفتوح في Excel) في مجلد exports ثم يفتحها ببرنامجها الافتراضي."""
+    d = export_dir()
+    cutoff = time.time() - EXPORT_KEEP_DAYS * 86400
+    for f in os.listdir(d):
+        p = os.path.join(d, f)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:   # ملف قديم ما زال مفتوحاً: يُحذف لاحقاً
+            pass
+    stem, ext = os.path.splitext(os.path.basename(filename))
+    stem = re.sub(r'[\\/:*?"<>|\s]+', "_", stem).strip("_.") or "export"
+    path = os.path.join(d, f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}{ext}")
+    with open(path, "wb") as fh:
+        fh.write(data)
+    if not os.environ.get("ELHAGRY_NO_AUTO_OPEN"):   # الاختبارات لا تفتح برامج
+        os.startfile(path)  # noqa: S606  مسار داخل مجلد exports فقط وباسم منقّى
+    return path
+
+
+def file_actions(label, key, filename, mime, make_bytes):
+    """أزرار الملف الموحدة: «📂 فتح» يفتحه مباشرة في Excel / قارئ PDF على هذا الجهاز بلا الذهاب لمجلد التنزيلات،
+    و«💾 حفظ باسم» لحفظه أين يريد المستخدم. من جهاز آخر: تجهيز ثم تنزيل/فتح من المتصفح.
+    make_bytes تُستدعى عند الطلب فقط (لا يُبنى PDF مع كل تحديث للصفحة)."""
     store = st.session_state.setdefault("_files", {})
+    local = can_open_locally()
     c1, c2 = st.columns([1, 1])
     with c1:
-        if st.button(f"⚙️ تجهيز {label}", key=f"prep_{key}"):
-            ok, data = run_safe(build_file, builder, suffix, *args)
+        if st.button(f"📂 فتح {label}" if local else f"⚙️ تجهيز {label}", key=f"prep_{key}", width="stretch",
+                     help="يفتح الملف مباشرة في برنامجه (Excel / PDF) على هذا الجهاز" if local else None):
+            ok, data = run_safe(make_bytes)
             if ok:
                 store[key] = data
+                if local:
+                    opened, path = run_safe(open_locally, data, filename)
+                    if opened:
+                        st.toast(f"📂 تم فتح {label}: {os.path.basename(path)}")
     with c2:
         if key in store:
-            st.download_button(f"⬇️ تنزيل {label}", store[key], file_name=filename, mime=mime, key=f"dl_{key}")
+            st.download_button(f"💾 حفظ {label} باسم…" if local else f"⬇️ تنزيل / فتح {label}", store[key],
+                               file_name=filename, mime=mime, key=f"dl_{key}", width="stretch",
+                               help="يحفظ نسخة في المكان الذي تختاره (حسب إعداد «السؤال عن مكان الحفظ» في المتصفح)")
+
+
+def download_on_demand(label, key, builder, suffix, mime, filename, *args):
+    """ملف يُبنى عند الطلب ثم يُفتح مباشرة أو يُحفظ (انظر file_actions)."""
+    file_actions(label, key, filename, mime, lambda: build_file(builder, suffix, *args))
 
 
 def partners(role):
@@ -1842,8 +1902,8 @@ def statement_body():
                                F.build_balances_summary_pdf, ".pdf", "application/pdf", f"balances_{scope}.pdf",
                                scope, d_from, d_to, q, hide_zero)
         with c2:
-            st.download_button("⬇️ تنزيل Excel", xlsx_bytes(df, "ملخص الأرصدة"), file_name=f"balances_{scope}.xlsx",
-                               key="stmt_sum_xlsx")
+            file_actions("Excel", f"stmt_sum_xlsx_{scope}_{d_from}_{d_to}_{q}_{hide_zero}", f"balances_{scope}.xlsx",
+                         XLSX_MIME, lambda: xlsx_bytes(df, "ملخص الأرصدة"))
         return
 
     # ------------------------------ الكشف التفصيلي لطرف محدد
@@ -1884,8 +1944,8 @@ def statement_body():
         download_on_demand("كشف الحساب PDF", f"stmt_{code}_{scope}_{d_from}_{d_to}", F.build_statement_pdf, ".pdf",
                            "application/pdf", f"statement_{code}.pdf", code, scope, d_from, d_to)
     with c2:
-        st.download_button("⬇️ تنزيل Excel", xlsx_bytes(df, "كشف حساب"), file_name=f"statement_{code}.xlsx",
-                           key="stmt_xlsx")
+        file_actions("Excel", f"stmt_xlsx_{code}_{scope}_{d_from}_{d_to}", f"statement_{code}.xlsx", XLSX_MIME,
+                     lambda: xlsx_bytes(df, "كشف حساب"))
     st.button("↩️ العودة لملخص الأرصدة", key="stmt_back", on_click=set_state, kwargs={"stmt_party": None})
 
 
@@ -2134,6 +2194,8 @@ def render_report(rep, dl_key, height=None, key=None, quick_view=None):
     st.markdown(f"### {rep.title}")
     if rep.subtitle:
         st.caption(rep.subtitle)
+    for alert in getattr(rep, "alerts", None) or ():   # سطور معزولة غير مكتملة البيانات (مثل فواتير بلا أصناف)
+        st.warning(alert)
     cols = [h for h, _ in rep.columns]
     rows = list(rep.rows) + ([rep.total] if rep.total else [])
     df = pd.DataFrame([[F.fmt_cell(v, k) if k in ("t",) or isinstance(v, str) else v

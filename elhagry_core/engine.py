@@ -7653,7 +7653,7 @@ SMR = {h: i for i, (h, _) in enumerate(SALES_MGR_COLUMNS)}   # فهرس كل ع�
 SALES_TYPE_SALE, SALES_TYPE_RETURN, SALES_TYPE_CREDIT = "REGULAR", "RETERN", "Credit Note"
 _MONTHS_EN = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
               "November", "December")
-HW_NO_LINES_DESC = "فاتورة HansaWorld بدون بنود أصناف مربوطة"
+HW_NO_LINES_DESC = "⚠ فاتورة HansaWorld بلا أصناف مربوطة (لا يوجد تسليم لها في ملف حركات الأصناف)"
 
 
 def _table_exists(conn, name):
@@ -7777,20 +7777,26 @@ def _match_deliveries(invoices, refs, value):
     import itertools
     import math
     keys = list(refs)
-    if not invoices or len(invoices) != len(keys) or len(keys) > 6:
+    if not invoices or not keys or max(len(invoices), len(keys)) > 6:
         return {}
     exp = {k: value(refs[k]) for k in keys}
+    # العدد متساوٍ: كل فاتورة لتسليم (تسامح واسع). العدد مختلف (فاتورة مكررة أو تسليم لم يُصدَّر): يُربط الأقل عدداً فقط
+    # وبتسامح ضيق ±15% تقريباً، والباقي يبقى معزولاً بتنبيه؛ وعند تساوي القيم تُفضَّل الفاتورة الأسبق.
+    lo, hi = (0.5, 3.0) if len(invoices) == len(keys) else (0.85, 1.18)
+    n = min(len(invoices), len(keys))
     best = None
-    for perm in itertools.permutations(keys):
-        score = 0.0
-        for (_, amt), k in zip(invoices, perm):
-            if amt <= EPS or exp[k] <= EPS or not 0.5 <= amt / exp[k] <= 3:
-                break
-            score += abs(math.log(amt / exp[k]))
-        else:
-            if best is None or score < best[0] - 1e-9:
-                best = (score, perm)
-    return {ik: refs[k] for (ik, _), k in zip(invoices, best[1])} if best else {}
+    for idx in itertools.combinations(range(len(invoices)), n):
+        for perm in itertools.permutations(keys, n):
+            score = 0.0
+            for i, k in zip(idx, perm):
+                amt = invoices[i][1]
+                if amt <= EPS or exp[k] <= EPS or not lo <= amt / exp[k] <= hi:
+                    break
+                score += abs(math.log(amt / exp[k]))
+            else:
+                if best is None or score < best[0] - 1e-9:
+                    best = (score, idx, perm)
+    return {invoices[i][0]: refs[k] for i, k in zip(best[1], best[2])} if best else {}
 
 
 def sales_manager_rows(d_from, d_to, rep=None, customer=None):
@@ -7803,29 +7809,18 @@ def sales_manager_rows(d_from, d_to, rep=None, customer=None):
       بقيمة سالبة بدون كمية ولا تكلفة.
     - Price = صافي سعر الوحدة بعد الخصم، فيتحقق دائماً: QNT × Price = Sales Amount (قبل الضريبة).
     - Net Cost = تكلفة الوحدة، COGS = QNT × Net Cost؛ ولا تُترك صفراً: تكلفة السطر (متوسط مرجح وقت الصرف) ← Cost Pr.
-      ← Last Pr. ← آخر سعر شراء للصنف من فواتير مشتريات HansaWorld حتى تاريخ البيع (وإلا أول شراء بعده) ← تقديرية
-      بنسبة تكلفة الفترة (COGS ÷ المبيعات للسطور معلومة التكلفة). وكل سطر يحمل basis بمصدر تكلفته.
-    - فاتورة HansaWorld بلا حركات مربوطة: تُربط بتسليمات نفس العميل ونفس اليوم غير المربوطة حين يتطابق العدد وتتقارب
-      القيم، وإلا تأخذ تكلفة تقديرية بنسبة تكلفة الفترة فلا تظهر كلها ربحاً.
+      ← Last Pr. ← آخر سعر شراء للصنف من فواتير مشتريات HansaWorld حتى تاريخ البيع (وإلا أول شراء بعده).
+      لا تكلفة تقديرية: ما لا مصدر لتكلفته يُعزل (basis='none') بلا COGS ولا GP ويُذكر في تنبيه التقرير.
+    - فاتورة HansaWorld بلا حركات مربوطة: تُربط بتسليمات نفس العميل (أو نفس المنشأة بكود آخر بنفس الاسم) في نفس
+      اليوم غير المربوطة: عند تساوي العدد بتقارب القيم، وعند اختلافه بتطابق القيمة ±15% تقريباً؛ وإلا تُعزل بتنبيه.
     - المندوب حسب فترة إسناده الفعلية للعميل بتاريخ الحركة (نفس منطق تقرير أداء المناديب)."""
     with db() as conn:
         out = _sales_manager_collect(conn, d_from, d_to, customer)
-        pending = [r for r in out if r["basis"] == "estimate"]
-        if pending:   # نسبة التكلفة على مستوى الفترة كلها (لا تتأثر بفلتر العميل/المندوب)
-            base = out if not customer else _sales_manager_collect(conn, d_from, d_to, None)
-            ok = [r for r in base if r["type"] == SALES_TYPE_SALE and r["basis"] not in ("estimate", "none")
-                  and abs(r["qty"]) > EPS and r["amount"] > EPS]
-            s_amt = sum(r["amount"] for r in ok)
-            ratio = sum(r["qty"] * r["ucost"] for r in ok) / s_amt if s_amt > EPS else None
-            for r in pending:
-                if ratio is None:
-                    r["basis"], r["ucost"], r["cogs"] = "none", None, None
-                elif abs(r["qty"]) > EPS:
-                    r["ucost"] = round(r["amount"] / r["qty"] * ratio, 5)
-                else:
-                    r["cogs"] = round(r["amount"] * ratio, 2)
-                if ratio is not None:
-                    r["ratio"] = ratio
+        # لا تكلفة تقديرية بنسبة الفترة: السطر غير المكتمل (فاتورة بلا أصناف، أو صنف بلا تكلفة في أي مصدر) يُعزل
+        # بلا COGS ولا GP ويظهر في تنبيه التقرير، بدل ربح تقديري مضلل.
+        for r in out:
+            if r["basis"] == "estimate":
+                r["basis"], r["ucost"], r["cogs"] = "none", None, None
     if rep:
         out = [r for r in out if r["rep"] == rep]
     out.sort(key=lambda r: (r["rep"], r["name"], r["date"], r["no"]))
@@ -7910,11 +7905,22 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
             bare.append((d, code, name, round(sub or 0.0, 2), no, doc_rep))
     # 2-ب) الفواتير بلا حركات مربوطة: تسليمات نفس العميل ونفس اليوم غير المربوطة (عند تطابق العدد وتقارب القيم)
     loose = _hw_unlinked_deliveries(conn) if bare else {}
+    # نفس المنشأة بأكثر من كود (اسم مطابق): تسليم HansaWorld قد يُسجَّل على الكود الآخر، فالمطابقة على مستوى الاسم
+    alias = {}
+    if bare:
+        by_name = defaultdict(list)
+        for pc, nm in conn.execute("SELECT partner_code, name FROM business_partners WHERE is_customer=1"):
+            if norm_name(nm or ""):
+                by_name[norm_name(nm)].append(pc)
+        alias = {pc: min(codes) for codes in by_name.values() if len(codes) > 1 for pc in codes}
+    pool = defaultdict(dict)
+    for (pc, d), refs in loose.items():
+        pool[(alias.get(pc, pc), d)].update(refs)
     groups = defaultdict(list)
     for b in bare:
-        groups[(b[1], b[0])].append(b)
+        groups[(alias.get(b[1], b[1]), b[0])].append(b)
     for key, invs in groups.items():
-        refs = loose.get(key) or {}
+        refs = pool.get(key) or {}
         match = _match_deliveries([(b[4], b[3]) for b in invs], refs,
                                   lambda mv, d=key[1]: sum(q * ref_price(s, d) for s, _, _, q in mv))
         for d, code, name, sub, no, doc_rep in invs:
@@ -7960,7 +7966,7 @@ def rep_sales_manager(p):
     data = sales_manager_rows(a, b, p.get("rep") or None, p.get("customer") or None)
     rows = []
     by_basis = defaultdict(lambda: [0, 0.0, 0.0])   # مصدر التكلفة ← [سطور، مبيعات، تكلفة]
-    ratio, linked = None, 0
+    linked, isolated = 0, []
     for r in data:
         qty, amount = round(r["qty"], 4), round(r["amount"], 2)
         has_qty = abs(qty) > EPS
@@ -7972,8 +7978,9 @@ def rep_sales_manager(p):
             cogs = round(qty * ucost, 2) if ucost is not None else None
         gp = round(amount - cogs, 2) if cogs is not None else None
         unit_profit = (price - ucost) if price is not None and ucost is not None else None
-        ratio = r.get("ratio", ratio)
         linked += 1 if r.get("linked") else 0
+        if r["basis"] == "none" and r["type"] != SALES_TYPE_CREDIT:
+            isolated.append(r)
         if r["type"] != SALES_TYPE_CREDIT:
             st = by_basis[r["basis"]]
             st[0] += 1
@@ -8011,26 +8018,44 @@ def rep_sales_manager(p):
     notes = ["Sales Amount = QNT × Price (صافي قبل الضريبة وبعد الخصم الخاص). COGS = QNT × Net Cost.",
              "Profit = ربح الوحدة (Price − Net Cost)، GP = Sales Amount − COGS، GP% = GP ÷ COGS، GPM% = GP ÷ Sales Amount.",
              "Net Cost لا يُترك صفراً: تكلفة السطر (متوسط مرجح وقت الصرف) ← Cost Pr. ← Last Pr. ← آخر سعر شراء للصنف من "
-             "فواتير مشتريات HansaWorld المربوطة بحركات الاستلام حتى تاريخ البيع ← تقديرية بنسبة تكلفة الفترة.",
+             "فواتير مشتريات HansaWorld المربوطة بحركات الاستلام حتى تاريخ البيع. لا تكلفة تقديرية: ما لا مصدر له يُعزل.",
              "مصادر التكلفة: " + (src or "—") + ".",
              "REGULAR = بنود الفواتير، RETERN = المرتجعات بالسالب، Credit Note = إشعارات دائنة (خصم سعر) بلا كمية ولا تكلفة؛ "
              "فيطابق إجمالي Sales Amount صافي المبيعات في قائمة الدخل للفترة.",
              "فواتير ومرتجعات HansaWorld المستوردة بالإجمالي: أصنافها وكمياتها من حركات الأصناف المربوطة، وقيمتها موزعة على "
              "الأصناف بالكمية × سعر الصنف المرجعي (تكلفة تحليلية؛ تكلفة القوائم المالية بالجرد الدوري)."]
     if linked:
-        notes.append(f"{linked} سطر من فواتير HansaWorld بلا حركات مربوطة رُبطت بتسليمات نفس العميل ونفس اليوم غير المربوطة "
-                     "(تطابق عدد الفواتير والتسليمات وتقاربت القيم).")
-    if ratio is not None and by_basis["estimate"][0]:
-        notes.append(f"«{HW_NO_LINES_DESC}» وأي صنف بلا تكلفة في أي مصدر: COGS تقديرية = Sales Amount × {ratio * 100:.2f}% "
-                     "(نسبة COGS ÷ المبيعات لسطور الفترة معلومة التكلفة) حتى لا تظهر قيمتها كلها ربحاً.")
-    if by_basis["none"][0]:
-        notes.append(f"{by_basis['none'][0]} سطر بمبيعات {fmt(by_basis['none'][1])} بلا أي تكلفة متاحة: مستبعدة من GP وGPM%.")
+        notes.append(f"{linked} سطر من فواتير HansaWorld بلا حركات مربوطة رُبطت بتسليمات غير مربوطة لنفس العميل "
+                     "(أو نفس المنشأة بكود آخر) في نفس اليوم بتطابق القيم.")
+    alerts = sales_manager_alerts(isolated)
+    notes = alerts + notes
     notes += ["Channel / SKU DES / CAT / Main CAT من بيانات العميل والصنف (تُستكمل من شيت Sales Report عبر "
               "import_sales_report_attributes).",
               "المندوب حسب فترة إسناده الفعلية للعميل بتاريخ كل حركة."]
-    return Report("تقرير مدير المبيعات | Sales Manager Report", SALES_MGR_COLUMNS, rows, tuple(total), notes,
+    rep_ = Report("تقرير مدير المبيعات | Sales Manager Report", SALES_MGR_COLUMNS, rows, tuple(total), notes,
                   f"من {a} إلى {b}" + (" | " + " | ".join(flt) if flt else ""), chart=None,
                   highlight=(i_amt, i_gp), ltr=True)
+    rep_.alerts = alerts   # تُعرض في الواجهة كتنبيه بارز أعلى التقرير
+    return rep_
+
+
+def sales_manager_alerts(isolated):
+    """تنبيهات السطور المعزولة (بلا تكلفة/أصناف): فواتير بلا أصناف مربوطة بأرقامها، وأصناف بلا تكلفة في أي مصدر."""
+    alerts = []
+    bare = [r for r in isolated if not r["sku"]]
+    nocost = [r for r in isolated if r["sku"]]
+    if bare:
+        inv = "، ".join(f"{r['no']} ({r['date']}، {r['code']}، {fmt(r['amount'])})" for r in bare[:15])
+        alerts.append(f"⚠ تنبيه: {len(bare)} فاتورة HansaWorld بمبيعات {fmt(sum(r['amount'] for r in bare))} ر.س بلا أصناف "
+                      f"مربوطة (لا يوجد لها تسليم Deld في ملف حركات الأصناف المصدَّر): {inv}"
+                      + (f" … و{len(bare) - 15} أخرى" if len(bare) > 15 else "") +
+                      ". معزولة بلا QNT/Price/Net Cost وخارج GP وGPM%؛ راجعها في HansaWorld (فاتورة مكررة، أو تسليم "
+                      "لم يُصدَّر بعد) ثم أعد استيراد ملف حركات الأصناف.")
+    if nocost:
+        skus = "، ".join(sorted({r['sku'] for r in nocost})[:15])
+        alerts.append(f"⚠ تنبيه: {len(nocost)} سطر بمبيعات {fmt(sum(r['amount'] for r in nocost))} ر.س لأصناف بلا تكلفة في "
+                      f"أي مصدر ({skus}): Net Cost فارغة وخارج GP وGPM%. أكمل تكلفة الصنف (ملف التكلفة) لاحتسابها.")
+    return alerts
 
 
 def import_sales_report_attributes(src, overwrite=False):

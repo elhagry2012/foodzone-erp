@@ -100,8 +100,9 @@ def test_hansaworld_invoices_rebuilt_per_item(world):
     assert (g(a, "Price"), g(a, "Net Cost"), g(a, "COGS"), g(a, "GP"), g(a, "Profit")) == (30, 20, 400, 200, 10)
     only = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003022"]   # فاتورة بلا حركات: سطر واحد بقيمتها كاملة
     assert len(only) == 1 and g(only[0], "Sales Amount") == 500 and g(only[0], "QNT") is None
-    # بلا بنود ولا تسليمات: تكلفة تقديرية بنسبة تكلفة الفترة (800 ÷ 1000) لا ربح 100%
-    assert g(only[0], "COGS") == pytest.approx(400) and g(only[0], "GP") == pytest.approx(100)
+    # بلا بنود ولا تسليمات: معزولة بلا تكلفة تقديرية (لا COGS ولا GP) وتظهر في تنبيه التقرير برقمها
+    assert g(only[0], "COGS") is None and g(only[0], "GP") is None
+    assert any("10003022" in a for a in rep.alerts) and rep.notes[0] == rep.alerts[0]
     ret = [r for r in rep.rows if g(r, "INVOICE_NO") == "10003078"]
     assert [(g(r, "SALES TYPE"), g(r, "QNT"), g(r, "Price"), g(r, "Sales Amount"), g(r, "COGS")) for r in ret] == \
         [("RETERN", -3, 30, -90, -60)]
@@ -268,4 +269,46 @@ def test_unknown_cost_is_excluded_not_profit(world):
     r = [x for x in rep.rows if x[C["INVOICE_NO"]] == "S9"][0]
     assert r[C["COGS"]] is None and r[C["GP"]] is None
     assert rep.total[C["Sales Amount"]] == pytest.approx(700) and rep.total[C["GP"]] == pytest.approx(0)
-    assert any("مستبعدة من GP" in n for n in rep.notes)
+    assert any("خارج GP" in n for n in rep.alerts) and not any("تقديرية =" in n for n in rep.notes)
+
+
+def test_same_company_two_codes_and_unequal_counts_link_real_items(world):
+    """فاتورة على كود العميل وتسليمها على كود آخر لنفس المنشأة (اسم مطابق) تُربط بأصنافها؛ وعند فواتير أكثر من التسليمات
+    يُربط المتطابق بالقيمة فقط (±15%) والفاتورة المكررة بلا تسليم تُعزل بتنبيه برقمها، لا تكلفة تقديرية."""
+    F, cust = world["F"], world["cust"]
+    with F.db() as conn:
+        conn.execute("UPDATE inventory SET cost_price=20, selling_price=30 WHERE item_code='ELH-T1'")
+        conn.execute("UPDATE inventory SET cost_price=10, selling_price=12 WHERE item_code='ELH-T2'")
+        conn.execute("INSERT INTO business_partners (partner_code, name, is_customer, is_supplier) "
+                     "VALUES ('C9001', ?, 1, 0)", (cust[1],))                     # نفس المنشأة بكود آخر
+        _hw_invoice(conn, "sales", "20000001", "2026-07-01", cust, 600)
+        _hw_move(conn, 1, "ELH-T1", "2026-07-01", "Deld", "D1", "C9001", -20, None, None)   # 20×30 = 600
+        other = ("C9002", "عميل الفواتير المتعددة")
+        conn.execute("INSERT INTO business_partners (partner_code, name, is_customer, is_supplier) VALUES (?,?,1,0)", other)
+        for no, sub in (("20000010", 1210.0), ("20000011", 300.0), ("20000012", 1210.0)):   # 12 مكررة لـ 10 بلا تسليم
+            _hw_invoice(conn, "sales", no, "2026-07-02", other, sub)
+        _hw_move(conn, 2, "ELH-T2", "2026-07-02", "Deld", "D2", "C9002", -100, None, None)  # 100×12 = 1,200
+        _hw_move(conn, 3, "ELH-T1", "2026-07-02", "Deld", "D3", "C9002", -10, None, None)   # 10×30 = 300
+    rep = F.run_report("sales_mgr", P)
+    g = lambda r, h: r[C[h]]   # noqa: E731
+    by = {}
+    for r in rep.rows:
+        by.setdefault(g(r, "INVOICE_NO"), []).append(r)
+    a = by["20000001"]
+    assert [(g(r, "CUSTOMER CODE"), g(r, "DISTRIBUTOR SKU CODE"), g(r, "QNT"), g(r, "Price"), g(r, "Net Cost"))
+            for r in a] == [(cust[0], "ELH-T1", 20, 30, 20)]
+    assert [(g(r, "DISTRIBUTOR SKU CODE"), g(r, "QNT"), g(r, "COGS")) for r in by["20000010"]] == [("ELH-T2", 100, 1000)]
+    assert [(g(r, "DISTRIBUTOR SKU CODE"), g(r, "QNT"), g(r, "COGS")) for r in by["20000011"]] == [("ELH-T1", 10, 200)]
+    dup = by["20000012"]
+    assert len(dup) == 1 and g(dup[0], "QNT") is None and g(dup[0], "COGS") is None and g(dup[0], "GP") is None
+    assert any("20000012" in x and "20000010" not in x for x in rep.alerts)
+
+
+def test_unequal_counts_refuse_far_values():
+    """عدد مختلف: لا ربط لقيمة بعيدة عن التسليم (أكثر من ±15% تقريباً) حتى لو كانت داخل حدود العدد المتساوي."""
+    from elhagry_core.engine import _match_deliveries
+    refs = {"D1": [("S", "n", "KG", 10.0)]}
+    val = lambda mv: 1000.0   # noqa: E731
+    assert _match_deliveries([("A", 1400.0), ("B", 1600.0)], refs, val) == {}
+    assert _match_deliveries([("A", 1400.0)], refs, val) == {"A": refs["D1"]}          # عدد متساوٍ: تسامح واسع كما كان
+    assert _match_deliveries([("A", 1100.0), ("B", 1100.0)], refs, val) == {"A": refs["D1"]}   # تساوي القيم: الأسبق

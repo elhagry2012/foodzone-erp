@@ -76,3 +76,50 @@ def test_zakat_rate_follows_period_days_over_354(erp):
     assert I.zakat_effective_rate("2026-01-01", "2026-06-30") == pytest.approx(0.025 * 181 / 354)
     z = I.zakat_provision("2026-01-01", "2026-12-31")
     assert z["estimate"] == round(max(z["base"], 0.0) * z["rate"], 2)
+
+
+def test_report_excel_and_pdf_open_directly_and_offer_save_as(erp, tmp_path, monkeypatch):
+    """«📂 فتح» يبني الملف ويحفظ نسخة في exports ويفتحها مباشرة (لا تنزيل يدوي)، ثم «💾 حفظ باسم» للحفظ في أي مكان."""
+    pytest.importorskip("streamlit")
+    import time
+    from streamlit.testing.v1 import AppTest
+    if not hasattr(os, "startfile"):
+        pytest.skip("الفتح المباشر لويندوز فقط")
+    monkeypatch.setattr(erp.engine, "DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ELHAGRY_OPEN_LOCAL", "1")   # AppTest لا يمثّل متصفح localhost (عنوان IP وهمي)
+    user = erp.authenticate(erp.main_admin_user(), os.environ["ELHAGRY_ADMIN_PASSWORD"])
+    at = AppTest.from_file(APP, default_timeout=120)
+    at.session_state["user"] = user
+    at.session_state["last_seen"] = time.time()
+    at.session_state["nav"] = "reports"
+    at.run()
+    assert not at.exception
+    opens = [b for b in at.button if (b.key or "").startswith("prep_rx_") or (b.key or "").startswith("prep_rp_")]
+    assert {b.label for b in opens} == {"📂 فتح Excel", "📂 فتح PDF"}
+    next(b for b in opens if b.label == "📂 فتح Excel").click().run()
+    assert not at.exception and not at.error
+    files = os.listdir(tmp_path / "exports")
+    assert len(files) == 1 and files[0].startswith("report_") and files[0].endswith(".xlsx")
+    assert (tmp_path / "exports" / files[0]).read_bytes()[:2] == b"PK"          # ملف Excel صالح
+    saves = [b for b in at.get("download_button") if "حفظ Excel" in b.proto.label]
+    assert saves
+
+
+def test_open_locally_sanitizes_name_and_cleans_old_exports(erp, tmp_path, monkeypatch):
+    import ast
+    import re as _re
+    import time as _time
+    src = open(APP, encoding="utf-8").read()
+    tree = ast.parse(src)
+    keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("export_dir", "open_locally")
+            or isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "EXPORT_KEEP_DAYS" for t in n.targets)]
+    ns = {"os": os, "re": _re, "time": _time, "F": erp}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "x", "exec"), ns)
+    monkeypatch.setattr(erp.engine, "DATA_DIR", str(tmp_path))
+    old = tmp_path / "exports"
+    old.mkdir()
+    (old / "stale.pdf").write_bytes(b"x")
+    os.utime(old / "stale.pdf", (_time.time() - 8 * 86400,) * 2)
+    path = ns["open_locally"](b"%PDF-1.4", r'..\..\evil:/name?.pdf')
+    assert os.path.dirname(path) == str(old) and path.endswith(".pdf")
+    assert not (old / "stale.pdf").exists()

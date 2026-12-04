@@ -12,6 +12,7 @@ os.environ["ELHAGRY_DB"] = os.path.join(_TMP, "boot.db")
 os.environ["ELHAGRY_DATA_DIR"] = _TMP
 # بيانات دخول الاختبار من البيئة (لا توجد بيانات ثابتة في الكود)، و .env الحقيقي لا يُحمَّل في الاختبارات
 os.environ["ELHAGRY_NO_DOTENV"] = "1"
+os.environ["ELHAGRY_NO_AUTO_OPEN"] = "1"   # «فتح مباشر» يحفظ الملف فقط ولا يشغّل Excel أثناء الاختبارات
 os.environ["ELHAGRY_ADMIN_USER"] = "test.admin"
 os.environ["ELHAGRY_ADMIN_PASSWORD"] = TEST_ADMIN_PASSWORD = "Test-Admin-2026"
 os.environ["ELHAGRY_RESET_PASSWORD"] = "2026"
