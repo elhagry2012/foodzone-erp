@@ -2601,7 +2601,7 @@ def page_import():
         '<span class="fz-chip">الموردون: S0001</span><span class="fz-chip">الكود القديم يُحفظ كمرجع</span></div>',
         unsafe_allow_html=True)
     kinds = ["items", "customers", "suppliers", "cash"]
-    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية", "📋 مرجع Sales Report", "📑 مرجع P&L (مقارنة فقط)"]
+    tabs = st.tabs(["🔁 رفع ملفات HansaWorld الثمانية", "📋 مرجع Sales Report", "📑 مرجع P&L — قائمة الدخل للمقارنة والفروقات فقط (SAR)"]
                    + [f"{IMPORT_ICONS[k]} {F.IMPORT_KINDS[k]['title']}" for k in kinds])
     with tabs[0]:
         hansa_import_tab()

@@ -608,7 +608,7 @@ def rep_pl_compare(p):
         return compare_report((p or {}).get("ref_id"))
     except UserError as e:
         return Report("مقارنة قائمة الدخل مع مرجع HansaWorld (P&L)", [("البند", "t"), ("القيمة", "m")], [], None,
-                      [str(e), "استورده من: مركز استيراد البيانات ← «📑 مرجع P&L (مقارنة فقط)»."], CURRENCY)
+                      [str(e), "استورده من: مركز استيراد البيانات ← «📑 مرجع P&L — قائمة الدخل للمقارنة والفروقات فقط (SAR)»."], CURRENCY)
 
 
 def _register_report():
