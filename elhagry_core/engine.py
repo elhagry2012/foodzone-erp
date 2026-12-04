@@ -108,8 +108,15 @@ _ROOT_ENV_KEYS = load_env_file(os.path.join(APP_DIR, ".env"))
 CLIENT = (os.environ.get("ELHAGRY_CLIENT") or "").strip()
 DATA_DIR = os.environ.get("ELHAGRY_DATA_DIR") or (client_data_dir(CLIENT) if CLIENT else APP_DIR)
 if CLIENT and not os.environ.get("ELHAGRY_DATA_DIR") and not os.path.isdir(DATA_DIR):
-    raise RuntimeError(f"مجلد الشركة العميلة غير موجود: {DATA_DIR} — "
-                       f"تحقق من ELHAGRY_CLIENT={CLIENT!r} في .env، أو أنشئ المجلد و.env الخاص بها من .env.example.")
+    # حاوية جديدة (Streamlit Cloud): المجلد غير موجود لأن بيانات العملاء لا تُرفع لـ GitHub. يُنشأ فارغاً فقط عندما تكون
+    # البيانات الدائمة على Turso، أو بطلب صريح ELHAGRY_INIT_CLIENT=1. غير ذلك يبقى الإيقاف (خطأ كتابة في اسم الشركة
+    # لا يُنشئ شركة جديدة فارغة بالخطأ). لا يُمس أي ملف موجود.
+    if (os.environ.get("ELHAGRY_TURSO_URL") or "").strip() or os.environ.get("ELHAGRY_INIT_CLIENT") == "1":
+        os.makedirs(DATA_DIR, exist_ok=True)
+    else:
+        raise RuntimeError(f"مجلد الشركة العميلة غير موجود: {DATA_DIR} — "
+                           f"تحقق من ELHAGRY_CLIENT={CLIENT!r} في .env، أو أنشئ المجلد و.env الخاص بها من .env.example، "
+                           f"أو اضبط ELHAGRY_TURSO_URL (Turso) أو ELHAGRY_INIT_CLIENT=1 لإنشائه تلقائياً.")
 if os.path.abspath(DATA_DIR) != os.path.abspath(APP_DIR):   # إعدادات الشركة الحساسة: <مجلد بياناتها>/.env
     # .env الشركة له الأولوية على .env مجلد البرنامج (الذي يختار الشركة فقط)؛ متغيرات البيئة الفعلية تبقى الأعلى
     load_env_file(os.path.join(DATA_DIR, ".env"), override=_ROOT_ENV_KEYS - {"ELHAGRY_CLIENT", "ELHAGRY_DATA_DIR"})
