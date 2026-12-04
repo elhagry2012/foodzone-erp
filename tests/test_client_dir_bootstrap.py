@@ -41,7 +41,8 @@ def test_missing_client_dir_is_created_with_turso_or_explicit_init(app_copy, env
     assert r.returncode == 0, r.stderr
     data_dir, db_file = r.stdout.split()
     assert os.path.isdir(data_dir) and data_dir.endswith(os.path.join("clients", CLIENT))
-    assert db_file == os.path.join(data_dir, "accounting.db") and os.listdir(data_dir) == []   # مجلد فارغ: لا بيانات
+    replica = "accounting.turso.db" if "ELHAGRY_TURSO_URL" in env else "accounting.db"   # نسخة Turso ملف مستقل
+    assert db_file == os.path.join(data_dir, replica) and os.listdir(data_dir) == []   # مجلد فارغ: لا بيانات
 
 
 def test_existing_client_dir_is_left_untouched(app_copy):

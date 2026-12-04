@@ -4955,7 +4955,12 @@ def sidebar_brand():
 
 
 def main():
-    boot()
+    try:
+        boot()
+    except F.TursoConnectError as e:   # السبب واضح على الشاشة (Cloud يخفي تفاصيل الأخطاء)، والرسالة بلا الرمز السري
+        st.error(f"تعذّر فتح قاعدة البيانات على Turso: {e}")
+        st.caption("راجع ELHAGRY_TURSO_URL و ELHAGRY_TURSO_TOKEN في Secrets ثم أعد تشغيل التطبيق (Reboot).")
+        st.stop()
     daily_backup(date.today().isoformat())
     apply_theme()
     if not check_session():

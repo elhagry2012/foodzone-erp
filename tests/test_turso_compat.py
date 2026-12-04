@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """توافق Turso (libSQL): المشغلات لا تستدعي أي دالة مسجلة من بايثون، وسجل التدقيق والمنشئ يُختمان من بايثون قبل الحفظ،
 فتعمل نفس القاعدة على sqlite3 محلياً وعلى libsql (مكتبة Turso) دون فرق. اختبارات libsql تُتخطى لو المكتبة غير مثبتة."""
+import os
 import sqlite3
 
 import pytest
@@ -128,3 +129,74 @@ def test_turso_settings_from_env(monkeypatch):
     monkeypatch.setenv("ELHAGRY_TURSO_SYNC_SECONDS", "bad")
     assert E.turso_settings() == ("libsql://x-y.turso.io", "t", E.TURSO_SYNC_SECONDS_DEFAULT)
     assert E.using_turso() and E.db_driver() == "libsql" and E.enable_wal() == "libsql"
+
+
+class _FakeLibsql:
+    """بديل libsql.connect: يسجل المعاملات ويرمي ValueError كما تفعل المكتبة عند فشل المزامنة الأولى."""
+
+    def __init__(self, error=None):
+        self.error, self.calls = error, []
+
+    def connect(self, path, **kw):
+        self.calls.append((path, kw))
+        if self.error:
+            raise ValueError(self.error)
+        return object()
+
+
+def test_turso_values_are_cleaned(monkeypatch):
+    from elhagry_core import engine as E
+    monkeypatch.setenv("ELHAGRY_TURSO_URL", '  "my-db-org.turso.io/"\n')
+    monkeypatch.setenv("ELHAGRY_TURSO_TOKEN", " 'Bearer abc.def' ")
+    monkeypatch.setenv("ELHAGRY_TURSO_SYNC_SECONDS", "  ")
+    assert E.turso_settings() == ("libsql://my-db-org.turso.io", "abc.def", E.TURSO_SYNC_SECONDS_DEFAULT)
+    monkeypatch.setenv("ELHAGRY_TURSO_SYNC_SECONDS", "-5")
+    assert E.turso_settings()[2] == 0.0
+
+
+def test_replica_open_creates_parent_and_passes_clean_values(tmp_path):
+    from elhagry_core import engine as E
+    fake = _FakeLibsql()
+    path = str(tmp_path / "new" / "dir" / "accounting.turso.db")
+    E._open_turso_replica(fake, path, "libsql://db-org.turso.io", "tok")
+    assert os.path.isdir(os.path.dirname(path))
+    assert fake.calls == [(path, {"sync_url": "libsql://db-org.turso.io", "auth_token": "tok"})]
+
+
+@pytest.mark.parametrize("err, hint", [
+    ("sync error: failed to pull db export: status=401 Unauthorized SECRET-TOKEN", "ELHAGRY_TURSO_TOKEN"),
+    ("sync error: failed to pull db export: status=404 Not Found, error=Host not found", "ELHAGRY_TURSO_URL"),
+    ("connection reset", "الشبكة"),
+])
+def test_connect_errors_are_explained_without_the_token(tmp_path, monkeypatch, err, hint):
+    from elhagry_core import engine as E
+    monkeypatch.setattr(E.time, "sleep", lambda s: None)
+    fake = _FakeLibsql(err)
+    with pytest.raises(E.TursoConnectError) as ei:
+        E._open_turso_replica(fake, str(tmp_path / "r.db"), "libsql://db-org.turso.io", "SECRET-TOKEN")
+    assert hint in str(ei.value) and "SECRET-TOKEN" not in str(ei.value) and len(fake.calls) == 2
+
+
+@pytest.mark.parametrize("url, token, hint", [("libsql://db-org.turso.io", "", "ELHAGRY_TURSO_TOKEN"),
+                                              ("libsql://bad host", "t", "ELHAGRY_TURSO_URL")])
+def test_bad_settings_stop_before_calling_libsql(tmp_path, url, token, hint):
+    from elhagry_core import engine as E
+    fake = _FakeLibsql()
+    with pytest.raises(E.TursoConnectError, match=hint):
+        E._open_turso_replica(fake, str(tmp_path / "r.db"), url, token)
+    assert fake.calls == []
+
+
+def test_plain_local_file_is_set_aside_never_deleted(tmp_path):
+    from elhagry_core import engine as E
+    path = tmp_path / "accounting.turso.db"
+    path.write_bytes(b"plain sqlite")
+    fake = _FakeLibsql()
+    E._open_turso_replica(fake, str(path), "libsql://db-org.turso.io", "t")
+    kept = [p for p in os.listdir(tmp_path) if p.startswith("accounting.turso.db.not-replica-")]
+    assert not path.exists() and len(kept) == 1 and (tmp_path / kept[0]).read_bytes() == b"plain sqlite"
+    path.write_bytes(b"replica")
+    (tmp_path / "accounting.turso.db-info").write_text("{}")
+    E._open_turso_replica(fake, str(path), "libsql://db-org.turso.io", "t")         # نسخة حقيقية: تبقى
+    E._open_turso_replica(fake, str(tmp_path / "x.db"), "libsql://db-org.turso.io", "t", first=False)
+    assert path.read_bytes() == b"replica"

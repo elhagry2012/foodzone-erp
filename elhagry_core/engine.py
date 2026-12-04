@@ -120,7 +120,9 @@ if CLIENT and not os.environ.get("ELHAGRY_DATA_DIR") and not os.path.isdir(DATA_
 if os.path.abspath(DATA_DIR) != os.path.abspath(APP_DIR):   # إعدادات الشركة الحساسة: <مجلد بياناتها>/.env
     # .env الشركة له الأولوية على .env مجلد البرنامج (الذي يختار الشركة فقط)؛ متغيرات البيئة الفعلية تبقى الأعلى
     load_env_file(os.path.join(DATA_DIR, ".env"), override=_ROOT_ENV_KEYS - {"ELHAGRY_CLIENT", "ELHAGRY_DATA_DIR"})
-DB_FILE = os.environ.get("ELHAGRY_DB") or os.path.join(DATA_DIR, 'accounting.db')
+# مع Turso: النسخة طبق الأصل المحلية ملف مستقل (accounting.turso.db) لا يمس قاعدة الشركة المحلية accounting.db أبداً
+DB_FILE = os.environ.get("ELHAGRY_DB") or os.path.join(
+    DATA_DIR, 'accounting.turso.db' if (os.environ.get("ELHAGRY_TURSO_URL") or "").strip() else 'accounting.db')
 EXCEL_PATH = os.path.join(APP_DIR, 'charts of account.xlsx')
 BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
 LOG_DIR = os.path.join(DATA_DIR, 'logs')   # داخل مجلد الشركة (clients/ في .gitignore): لا يُرفع لـ GitHub
@@ -375,15 +377,77 @@ TURSO_SYNC_SECONDS_DEFAULT = 30
 _SYNC_STATE = {"at": 0.0}
 
 
+def _clean_secret(v):
+    """قيمة من Secrets/البيئة: بلا مسافات أو أسطر أو علامات تنصيص ملصقة بالخطأ."""
+    v = (v or "").strip()
+    while len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1].strip()
+    return v
+
+
 def turso_settings():
-    """(الرابط، الرمز، فترة المزامنة بالثواني) من متغيرات البيئة/Secrets وقت الاستدعاء."""
-    url = (os.environ.get("ELHAGRY_TURSO_URL") or "").strip()
-    token = (os.environ.get("ELHAGRY_TURSO_TOKEN") or "").strip()
+    """(الرابط، الرمز، فترة المزامنة بالثواني) من متغيرات البيئة/Secrets وقت الاستدعاء، منظّفة:
+    الرابط بلا مسافات/تنصيص وبمخطط libsql:// لو كُتب بدونه، والرمز بلا «Bearer »، والفترة الفارغة/الخاطئة = الافتراضي."""
+    url = _clean_secret(os.environ.get("ELHAGRY_TURSO_URL")).rstrip("/")
+    if url and "://" not in url:
+        url = "libsql://" + url
+    token = _clean_secret(os.environ.get("ELHAGRY_TURSO_TOKEN"))
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
     try:
-        every = float(os.environ.get("ELHAGRY_TURSO_SYNC_SECONDS") or TURSO_SYNC_SECONDS_DEFAULT)
+        every = float(_clean_secret(os.environ.get("ELHAGRY_TURSO_SYNC_SECONDS")) or TURSO_SYNC_SECONDS_DEFAULT)
     except ValueError:
         every = TURSO_SYNC_SECONDS_DEFAULT
-    return url, token, every
+    return url, token, max(0.0, every)
+
+
+class TursoConnectError(RuntimeError):
+    """تعذّر فتح قاعدة Turso: رسالة واضحة بالسبب المرجّح (بلا الرمز السري)."""
+
+
+def _turso_hint(msg):
+    m = msg.lower()
+    if "401" in m or "403" in m or "unauthorized" in m or "forbidden" in m or "token" in m:
+        return "رمز الدخول ELHAGRY_TURSO_TOKEN غير صحيح أو منتهي أو لا يخص هذه القاعدة (أنشئ رمزاً جديداً من Turso)."
+    if "404" in m or "not found" in m or "dns" in m or "resolve" in m:
+        return "رابط القاعدة ELHAGRY_TURSO_URL غير صحيح أو القاعدة غير موجودة (انسخه من: turso db show <name> --url)."
+    if "metadata" in m or "local state" in m or "replica" in m:
+        return "ملف النسخة المحلية لا يطابق القاعدة البعيدة."
+    return "تعذّر الاتصال بـ Turso (الشبكة أو الخدمة)."
+
+
+def _set_aside(path, why):
+    """ينقل ملف قاعدة محلياً (وملحقاته) جانباً باسم مؤرخ بدل حذفه. يرجع المسار الجديد."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = f"{path}.{why}-{stamp}"
+    for ext in ("", "-wal", "-shm", "-info"):
+        if os.path.exists(path + ext):
+            os.replace(path + ext, dst + ext)
+    return dst
+
+
+def _open_turso_replica(libsql, path, url, token, first=True):
+    """يفتح النسخة طبق الأصل (المزامنة الأولى تحدث داخل connect). ملف محلي ليس نسخة Turso (بلا ملف -info) يُنقل جانباً
+    أولاً ولا يُحذف؛ أي خطأ يصل برسالة تشرح السبب دون كشف الرمز."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    if first and os.path.exists(path) and not os.path.exists(path + "-info"):   # أول فتح في هذا التشغيل فقط
+        _set_aside(path, "not-replica")
+    if not token:
+        raise TursoConnectError("ELHAGRY_TURSO_URL مضبوط لكن ELHAGRY_TURSO_TOKEN فارغ في Secrets.")
+    if not re.fullmatch(r"(libsql|https?|wss?)://[A-Za-z0-9.\-]+(:\d+)?(/[^\s]*)?", url):
+        raise TursoConnectError("صيغة ELHAGRY_TURSO_URL غير صحيحة؛ المتوقع مثل libsql://<db>-<org>.turso.io")
+    last = None
+    for attempt in range(2):   # محاولة ثانية لعطل شبكة عابر
+        try:
+            return libsql.connect(path, sync_url=url, auth_token=token)
+        except ValueError as e:
+            last = str(e).replace(token, "***")
+            if attempt == 0 and os.path.exists(path) and ("metadata" in last.lower() or "local state" in last.lower()):
+                _set_aside(path, "stale-replica")   # نسخة محلية قديمة لا تطابق: تُنقل جانباً ويُعاد السحب من Turso
+            elif attempt == 0:
+                time.sleep(1.5)
+    raise TursoConnectError(f"{_turso_hint(last)} [libsql: {last[:300]}]")
 
 
 def using_turso():
@@ -489,7 +553,11 @@ def _connect(path=None, timeout=None):
     url, token, every = turso_settings()
     if not url:
         return _LibsqlConnection(libsql.connect(path), False)
-    raw = libsql.connect(path, sync_url=url, auth_token=token)
+    opened = _SYNC_STATE.setdefault("opened", set())
+    raw = _open_turso_replica(libsql, path, url, token, first=path not in opened)   # المزامنة الأولى داخل الفتح
+    if path not in opened:
+        opened.add(path)
+        _SYNC_STATE["at"] = time.time()
     conn = _LibsqlConnection(raw, True)
     if time.time() - _SYNC_STATE["at"] >= every:   # سحب آخر تحديثات Turso (ليس مع كل اتصال: تقليل زمن الشبكة)
         conn.sync()
