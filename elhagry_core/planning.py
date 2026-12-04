@@ -8,6 +8,7 @@
 2) الموازنة التقديرية مقابل الفعلي: موازنة شهرية لصافي المبيعات، والمصروفات التشغيلية، وأي حساب إيراد/مصروف بالدليل.
 3) عمولات المناديب: نسبة العمولة من سجل المناديب × أساس الاحتساب (صافي المبيعات أو التحصيلات) حسب فترة الإسناد الفعلية.
 """
+import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
@@ -232,12 +233,18 @@ def open_invoices_due(as_of=None):
     out = []
     with db() as conn:
         terms = {c: d for c, d in conn.execute("SELECT partner_code, credit_days FROM business_partners")}
+        # الخصومات اللاحقة لكل الفواتير باستعلام واحد (بدل استعلام لكل فاتورة) — نفس invoice_discount_total
+        try:
+            discs = {(k, i): s or 0.0 for k, i, s in conn.execute(
+                "SELECT kind, invoice_id, SUM(total_amount) FROM post_discounts GROUP BY kind, invoice_id")}
+        except sqlite3.OperationalError:  # قاعدة قديمة قبل إنشاء الجدول
+            discs = {}
         for kind, sql in (("c", "SELECT invoice_id, COALESCE(invoice_no, invoice_id), invoice_date, customer_code, customer_name, "
                                 "total_amount, paid_amount FROM sales_invoices"),
                           ("s", "SELECT purchase_id, COALESCE(invoice_no, purchase_id), purchase_date, supplier_code, supplier_name, "
                                 "total_amount, paid_amount FROM purchase_invoices")):
             for iid, no, d, code, name, total, paid in conn.execute(sql).fetchall():
-                disc = E.invoice_discount_total(conn, "sales" if kind == "c" else "purchase", iid)
+                disc = discs.get(("sales" if kind == "c" else "purchase", iid), 0.0)
                 rem = round((total or 0) - (paid or 0) - (disc or 0), 2)
                 if rem <= 0.005:
                     continue

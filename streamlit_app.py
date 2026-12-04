@@ -53,11 +53,17 @@ ON_STREAMLIT_CLOUD = os.path.isdir("/mount/src") or bool(os.environ.get("STREAML
 @st.cache_resource(show_spinner="جاري تجهيز قاعدة البيانات...")
 def boot():
     F.init_db()
+    return True
+
+
+@st.cache_resource(show_spinner=False)
+def daily_backup(day):
+    """النسخة الاحتياطية اليومية مرة لكل يوم (لا لكل تشغيل للخادم فقط): الخادم قد يبقى يعمل عدة أيام."""
     try:
         F.auto_backup_daily()
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
-    return True
+    return day
 
 
 @st.cache_resource
@@ -631,19 +637,18 @@ def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset
     """نفس بيانات الجدول كبطاقات (تظهر على الموبايل فقط بدلاً من الجدول العريض): لا تمرير أفقي ولا قص للنص."""
     cols = list(df.columns)
     title_col = next((c for c in cols if any(h in str(c) for h in NAME_HINTS)), cols[0])
+    # خصائص كل عمود تُحسب مرة واحدة (لا لكل خلية): نوع الرقم، الإبراز، والعنوان المهرَّب
+    meta = [(c, "n" if _is_num_col(df, c, numeric) else "", " hl" if c in highlight else "", html.escape(str(c)))
+            for c in cols if c != title_col]
     out = ['<div class="fz-cards">']
     for _, row in df.head(CARD_ROWS_MAX).iterrows():
         title = html.escape(_cell_text(row[title_col], title_col, money_cols, qty_cols, pct_cols))
         items = []
-        for c in cols:
-            if c == title_col:
-                continue
+        for c, cls, hl, k in meta:
             v = _cell_text(row[c], c, money_cols, qty_cols, pct_cols)
             if v == "":
                 continue
-            cls = "n" if _is_num_col(df, c, numeric) else ""
-            hl = " hl" if c in highlight else ""
-            items.append(f'<div class="fz-kv{hl}"><span class="k">{html.escape(str(c))}</span>'
+            items.append(f'<div class="fz-kv{hl}"><span class="k">{k}</span>'
                          f'<span class="v {cls}">{html.escape(v)}</span></div>')
         out.append(f'<div class="fz-card-row"><div class="t">{title or "—"}</div>{"".join(items)}</div>')
     if len(df) > CARD_ROWS_MAX:
@@ -858,8 +863,19 @@ def date_range(key, default_days=None, start=None):
 # ============================================================
 # تسجيل الدخول والجلسة
 # ============================================================
+LOGIN_CSS = """<style>
+/* شاشة الدخول فقط: مسافة علوية تُظهر العنوان كاملاً أسفل شريط Streamlit العلوي */
+.block-container { padding-top:4.75rem !important; }
+.fz-login-title { padding-top:.35rem; line-height:1.35; }
+/* إخفاء تلميح «Press Enter to submit form» داخل الخانات أثناء الكتابة */
+[data-testid="InputInstructions"] { display:none !important; }
+@media (max-width: 640px) { .block-container { padding-top:4.25rem !important; } }
+</style>"""
+
+
 def login_page():
     show_flash()
+    st.markdown(LOGIN_CSS, unsafe_allow_html=True)
     right, left = st.columns([5, 6], gap="large")
     with right:
         uri = logo_data_uri(420)
@@ -871,8 +887,10 @@ def login_page():
         st.markdown(f'<div class="fz-login-title">تسجيل الدخول</div>'
                     f'<div class="fz-login-sub">أهلاً بك في {F.BRAND_AR}</div>', unsafe_allow_html=True)
         with st.form("login", clear_on_submit=False):
-            username = st.text_input("اسم المستخدم", autocomplete="username")
-            password = st.text_input("كلمة المرور", type="password", autocomplete="current-password")
+            # بلا اقتراحات تلقائية من المتصفح: «off» لاسم المستخدم، و«one-time-code» لكلمة المرور حتى لا يعرض
+            # مدير كلمات المرور القوائم المحفوظة أو يقترح كلمة جديدة (القيمة المكتوبة تُرسل كما هي).
+            username = st.text_input("اسم المستخدم", autocomplete="off")
+            password = st.text_input("كلمة المرور", type="password", autocomplete="one-time-code")
             ok = st.form_submit_button("دخول", width="stretch", type="primary")
         with st.expander("🔑 نسيت كلمة المرور؟"):
             st.caption("يُرسل طلب لمدير النظام للمراجعة. كلمة المرور الحالية لا تتغير إلا بعد موافقته.")
@@ -3004,8 +3022,9 @@ def page_ledger():
     m[3].metric("حالة الدفتر", "متوازن ✓" if stt["balanced"] else "غير متوازن ⚠")
     if stt["pending"]:
         st.info(f"{stt['pending']} مستند بانتظار الترحيل (يُرحَّل تلقائياً).")
-    if stt["last_error"]:
-        st.error(f"آخر خطأ ترحيل: {stt['last_error']}")
+    if stt["last_error"]:   # التفاصيل التقنية (قد تتضمن أسماء جداول/أعمدة) لمدير النظام فقط
+        st.error(f"آخر خطأ ترحيل: {stt['last_error']}" if U()["is_admin"] else
+                 "تعذّر ترحيل بعض المستندات للدفتر العام (يُعاد المحاولة تلقائياً). أبلغ مدير النظام.")
     if abs(stt["suspense_balance"]) > 0.005:
         st.warning(f"رصيد في الحساب المعلق {stt['suspense_code']}: {money(stt['suspense_balance'])} — سندات على خزينة/حساب "
                    "غير معرّف بالدليل. عرّف الحساب ثم أعد الترحيل.")
@@ -4740,6 +4759,7 @@ def sidebar_brand():
 
 def main():
     boot()
+    daily_backup(date.today().isoformat())
     if not check_session():
         login_page()
         return

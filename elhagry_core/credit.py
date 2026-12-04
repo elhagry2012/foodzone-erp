@@ -103,6 +103,30 @@ def _balance(conn, code):
     return (od - oc) + sales + ret_p + pay + disc_p - purch - ret_s - rec - disc_s
 
 
+def _all_balances(conn):
+    """أرصدة كل الأطراف دفعة واحدة (نفس معادلة _balance وترتيبها) لتقرير حدود الائتمان: 9 استعلامات بدل 8 لكل عميل."""
+    def grouped(sql, *a):
+        return {code: v or 0.0 for code, v in conn.execute(sql, a)}
+    sales = grouped("SELECT customer_code, SUM(total_amount) FROM sales_invoices GROUP BY customer_code")
+    purch = grouped("SELECT supplier_code, SUM(total_amount) FROM purchase_invoices GROUP BY supplier_code")
+    ret_s = grouped("SELECT party_code, SUM(total_amount) FROM returns_invoices WHERE return_type=? GROUP BY party_code",
+                    SALES_RETURN)
+    ret_p = grouped("SELECT party_code, SUM(total_amount) FROM returns_invoices WHERE return_type=? GROUP BY party_code",
+                    PURCHASE_RETURN)
+    rec = grouped("SELECT party_code, SUM(amount) FROM cash_transactions WHERE category=? AND trans_type='قبض' "
+                  "GROUP BY party_code", CAT_PARTNER)
+    pay = grouped("SELECT party_code, SUM(amount) FROM cash_transactions WHERE category=? AND trans_type='صرف' "
+                  "GROUP BY party_code", CAT_PARTNER)
+    disc_s = grouped("SELECT party_code, SUM(total_amount) FROM post_discounts WHERE kind='sales' GROUP BY party_code")
+    disc_p = grouped("SELECT party_code, SUM(total_amount) FROM post_discounts WHERE kind='purchase' GROUP BY party_code")
+    out = {}
+    for code, od, oc in conn.execute("SELECT partner_code, COALESCE(opening_debit,0), COALESCE(opening_credit,0) "
+                                     "FROM business_partners"):
+        g = lambda d: d.get(code, 0.0)  # noqa: E731
+        out[code] = ((od - oc) + g(sales) + g(ret_p) + g(pay) + g(disc_p) - g(purch) - g(ret_s) - g(rec) - g(disc_s))
+    return out
+
+
 def _unbilled(conn, code):
     v = conn.execute("SELECT COALESCE(SUM(l.quantity*l.unit_price - COALESCE(l.discount_amount,0)),0) FROM sales_delivery_lines l "
                      "JOIN sales_deliveries d ON d.delivery_id=l.delivery_id WHERE d.customer_code=? AND d.invoice_id IS NULL",
@@ -119,9 +143,10 @@ def _open_orders(conn, code, exclude_order=None):
     return round(v * (1 + VAT_RATE), 2)
 
 
-def credit_status_conn(conn, code, amount=0.0, stage="order", exclude_order=None):
+def credit_status_conn(conn, code, amount=0.0, stage="order", exclude_order=None, balances=None):
+    """balances: أرصدة محسوبة مسبقاً من _all_balances (للتقارير على كل العملاء)، وإلا يُحسب رصيد العميل وحده."""
     limit, days, policy, _ = partner_credit_terms(conn, code)
-    bal = round(_balance(conn, code), 2)
+    bal = round(balances[code] if balances is not None and code in balances else _balance(conn, code), 2)
     unb = _unbilled(conn, code)
     opn = _open_orders(conn, code, exclude_order) if stage == "order" else 0.0
     exposure = round(max(bal, 0.0) + unb + opn, 2)
@@ -158,8 +183,9 @@ def rep_credit_limits(p):
     with db() as conn:
         codes = [r[0] for r in conn.execute("SELECT partner_code FROM business_partners WHERE is_customer=1 ORDER BY name")]
         rows = []
+        balances = _all_balances(conn)
         for code in codes:
-            st = credit_status_conn(conn, code, 0.0, "order")
+            st = credit_status_conn(conn, code, 0.0, "order", balances=balances)
             if st["limit"] <= 0.005 and abs(st["balance"]) < 0.005 and st["unbilled"] < 0.005 and st["open_orders"] < 0.005:
                 continue
             state = ("بدون حد" if st["limit"] <= 0.005 else "متجاوز ⛔" if st["exceeded"] or st["after"] > st["limit"]

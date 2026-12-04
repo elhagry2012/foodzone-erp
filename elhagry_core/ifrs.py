@@ -536,7 +536,14 @@ def statement_report(fs, key):
 # ============================================================
 # مخصص الزكاة وضريبة الدخل (IAS 12) + تسجيل القوائم كمجموعة تقارير مستقلة
 # ============================================================
-ZAKAT_RATE = 0.025   # 2.5% من الوعاء الزكوي (السنة الهجرية؛ للسنة الميلادية تُعدَّل بنسبة 365/354 وفق لائحة الهيئة)
+ZAKAT_RATE = 0.025   # 2.5% من الوعاء الزكوي لسنة هجرية (354 يوماً)
+ZAKAT_HIJRI_DAYS = 354   # لائحة هيئة الزكاة: النسبة × (أيام الفترة ÷ 354) — السنة الميلادية الكاملة = 2.5777%
+
+
+def zakat_effective_rate(d_from, d_to):
+    """النسبة الفعلية للفترة: 2.5% × عدد أيامها ÷ 354 (سنة ميلادية كاملة 365 يوماً ≈ 2.5777%، والفترة الجزئية بنسبتها)."""
+    days = (_parse(d_to) - _parse(d_from)).days + 1
+    return ZAKAT_RATE * max(days, 0) / ZAKAT_HIJRI_DAYS
 
 
 def zakat_provision(d_from, d_to):
@@ -563,10 +570,11 @@ def zakat_provision(d_from, d_to):
     ncl = pos.get("borrowings", "employee_benefits")
     nca = pos.get("ppe", "acc_dep", "other_nc_assets")
     base = round(equity + ncl - nca, 2)
-    est = round(max(base, 0.0) * ZAKAT_RATE, 2)
+    rate = zakat_effective_rate(a.isoformat(), b.isoformat())
+    est = round(max(base, 0.0) * rate, 2)
     return dict(opening=round(opening, 2), charge=round(charge, 2), paid=round(paid, 2),
                 closing=round(opening + charge - paid, 2), expense=round(expense, 2), accounts=sorted(accounts),
-                equity=round(equity, 2), ncl=round(ncl, 2), nca=round(nca, 2), base=base, estimate=est,
+                equity=round(equity, 2), ncl=round(ncl, 2), nca=round(nca, 2), base=base, estimate=est, rate=rate,
                 gap=round(est - (opening + charge - paid), 2))
 
 
@@ -584,13 +592,15 @@ def rep_zakat(p):
             ("    (+) المطلوبات غير المتداولة (قروض ونهاية خدمة)", z["ncl"]),
             ("    (−) صافي الأصول غير المتداولة (ممتلكات ومعدات وأخرى)", -z["nca"]),
             ("الوعاء الزكوي التقديري", z["base"]),
-            (f"الزكاة التقديرية بنسبة {ZAKAT_RATE:.1%}", z["estimate"]),
+            (f"الزكاة التقديرية بنسبة {z['rate']:.4%} (2.5% × أيام الفترة ÷ 354)", z["estimate"]),
             ("الفرق: التقديري − رصيد المخصص (قيد استكمال مقترح إن كان موجباً)", z["gap"])]
     rows += [("▸ حسابات الزكاة وضريبة الدخل في الدليل", None)]
     rows += [(f"    {c} - {n} ({t}): أول {o:,.2f} | مدين {dr:,.2f} | دائن {cr:,.2f}", bal)
              for c, n, t, o, dr, cr, bal in z["accounts"]]
     notes = ["المعيار IAS 12 (ضرائب الدخل)، وتُعرض الزكاة بالطريقة نفسها وفق إرشادات SOCPA ولائحة هيئة الزكاة والضريبة "
              "والجمارك (ZATCA): يُحمَّل المخصص بعد «صافي الربح قبل الزكاة وضريبة الدخل».",
+             "النسبة وفق اللائحة: 2.5% للسنة الهجرية (354 يوماً)؛ للسنة الميلادية الكاملة 2.5% × 365 ÷ 354 ≈ 2.5777%، "
+             "وللفترة الجزئية أو الأطول من سنة بنسبة عدد أيامها (استحقاق مرحلي).",
              "الوعاء الزكوي هنا تقدير إرشادي مبسط من القوائم المالية؛ الإقرار الرسمي يحتسب الوعاء وفق اللائحة "
              "(إضافات وحسميات وتعديلات صافي الربح) ويعتمده المحاسب القانوني.",
              "لتسجيل المخصص: قيد يومية من ح/ مصاريف الزكاة إلى ح/ الزكاة والضريبة المستحقة."]
@@ -613,5 +623,6 @@ E.register_report_group("ifrs", "📑 القوائم المالية (IFRS / IAS)
     ("ifrs_soce", "قائمة التغيرات في حقوق الملكية — IAS 1", _rep_statement("soce"), STATEMENT_INFO["soce"][4]),
     ("ifrs_notes", "الإيضاحات والسياسات المحاسبية — IAS 1 & IAS 8", _rep_statement("notes"), STATEMENT_INFO["notes"][4]),
     ("zakat", "مخصص الزكاة وضريبة الدخل — IAS 12", rep_zakat,
-     "حركة المخصص (أول المدة، المكوَّن، المسدَّد، آخر المدة) ومصروف الفترة، مع وعاء زكوي تقديري إرشادي 2.5%."),
+     "حركة المخصص (أول المدة، المكوَّن، المسدَّد، آخر المدة) ومصروف الفترة، مع وعاء زكوي تقديري إرشادي "
+     "(2.5% × أيام الفترة ÷ 354؛ السنة الميلادية ≈ 2.5777%)."),
 ])
