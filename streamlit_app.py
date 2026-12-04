@@ -2436,6 +2436,41 @@ def _read_upload(up):
         os.remove(path)
 
 
+def partner_balance_split(code):
+    """رصيد الكود وحده مقابل الرصيد المجمع بعد المقاصة مع الأكواد المرتبطة به (نفس الكيان)."""
+    ok, own = run_safe(F.fetch_partner_statement, code, linked=False)
+    ok2, grp = run_safe(F.fetch_partner_statement, code, linked=True)
+    if not (ok and ok2):
+        return
+    codes = F.linked_partner_codes(code)
+    fmt_b = lambda v: f"{abs(v):,.2f} {'مدين' if v > 0.005 else 'دائن' if v < -0.005 else ''}".strip()  # noqa: E731
+    m = st.columns(2 if len(codes) > 1 else 1)
+    m[0].metric(f"رصيد {code} وحده", fmt_b(own[4]))
+    if len(codes) > 1:
+        m[1].metric(f"الرصيد المجمع بعد المقاصة ({len(codes)} أكواد)", fmt_b(grp[4]),
+                    help="، ".join(codes) + " — نفس الكيان كعميل ومورد؛ الموجب = مدين لنا")
+
+
+def link_exclusions_box(role):
+    """ما استبعده الربط التلقائي (للمراجعة): سجلات بأسماء عامة، وأرقام ضريبية مشتركة بين أسماء مختلفة."""
+    ok, ex = run_safe(F.partner_link_exclusions)
+    if not ok or not (ex["placeholders"] or ex["ambiguous_vat"]):
+        return
+    with st.expander(f"🔍 روابط مستبعدة من الربط التلقائي ({len(ex['placeholders'])} اسم عام، "
+                     f"{len(ex['ambiguous_vat'])} رقم ضريبي مشترك بين أسماء مختلفة)"):
+        st.caption("هذه السجلات لا تُجمع مع غيرها في المقاصة. صحّح الاسم أو الرقم الضريبي من نموذج التعديل إن كانت فعلاً "
+                   "نفس المنشأة، فيُعاد الربط تلقائياً.")
+        names = {}
+        with F.db() as conn:
+            for c_, n_ in conn.execute("SELECT partner_code, name FROM business_partners"):
+                names[c_] = n_
+        if ex["ambiguous_vat"]:
+            table(pd.DataFrame([(v, " ، ".join(f"{c} {names.get(c, '')}" for c in cs)) for v, cs in ex["ambiguous_vat"]],
+                               columns=["الرقم الضريبي", "أكواد بأسماء مختلفة (غير مربوطة)"]), height=240)
+        if ex["placeholders"]:
+            st.caption("أسماء عامة/مؤقتة (لا تُربط): " + "، ".join(f"{c} ({names.get(c, '')})" for c in ex["placeholders"]))
+
+
 def page_partners(role):
     sales = role == "customer"
     header("👥 العملاء" if sales else "🏭 الموردون")
@@ -2447,13 +2482,17 @@ def page_partners(role):
                         (f"{abs(r[5]):,.2f} {'مدين' if r[5] > 0 else 'دائن'}" if abs(r[5]) > 0.005 else "-") if fin else "🔒",
                         r[-1] or "-") for r in rows],
                       columns=["الكود", "الاسم", "الهاتف", "الرقم الضريبي", "المندوب", "الرصيد الافتتاحي", "مرتبط بـ"])
-    st.caption(f"العدد: {len(rows)}   |   «مرتبط بـ» = نفس الكيان في الشجرة الأخرى (يُربط تلقائياً بالاسم أو الرقم الضريبي "
-               "لإجراء المقاصة في الكشف الموحد).   🖱️ اختر صفاً للتعديل   •   👁️ العين = كشف الحساب السريع.")
+    st.caption(f"العدد: {len(rows)}   |   «مرتبط بـ» = نفس الكيان (يُربط تلقائياً بنفس الاسم، أو بنفس الرقم الضريبي مع "
+               "تشابه الاسم) لإجراء المقاصة في الكشف الموحد؛ الأسماء العامة مثل «مكرر» لا تُربط.   🖱️ اختر صفاً للتعديل   •   "
+               "👁️ العين = كشف الحساب السريع.")
+    link_exclusions_box(role)
     sel = table(df, height=380, select_key=f"pp_tbl_{role}",
                 quick_view=[{"t": "partner", "role": role, "code": r[0]} for r in rows])
     rec = _picked(rows, sel)
     code = rec[0] if rec else None
     st.markdown(f"#### {'✏️ تعديل ' + code if code else '➕ ' + who + ' جديد (الكود يُولَّد تلقائياً)'}")
+    if code and fin:
+        partner_balance_split(code)
     if not code:
         with F.db() as conn:
             st.caption(f"الكود التالي: {F.peek_serial(conn, role)[0]}")

@@ -5642,12 +5642,63 @@ def list_partners(role, q=""):
     return [r + (" ، ".join(c for c in links.get(r[0], []) if c != r[0]),) for r in rows]
 
 
-def partner_link_map(conn):
-    """{الكود: [كل أكواد نفس الكيان]} بمطابقة الاسم الموحد أو الرقم الضريبي (15 رقماً) بين الشجرتين."""
-    rows = conn.execute("SELECT partner_code, name, COALESCE(vat_number,'') FROM business_partners "
-                        f"WHERE {ACTIVE_PARTNER_SQL}").fetchall()
-    groups = {}
-    parent = {c: c for c, _, _ in rows}
+# أسماء عامة/مؤقتة لا تدل على كيان (سجل «مكرر» أو تجربة أو نقدي): لا تُربط بالاسم ولا بالرقم الضريبي أبداً
+PLACEHOLDER_PARTNER_NAMES = ("مكرر", "مكررة", "مكرر لا يستخدم", "لا يستخدم", "غير مستخدم", "ملغي", "ملغى", "تجربة",
+                             "اختبار", "عميل نقدي", "مورد نقدي", "نقدي", "عميل", "مورد", "cash", "test", "duplicate",
+                             "dup", "n/a", "none", "null")
+
+
+def is_placeholder_partner_name(name):
+    """اسم فارغ أو قصير جداً أو أرقام/رموز فقط أو اسم عام (مثل «مكرر») = لا يصلح مفتاحاً للربط التلقائي."""
+    n = norm_name(name or "")
+    core = re.sub(r"[\W\d_]+", "", n)
+    if len(core) < 3:
+        return True
+    words = {norm_name(w) for w in PLACEHOLDER_PARTNER_NAMES}
+    return n in words or n.startswith(norm_name("مكرر") + " ")
+
+
+# كلمات عامة في أسماء المنشآت (نوع النشاط/الصفة/الموقع/أسماء أعلام شائعة) لا تميّز كياناً عن آخر
+_GENERIC_NAME_WORDS = {norm_name(w) for w in (
+    "شركة", "شركه", "مؤسسة", "موسسة", "مؤسسه", "موسسه", "مطعم", "مطاعم", "ملحمة", "ملاحم", "بوفية", "بوفيه", "كافيه",
+    "مخبز", "ثلاجة", "ثلاجات", "تموينات", "سوبرماركت", "ماركت", "فرع", "شارع", "حي", "الامير", "الملك", "طريق",
+    "للتجارة", "لتجارة", "التجارية", "التجاريه", "تجارة", "والتجارة", "للتجاره", "لتجاره", "التجاره", "لتقديم",
+    "الوجبات", "للوجبات", "وجبات", "للاكلات", "الاكلات", "الشعبية", "السريعة", "المحدودة", "المحدوده", "المحدود",
+    "للمواد", "المواد", "الغذائية", "الغذائيه", "الاغذية", "الاغذيه", "لتجارة", "للحوم", "اللحوم", "لحوم", "الدواجن",
+    "كباب", "مشوي", "مشويات", "شاورما", "بروست", "العربية", "العربيه", "السعودية", "السعوديه", "الدولية", "الدوليه",
+    "الحديثة", "الحديثه", "المتحدة", "القابضة", "للمقاولات", "مقاولات", "محمد", "احمد", "عبدالله", "عبد", "الله",
+    "بن", "ابن", "ابو", "علي", "سعد", "واولاده", "اولاده", "وشركاه", "store", "the", "company", "co", "ltd",
+    "est", "trading", "restaurant", "of", "and")}
+
+
+def _name_tokens(norm):
+    return {t for t in re.findall(r"\w+", norm) if len(t) >= 3 and not t.isdigit() and t not in _GENERIC_NAME_WORDS}
+
+
+def _names_alike(n1, n2):
+    """اسمان (موحَّدان) لنفس المنشأة: كلمتان مميزتان مشتركتان، أو كلمة مميزة تمثل نصف كلمات الاسم الأقصر على الأقل."""
+    a, b = _name_tokens(n1), _name_tokens(n2)
+    shared = a & b
+    return len(shared) >= 2 or (len(shared) == 1 and len(shared) * 2 >= min(len(a), len(b)))
+
+
+def valid_partner_vat(vat, own_vat=""):
+    """رقم ضريبي سعودي صالح للربط: 15 رقماً يبدأ وينتهي بـ 3، وليس الرقم الضريبي للمنشأة نفسها."""
+    v = re.sub(r"\D", "", normalize_digits(vat or ""))
+    own = re.sub(r"\D", "", normalize_digits(own_vat or ""))
+    if len(v) != 15 or v[0] != "3" or v[-1] != "3" or v == own or len(set(v[1:-1])) <= 1:
+        return ""
+    return v
+
+
+def _partner_link_data(conn):
+    """(الأطراف، مجموعات الربط، الاستبعادات) — أساس partner_link_map وشاشة «روابط مستبعدة».
+    القواعد: (1) نفس الاسم الموحد لغير الأسماء العامة. (2) نفس الرقم الضريبي الصالح فقط بين عميل ومورد (الشجرتين)
+    وحين يحمله كيان واحد في كل جانب؛ رقم مشترك بين أسماء مختلفة في نفس الجانب = غير موثوق فلا يُربط به."""
+    rows = conn.execute("SELECT partner_code, name, COALESCE(vat_number,''), COALESCE(is_customer,0), "
+                        f"COALESCE(is_supplier,0) FROM business_partners WHERE {ACTIVE_PARTNER_SQL}").fetchall()
+    own_vat = (conn.execute("SELECT COALESCE(vat_number,'') FROM company_profile WHERE id=1").fetchone() or [""])[0]
+    parent = {r[0]: r[0] for r in rows}
 
     def find(x):
         while parent[x] != x:
@@ -5655,18 +5706,52 @@ def partner_link_map(conn):
             x = parent[x]
         return x
 
-    for c, n, v in rows:
-        for key in (("n", norm_name(n)), ("v", normalize_digits(v).replace(" ", "")) if len(normalize_digits(v).strip()) >= 10 else None):
-            if not key or not key[1]:
-                continue
-            if key in groups:
-                parent[find(c)] = find(groups[key])
-            else:
-                groups[key] = c
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    placeholders = sorted(c for c, n, *_ in rows if is_placeholder_partner_name(n))
+    ph = set(placeholders)
+    by_name, by_vat = defaultdict(list), defaultdict(list)
+    for c, n, v, is_c, is_s in rows:
+        if c in ph:
+            continue
+        by_name[norm_name(n)].append(c)
+        vv = valid_partner_vat(v, own_vat)
+        if vv:
+            by_vat[vv].append((c, norm_name(n), bool(is_c), bool(is_s)))
+    for codes in by_name.values():
+        for c in codes[1:]:
+            union(c, codes[0])
+    ambiguous = []
+    for vat, holders in by_vat.items():
+        if len({n for _, n, _, _ in holders}) == 1:
+            continue        # نفس الاسم: مربوط أصلاً بالقاعدة (1)
+        odd = False
+        for i, (c1, n1, *_) in enumerate(holders):
+            for c2, n2, *_ in holders[i + 1:]:
+                if n1 == n2 or _names_alike(n1, n2):
+                    union(c1, c2)          # فروع/تهجئة نفس المنشأة (مثل «دار المصالح (الفوطة)» و«(غبيرة)»)
+                else:
+                    odd = True             # أسماء مختلفة بنفس الرقم: لا ربط (خطأ إدخال أو منشآت مختلفة)
+        if odd:
+            ambiguous.append((vat, sorted(c for c, *_ in holders)))
     out = defaultdict(list)
-    for c, _, _ in rows:
-        out[find(c)].append(c)
-    return {c: sorted(out[find(c)]) for c, _, _ in rows if len(out[find(c)]) > 1}
+    for r in rows:
+        out[find(r[0])].append(r[0])
+    links = {r[0]: sorted(out[find(r[0])]) for r in rows if len(out[find(r[0])]) > 1}
+    return links, dict(placeholders=placeholders, ambiguous_vat=sorted(ambiguous))
+
+
+def partner_link_map(conn):
+    """{الكود: [كل أكواد نفس الكيان]} للمقاصة في الكشف الموحد: نفس الاسم (غير العام)، أو نفس الرقم الضريبي الصالح بين
+    عميل ومورد بلا تعارض. السجلات بأسماء عامة مثل «مكرر» لا تُربط أبداً (كانت تسلسل عشرات الكيانات في مجموعة واحدة)."""
+    return _partner_link_data(conn)[0]
+
+
+def partner_link_exclusions():
+    """ما استُبعد من الربط التلقائي لعرضه للمستخدم: أكواد بأسماء عامة، وأرقام ضريبية مشتركة بين أسماء مختلفة."""
+    with db() as conn:
+        return _partner_link_data(conn)[1]
 
 
 def linked_partner_codes(code):
