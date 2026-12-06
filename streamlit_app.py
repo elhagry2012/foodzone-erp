@@ -3746,6 +3746,10 @@ def page_audit():
             f"سلسلة البصمات سليمة ✓ — {n:,} سجل. السجل غير قابل للتعديل أو الحذف." if good else
             "⚠ تنبيه: تلاعب محتمل في السجل" + (f" عند السجل رقم {bad}" if bad else " (حماية السجل أُزيلت)") +
             ". راجع نسخ قاعدة البيانات الاحتياطية.")
+    ok_m, missing = run_safe(F.missing_audit_triggers)
+    if ok_m and missing:   # مشغّل لم يُنشأ (مثلاً عدم توافق في Turso): التشغيل مستمر لكن هذه الجداول بلا تسجيل تلقائي
+        st.warning("⚠ مشغلات تدقيق غير مفعّلة على هذه القاعدة: " + "، ".join(n for n, _ in missing)
+                   + ". التعديلات على هذه الجداول لا تُسجَّل تلقائياً حتى تُصلح (التفاصيل في سجل الأخطاء المحلي).")
     users, types = F.audit_filter_options()
     c1, c2 = st.columns(2)
     d1 = c1.date_input("من تاريخ", date.today() - timedelta(days=30), key="au_from", format="YYYY-MM-DD")

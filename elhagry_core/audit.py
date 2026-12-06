@@ -20,8 +20,9 @@ from datetime import datetime
 from . import engine as E
 from .engine import db, Report
 
-AUDIT_SQL = """
-CREATE TABLE IF NOT EXISTS audit_log (
+# جدول السجل وفهارسه: كل عبارة تُنفَّذ وحدها (لا executescript) فتعمل بنفس الشكل على SQLite و libSQL/Turso
+AUDIT_TABLE_SQL = (
+    """CREATE TABLE IF NOT EXISTS audit_log (
     log_id INTEGER PRIMARY KEY AUTOINCREMENT,
     logged_at TEXT NOT NULL,
     username TEXT,
@@ -34,21 +35,27 @@ CREATE TABLE IF NOT EXISTS audit_log (
     new_values TEXT,
     changed_fields TEXT,
     row_hash TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(logged_at);
-CREATE INDEX IF NOT EXISTS idx_audit_doc ON audit_log(table_name, doc_ref);
-CREATE INDEX IF NOT EXISTS idx_audit_pending ON audit_log(log_id) WHERE row_hash IS NULL;
-DROP TRIGGER IF EXISTS audit_log_no_update;
-CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
-WHEN OLD.row_hash IS NOT NULL OR NEW.log_id IS NOT OLD.log_id OR NEW.action IS NOT OLD.action
-  OR NEW.doc_type IS NOT OLD.doc_type OR NEW.table_name IS NOT OLD.table_name OR NEW.doc_ref IS NOT OLD.doc_ref
-  OR NEW.old_values IS NOT OLD.old_values OR NEW.new_values IS NOT OLD.new_values
-  OR NEW.changed_fields IS NOT OLD.changed_fields OR NEW.row_hash IS NULL
-BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للتعديل'); END;
-DROP TRIGGER IF EXISTS audit_log_no_delete;
-CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
-BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للحذف'); END;
-"""
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(logged_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_doc ON audit_log(table_name, doc_ref)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_pending ON audit_log(log_id) WHERE row_hash IS NULL",
+)
+# مشغلا حماية السجل (منع التعديل والحذف)، بالاسم ← نص الإنشاء
+GUARD_TRIGGERS = {
+    "audit_log_no_update": (
+        "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
+        "WHEN OLD.row_hash IS NOT NULL OR NEW.log_id IS NOT OLD.log_id OR NEW.action IS NOT OLD.action "
+        "OR NEW.doc_type IS NOT OLD.doc_type OR NEW.table_name IS NOT OLD.table_name OR NEW.doc_ref IS NOT OLD.doc_ref "
+        "OR NEW.old_values IS NOT OLD.old_values OR NEW.new_values IS NOT OLD.new_values "
+        "OR NEW.changed_fields IS NOT OLD.changed_fields OR NEW.row_hash IS NULL "
+        "BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للتعديل'); END"),
+    "audit_log_no_delete": (
+        "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للحذف'); END"),
+}
+# أخطاء آخر تهيئة للمشغلات [(الاسم، الرسالة)]: مشغّل لم يُنشأ على هذه القاعدة (مثلاً عدم توافق في Turso) لا يوقف
+# التشغيل؛ يُسجَّل هنا وفي سجل الأخطاء المحلي ويظهر في فحص سلامة البيانات.
+TRIGGER_ERRORS = []
 
 ACT_UPDATE, ACT_DELETE, ACT_EVENT = "تعديل", "حذف", "حدث إداري"
 
@@ -102,32 +109,97 @@ def _json_expr(alias, cols, secret):
     return f"json_object({', '.join(parts)})" if parts else "'{}'"
 
 
+def _norm_sql(sql):
+    return " ".join((sql or "").split()).rstrip(";").strip()
+
+
+def _record_error(name, exc):
+    TRIGGER_ERRORS.append((name, str(exc)[:300]))
+    try:
+        E.log_error(exc, f"audit trigger {name}")
+    except Exception:  # noqa: BLE001  التسجيل لا يوقف التهيئة أبداً
+        pass
+
+
+def _existing_triggers(conn):
+    try:
+        return {n: q for n, q in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'")}
+    except Exception as e:  # noqa: BLE001
+        _record_error("sqlite_master", e)
+        return {}
+
+
+def _ensure_trigger(conn, name, sql, existing):
+    """ينشئ المشغّل أو يحدّثه فقط إذا تغيّر نصه (لا أوامر هيكلية مع كل تشغيل). لو فشل الإنشاء (SQLite أو libSQL)
+    يُسجَّل الخطأ ويُعاد المشغّل السابق كما كان إن وُجد، ويكمل التشغيل. يرجع True عند النجاح."""
+    old = existing.get(name)
+    if old and _norm_sql(old) == _norm_sql(sql):
+        return True
+    try:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        conn.execute(sql)
+        return True
+    except Exception as e:  # noqa: BLE001  ValueError من libsql أو sqlite3.Error: لا يوقف init_db
+        _record_error(name, e)
+        if old:
+            try:
+                conn.execute(old)   # الإبقاء على الحماية/التسجيل السابق بدل تركه بلا مشغّل
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def trigger_sql(conn, table):
+    """نصا مشغلي التعديل والحذف لجدول مدقَّق {الاسم: الإنشاء}، أو {} لو الجدول غير موجود.
+    تعبيرات SQL أساسية متوافقة مع SQLite و libSQL/Turso: بلا دوال بايثون وبلا 'localtime' (وقت السطر يُختم من بايثون
+    في seal_pending)، و WHEN فقط عند وجود شرط."""
+    label, ref, ignore, secret, cond = AUDITED[table]
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if not cols:
+        return {}
+    tracked = [c for c in cols if c not in ignore and c != "created_by"]   # تعبئة المنشئ ليست تعديلاً
+    changed = " || ".join(f"CASE WHEN OLD.{c} IS NOT NEW.{c} THEN {_sql_quote(c + ', ')} ELSE '' END" for c in tracked)
+    when_u = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in tracked) or "0"
+    cond_old = f"({cond.replace('R.', 'OLD.')})" if cond else ""
+
+    def body(action, old_json, new_json, ch, ref_alias):
+        r = ref.replace("R.", f"{ref_alias}.")
+        # سطر معلّق: المستخدم والواجهة والوقت والبصمة تُختم من بايثون قبل الحفظ (seal_pending)
+        return (f"INSERT INTO audit_log (logged_at, username, source, action, doc_type, table_name, doc_ref, old_values, "
+                f"new_values, changed_fields, row_hash) VALUES (datetime('now'), NULL, NULL, {_sql_quote(action)}, "
+                f"{_sql_quote(label)}, {_sql_quote(table)}, CAST({r} AS TEXT), {old_json}, {new_json}, {ch}, NULL);")
+
+    when_upd = f"({when_u})" + (f" AND {cond_old}" if cond_old else "")
+    return {
+        f"audit_{table}_u": (f"CREATE TRIGGER audit_{table}_u AFTER UPDATE ON {table} WHEN {when_upd} BEGIN "
+                             + body(ACT_UPDATE, _json_expr("OLD", tracked, secret), _json_expr("NEW", tracked, secret),
+                                    f"rtrim({changed or chr(39) * 2}, ', ')", "NEW") + " END"),
+        f"audit_{table}_d": (f"CREATE TRIGGER audit_{table}_d AFTER DELETE ON {table} "
+                             + (f"WHEN {cond_old} " if cond_old else "")
+                             + "BEGIN " + body(ACT_DELETE, _json_expr("OLD", cols, secret), "NULL", "NULL", "OLD") + " END"),
+    }
+
+
 def _create_triggers(conn):
-    conn.executescript(AUDIT_SQL)
-    for table, (label, ref, ignore, secret, cond) in AUDITED.items():
-        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
-        for kind in ("u", "d"):
-            conn.execute(f"DROP TRIGGER IF EXISTS audit_{table}_{kind}")
-        if not cols:
+    """جدول السجل + مشغلات الحماية + مشغلات التعديل/الحذف لكل جدول مدقَّق. كل عبارة مستقلة: فشل واحدة (مثلاً عدم
+    توافق في libSQL/Turso) يُسجَّل في TRIGGER_ERRORS وسجل الأخطاء ولا يوقف init_db ولا يمنع بقية المشغلات."""
+    del TRIGGER_ERRORS[:]
+    for stmt in AUDIT_TABLE_SQL:
+        try:
+            conn.execute(stmt)
+        except Exception as e:  # noqa: BLE001
+            _record_error(stmt.split("(")[0].strip()[:60], e)
+    existing = _existing_triggers(conn)
+    for name, sql in GUARD_TRIGGERS.items():
+        _ensure_trigger(conn, name, sql, existing)
+    for table in AUDITED:
+        try:
+            wanted = trigger_sql(conn, table)
+        except Exception as e:  # noqa: BLE001
+            _record_error(f"audit_{table}", e)
             continue
-        tracked = [c for c in cols if c not in ignore and c != "created_by"]   # تعبئة المنشئ ليست تعديلاً
-        changed = " || ".join(f"CASE WHEN OLD.{c} IS NOT NEW.{c} THEN {_sql_quote(c + ', ')} ELSE '' END" for c in tracked)
-        when_u = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in tracked) or "0"
-        cond_old = f" AND ({cond.replace('R.', 'OLD.')})" if cond else ""
-
-        def body(action, old_json, new_json, ch, ref_alias):
-            r = ref.replace("R.", f"{ref_alias}.")
-            # سطر معلّق: المستخدم والواجهة والوقت والبصمة تُختم من بايثون قبل الحفظ (seal_pending)
-            return (f"INSERT INTO audit_log (logged_at, username, source, action, doc_type, table_name, doc_ref, old_values, "
-                    f"new_values, changed_fields, row_hash) VALUES (strftime('%Y-%m-%d %H:%M:%S','now','localtime'), "
-                    f"NULL, NULL, {_sql_quote(action)}, {_sql_quote(label)}, {_sql_quote(table)}, CAST({r} AS TEXT), "
-                    f"{old_json}, {new_json}, {ch}, NULL);")
-
-        conn.execute(f"CREATE TRIGGER audit_{table}_u AFTER UPDATE ON {table} WHEN ({when_u}){cond_old} BEGIN "
-                     + body(ACT_UPDATE, _json_expr("OLD", tracked, secret), _json_expr("NEW", tracked, secret),
-                            f"rtrim({changed or chr(39) * 2}, ', ')", "NEW") + " END")
-        conn.execute(f"CREATE TRIGGER audit_{table}_d AFTER DELETE ON {table} WHEN 1{cond_old} BEGIN "
-                     + body(ACT_DELETE, _json_expr("OLD", cols, secret), "NULL", "NULL", "OLD") + " END")
+        for name, sql in wanted.items():
+            _ensure_trigger(conn, name, sql, existing)
 
 
 def setup_audit(conn):
@@ -184,18 +256,6 @@ def audit_event(conn, action, doc_type, doc_ref="", old=None, new=None, table_na
         return
 
 
-AUDIT_GUARD_SQL = """
-CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
-WHEN OLD.row_hash IS NOT NULL OR NEW.log_id IS NOT OLD.log_id OR NEW.action IS NOT OLD.action
-  OR NEW.doc_type IS NOT OLD.doc_type OR NEW.table_name IS NOT OLD.table_name OR NEW.doc_ref IS NOT OLD.doc_ref
-  OR NEW.old_values IS NOT OLD.old_values OR NEW.new_values IS NOT OLD.new_values
-  OR NEW.changed_fields IS NOT OLD.changed_fields OR NEW.row_hash IS NULL
-BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للتعديل'); END;
-CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
-BEGIN SELECT RAISE(ABORT, 'سجل التدقيق غير قابل للحذف'); END;
-"""
-
-
 def clear_audit_log(conn, backup_name, deleted=None):
     """مسح سجل التدقيق بالكامل عند التصفير فقط (داخل معاملة التصفير وبعد نسخته الاحتياطية).
     يُرفع مشغل منع الحذف مؤقتاً ثم يُعاد فوراً، ويُصفَّر الترقيم، ويُكتب سطر افتتاحي يبدأ سلسلة بصمات جديدة.
@@ -203,9 +263,9 @@ def clear_audit_log(conn, backup_name, deleted=None):
     (n,) = conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()
     conn.execute("DROP TRIGGER IF EXISTS audit_log_no_delete")
     conn.execute("DELETE FROM audit_log")
-    for stmt in AUDIT_GUARD_SQL.strip().split("END;"):
-        if stmt.strip():
-            conn.execute(stmt + "END;")
+    for name, sql in GUARD_TRIGGERS.items():   # إعادة الحماية فوراً (نفس المشغلين)
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        conn.execute(sql)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone():
         conn.execute("DELETE FROM sqlite_sequence WHERE name='audit_log'")
     audit_event(conn, ACT_EVENT, "تصفير الحركات ومسح سجل التدقيق", "بداية سجل جديد",
@@ -236,6 +296,17 @@ def verify_audit_chain():
     if {"audit_log_no_update", "audit_log_no_delete"} - triggers:
         return False, len(rows), None
     return True, len(rows), None
+
+
+def missing_audit_triggers():
+    """مشغلات التدقيق المتوقعة وغير الموجودة في القاعدة الحالية (مثلاً تعذّر إنشاؤها على Turso)، مع سبب آخر تهيئة إن
+    عُرف: [(الاسم، السبب)]. قائمة فارغة = التسجيل التلقائي يعمل على كل الجداول المدقَّقة."""
+    with db() as conn:
+        have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    want = list(GUARD_TRIGGERS) + [f"audit_{t}_{k}" for t in AUDITED if t in tables for k in ("u", "d")]
+    why = dict(TRIGGER_ERRORS)
+    return [(n, why.get(n, "")) for n in want if n not in have]
 
 
 def _diff_text(old, new):
