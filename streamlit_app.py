@@ -1281,6 +1281,15 @@ def show_invoice_lines(kind, inv_id):
                     table(pd.DataFrame(svc, columns=["حساب المصروف", "اسم الحساب", "البيان", "قبل الضريبة", "الضريبة",
                                                      "الإجمالي"]), money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"])
                     return
+    if not rows:   # فاتورة مستوردة بالإجمالي: بنودها من حركات الأصناف / مرجع Sales Report بنفس رقم الفاتورة والطرف
+        hw = F.invoice_item_lines(kind, inv_id)
+        if hw and hw["rows"]:
+            st.caption(f"📦 بنود الفاتورة (ريال سعودي SAR) من: {hw['source']}. عرض فقط — لا يغيّر الفاتورة ولا سدادها.")
+            table(pd.DataFrame([(r["sku"], r["name"], r["qty"], r["unit"], r["price"], r["subtotal"], r["vat"], r["total"])
+                                for r in hw["rows"]],
+                               columns=["الكود", "الصنف", "الكمية", "الوحدة", "السعر", "قبل الضريبة", "الضريبة", "الإجمالي"]),
+                  money_cols=["السعر", "قبل الضريبة", "الضريبة", "الإجمالي"], qty_cols=["الكمية"])
+            return
     table(pd.DataFrame(rows, columns=cols), money_cols=["السعر", "الخصم الخاص", "الخاضع للضريبة", "الضريبة", "الإجمالي",
                                                          "التكلفة", "قبل الضريبة"], qty_cols=["الكمية"])
 

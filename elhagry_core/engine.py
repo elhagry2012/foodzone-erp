@@ -8480,6 +8480,118 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
     return out
 
 
+# ---------------------------------------------------------------- بنود فواتير HansaWorld المستوردة بالإجمالي (عرض فقط)
+_DOC_PREFIX_RE = re.compile(r"^(?:INVOICE|SINV|PINV|INV|CASH|CRED)[-_/.:#]*(?=\d)")
+
+
+def norm_doc_no(no):
+    """رقم المستند للمطابقة: بلا مسافات، وبلا بادئة INV/PINV/CASH/CRED قبل الرقم، وبلا أصفار بادئة إن كان رقماً خالصاً.
+    مثال: «INV-0010000123» و«10000123 » و«inv 10000123» ← «10000123»."""
+    s = re.sub(r"\s+", "", str(no if no is not None else "")).upper().lstrip("#")
+    s = _DOC_PREFIX_RE.sub("", s, count=1)
+    return (s.lstrip("0") or "0") if s.isdigit() else s
+
+
+def _same_party_codes(conn, code, flag):
+    """كود الطرف + أكواده الأخرى بنفس الاسم (نفس المنشأة بكودين، مثل C0017/C0007)."""
+    codes = {code}
+    row = conn.execute("SELECT name FROM business_partners WHERE partner_code=?", (code,)).fetchone()
+    key = norm_name(row[0] or "") if row else ""
+    if key:
+        codes |= {pc for pc, nm in conn.execute(f"SELECT partner_code, name FROM business_partners WHERE {flag}=1")
+                  if norm_name(nm or "") == key}
+    return codes
+
+
+def _rows_by_doc_no(conn, sql_like, no, args=()):
+    """صفوف مستند برقمه بعد تطبيع الرقم (البادئات والمسافات والأصفار البادئة)، فتُجمع كل صيغ نفس الرقم.
+    sql_like ينتهي بشرط «LIKE ?» على عمود الرقم (أول عمود في الصفوف) ويأخذه معاملاً أخيراً."""
+    key = norm_doc_no(no)
+    if not key:
+        return []
+    return [r for r in conn.execute(sql_like, (*args, f"%{key}%")) if norm_doc_no(r[0]) == key]
+
+
+def invoice_item_lines(kind, inv_id):
+    """بنود فاتورة ليس لها بنود في النظام (مستوردة من HansaWorld بالإجمالي)، للعرض فقط بالريال السعودي:
+    - المبيعات: سطور مرجع Sales Report بنفس رقم الفاتورة ونفس العميل (أو نفس المنشأة بكود آخر)، وإلا حركات تسليم
+      «Deld» المربوطة بالفاتورة.
+    - المشتريات: حركات استلام «G.Rec.» المربوطة بفاتورة المورد.
+    رقم الفاتورة يُطابَق حرفياً ثم بعد التطبيع (norm_doc_no). القيم توزَّع على البنود بحيث يساوي مجموعها قيمة الفاتورة
+    قبل الضريبة وضريبتها تماماً (سطور المرجع بنسبة قيمها، والحركات بنسبة الكمية × سعر الصنف المرجعي).
+    قراءة فقط: لا تغيّر الفاتورة ولا حالة سدادها ولا القيود ولا المخزون.
+    يرجع None إن كانت للفاتورة بنود بالنظام أو لا توجد حركة مطابقة، وإلا
+    dict(rows=[dict(sku, name, unit, qty, price, subtotal, vat, total)], source=نص، exact=هل القيم من المصدر مباشرة)."""
+    sales = kind == "sales"
+    with db() as conn:
+        if sales:
+            h = conn.execute("SELECT COALESCE(invoice_no, CAST(invoice_id AS TEXT)), customer_code, subtotal, vat_amount, "
+                             "EXISTS(SELECT 1 FROM sales_invoice_lines l WHERE l.invoice_id=h.invoice_id) "
+                             "FROM sales_invoices h WHERE invoice_id=?", (inv_id,)).fetchone()
+        else:
+            h = conn.execute("SELECT COALESCE(invoice_no, CAST(purchase_id AS TEXT)), supplier_code, subtotal, vat_amount, "
+                             "EXISTS(SELECT 1 FROM purchase_invoice_lines l WHERE l.purchase_id=h.purchase_id) "
+                             "FROM purchase_invoices h WHERE purchase_id=?", (inv_id,)).fetchone()
+        if not h or h[4]:
+            return None
+        no, code, sub, vat = h[0], h[1], round(h[2] or 0.0, 2), round(h[3] or 0.0, 2)
+        codes = _same_party_codes(conn, code, "is_customer" if sales else "is_supplier")
+        items = {s: (n, u, sp or 0.0, cp or 0.0, lp or 0.0) for s, n, u, sp, cp, lp in conn.execute(
+            "SELECT item_code, item_name, unit, selling_price, cost_price, last_purchase_price FROM inventory")}
+
+        def build(lines, weights, source, exact):
+            subs = _allocate(sub, weights)
+            vats = _allocate(vat, subs if any(abs(x) > EPS for x in subs) else weights)
+            rows = []
+            for (sku, name, unit, qty), s, v in zip(lines, subs, vats):
+                it = items.get(sku) or ("", "", 0, 0, 0)
+                rows.append(dict(sku=sku or "", name=name or it[0] or "", unit=unit or it[1] or "", qty=qty,
+                                 price=round(s / qty, 4) if abs(qty) > EPS else 0.0, subtotal=s, vat=v,
+                                 total=round(s + v, 2)))
+            return dict(rows=rows, source=source, exact=exact)
+
+        # 1) مبيعات: مرجع Sales Report (أسعار وكميات فعلية بنفس رقم الفاتورة)
+        if sales and _table_exists(conn, "hw_sales_ref_lines"):
+            cols = ("SELECT invoice_no, COALESCE(customer_code,''), COALESCE(sku,''), description, uom, COALESCE(qty,0), "
+                    "COALESCE(amount,0), COALESCE(sales_type,'') FROM hw_sales_ref_lines ")
+            ref = _rows_by_doc_no(conn, cols + "WHERE invoice_no LIKE ? ORDER BY src_row, ref_id", no)
+            ref = [r for r in ref if (not r[1] or r[1] in codes)
+                   and r[7].upper() not in ("RETERN", "RETURN", "CREDIT NOTE") and r[2] and abs(r[5]) > EPS]
+            if ref:
+                total = sum(r[6] for r in ref)
+                exact = abs(total - sub) <= max(1.0, abs(sub) * SALES_REF_TOLERANCE)
+                note = "مرجع Sales Report المستورد (نفس رقم الفاتورة والعميل)"
+                if not exact:
+                    note += f" — مجموع المرجع {fmt(total)} يختلف عن قيمة الفاتورة {fmt(sub)}؛ وُزِّعت قيمة الفاتورة بنسبة سطوره"
+                return build([(r[2], r[3], r[4], r[5]) for r in ref], [abs(r[6]) for r in ref], note, exact)
+        # 2) حركات الأصناف المربوطة برقم الفاتورة (تسليم للمبيعات، استلام للمشتريات)
+        if not _table_exists(conn, "hw_item_history"):
+            return None
+        mtype, dtypes = ("Deld", ("INV", "CASH")) if sales else ("G.Rec.", ("PINV",))
+        q = ",".join("?" * len(dtypes))
+        cols = ("SELECT link_doc_no, COALESCE(party_code,''), item_code, item_name, unit, COALESCE(qty,0) FROM hw_item_history "
+                f"WHERE move_type=? AND link_doc_type IN ({q}) AND item_code IS NOT NULL ")
+        moves = _rows_by_doc_no(conn, cols + "AND link_doc_no LIKE ? ORDER BY src_row, hist_id", no, (mtype, *dtypes))
+        moves = [m for m in moves if (not m[1] or m[1] in codes) and abs(m[5]) > EPS]
+        if not moves:
+            return None
+        agg = {}   # نفس الصنف في أكثر من سطر حركة (مواقع مختلفة) = سطر واحد
+        for _n, _p, sku, name, unit, qty in moves:
+            a = agg.setdefault(sku, [sku, name, unit, 0.0])
+            a[3] += abs(qty)
+        lines = [tuple(a) for a in agg.values()]
+
+        def ref_price(sku):
+            _n, _u, sp, cp, lp = items.get(sku) or ("", "", 0, 0, 0)
+            order = (sp, cp, lp) if sales else (lp, cp, sp)
+            return next((p for p in order if p > EPS), 1.0)
+        src = "حركات تسليم الأصناف (Deld)" if sales else "حركات استلام الأصناف (G.Rec.)"
+        exact = len(lines) == 1
+        note = f"{src} المربوطة برقم الفاتورة من HansaWorld" + (
+            "" if exact else " — الفاتورة مستوردة بالإجمالي، فوُزِّعت قيمتها على الأصناف بنسبة الكمية × سعر الصنف المرجعي")
+        return build(lines, [q * ref_price(s) for s, _n, _u, q in lines], note, exact)
+
+
 def rep_sales_manager(p):
     a, b = p["d_from"], p["d_to"]
     data = sales_manager_rows(a, b, p.get("rep") or None, p.get("customer") or None)

@@ -3183,7 +3183,11 @@ class ElhagryERP(Phase2Mixin):
                                       "ORDER BY line_id", (ref_id,)):
                     lines.append((r[0], r[1], f"{r[2]:g}", r[3] or "-", fmt(r[4]), fmt(r[5]), fmt(r[6]), fmt(r[7]),
                                   r[8] or "-", r[9] or "-"))
-                totals = [("قبل الضريبة", h[4]), ("الضريبة", h[5]), ("الإجمالي", h[6]), ("المسدد", h[7]),
+                if not lines:   # مستوردة بالإجمالي: البنود من حركات استلام الأصناف بنفس الرقم والمورد (عرض فقط)
+                    hw = _engine.invoice_item_lines("purchase", ref_id) or {"rows": []}
+                    lines = [(x["sku"], x["name"], f"{x['qty']:g}", x["unit"] or "-", fmt(x["price"]), fmt(x["subtotal"]),
+                              fmt(x["vat"]), fmt(x["total"]), "-", "-") for x in hw["rows"]]
+                totals =[("قبل الضريبة", h[4]), ("الضريبة", h[5]), ("الإجمالي", h[6]), ("المسدد", h[7]),
                           ("المتبقي", max(h[6] - h[7], 0.0))]
             elif kind == "sales":
                 h = conn.execute(
@@ -3204,7 +3208,11 @@ class ElhagryERP(Phase2Mixin):
                                       "ORDER BY line_id", (ref_id,)):
                     lines.append((r[0], r[1], f"{r[2]:g}", r[3] or "-", fmt(r[4]), fmt(r[5]) if r[5] > 0.005 else "-",
                                   fmt(r[6]), fmt(r[7]), fmt(r[8])))
-                totals = [("قبل الضريبة", h[4]), ("الضريبة", h[5]), ("الإجمالي", h[6]), ("المسدد", h[7]),
+                if not lines:   # مستوردة بالإجمالي: البنود من مرجع Sales Report / حركات التسليم (عرض فقط)
+                    hw = _engine.invoice_item_lines("sales", ref_id) or {"rows": []}
+                    lines = [(x["sku"], x["name"], f"{x['qty']:g}", x["unit"] or "-", fmt(x["price"]), "-",
+                              fmt(x["subtotal"]), fmt(x["vat"]), fmt(x["total"])) for x in hw["rows"]]
+                totals =[("قبل الضريبة", h[4]), ("الضريبة", h[5]), ("الإجمالي", h[6]), ("المسدد", h[7]),
                           ("المتبقي", max(h[6] - h[7], 0.0))]
             elif kind == "return":
                 r = conn.execute("SELECT return_id, return_date, return_type, party_code, party_name, item_code, item_name, "
