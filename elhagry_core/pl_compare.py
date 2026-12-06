@@ -414,7 +414,10 @@ def preview_pl_reference(src, name=None, period_from=None, period_to=None, acc_f
     at = E.parse_date(acc_to) if acc_to else (pl["acc_period"][1] if pl["acc_period"] else None)
     notes = list(pl["notes"])
     has_acc = any(ln["accum"] is not None for ln in accounts)
-    if has_acc and not af:
+    if has_acc and not af and all(abs((ln["accum"] or 0.0) - (ln["period"] or 0.0)) <= 0.005 for ln in accounts):
+        af, at = f, t   # العمودان متطابقان في كل البنود: نفس الفترة (مثل تصدير تراكمي منذ بداية النشاط)
+        notes.append(f"عمود Accumulated يساوي عمود Period في كل البنود: يُقارن بنفس الفترة {af} → {at}.")
+    elif has_acc and not af:
         af, at = f"{t[:4]}-01-01", t
         notes.append(f"لم أجد Acc Period في الملف: عمود Accumulated يُقارن بالفترة {af} → {at} (أول السنة حتى نهاية الفترة).")
     if not has_acc:
@@ -481,12 +484,16 @@ def remove_pl_compare_ref(ref_id):
 
 # ---------------------------------------------------------------- المقارنة
 def system_pl(conn, d_from, d_to):
-    """الفعلي بالنظام من الدفتر العام لكل حساب إيرادات/مصروفات: {الكود: (الاسم، النوع، المبلغ للعرض موجب بطبيعته)}."""
+    """الفعلي بالنظام من الدفتر العام الكامل لكل حساب إيرادات/مصروفات: {الكود: (الاسم، النوع، المبلغ للعرض موجب بطبيعته)}.
+    يشمل الترحيل الآلي للمستندات (gl_lines) والقيود اليومية (journal_lines): سندات القيد اليدوية، وقيود مصروفات ميزان
+    HansaWorld وتسوية التكلفة، والخصومات والإشعارات — نفس مصدر ميزان المراجعة وقائمة الدخل."""
+    from . import ledger
+    ledger.process_gl_queue(conn)
     out = {}
     for code, name, typ, d, c in conn.execute(
-            "SELECT l.account_code, MAX(a.account_name), MAX(a.account_type), SUM(l.debit), SUM(l.credit) "
-            "FROM gl_lines l JOIN gl_entries e ON e.gl_id=l.gl_id JOIN chart_of_accounts a ON a.account_code=l.account_code "
-            "WHERE e.entry_date BETWEEN ? AND ? AND a.account_type IN (?,?) GROUP BY l.account_code",
+            f"SELECT u.acc, MAX(a.account_name), MAX(a.account_type), SUM(u.dr), SUM(u.cr) "
+            f"FROM ({ledger._GL_UNION}) u JOIN chart_of_accounts a ON a.account_code=u.acc "
+            "WHERE u.d BETWEEN ? AND ? AND a.account_type IN (?,?) GROUP BY u.acc",
             (d_from, d_to, E.TYPE_REV, E.TYPE_EXP)):
         amt = ((c or 0) - (d or 0)) if typ == E.TYPE_REV else ((d or 0) - (c or 0))
         if abs(amt) > 0.005:

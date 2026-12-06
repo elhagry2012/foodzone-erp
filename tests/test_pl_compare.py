@@ -132,6 +132,35 @@ def test_excel_profit_is_read_as_profit_and_comparison_is_in_sar(world):
     assert after == before                       # لا قيود ولا حركات ولا مبيعات ولا تدقيق ولا مساس بـ hw_pl_reference
 
 
+def test_system_side_includes_journal_entries(world):
+    """مصروفات 43xxx/5xxxx المرحّلة بقيود يومية (يدوية أو قيد تجميع HansaWorld) كانت تظهر 0.00 في المقارنة."""
+    F = world["F"]
+    with F.db() as conn:
+        for code, name in (("43101", "رواتب بيعية"), ("51001", "رواتب ادارية")):
+            conn.execute("INSERT OR IGNORE INTO chart_of_accounts (account_code, account_name, account_type, is_group) "
+                         "VALUES (?,?,?,0)", (code, name, F.TYPE_EXP))
+        for day, src, code, dr, cr in (("2026-03-31", "hw_tb_expenses", "43101", 223487.32, 0),
+                                       ("2026-03-31", None, "51001", 250000, 0), ("2026-04-30", None, "51001", 0, 50000),
+                                       ("2026-07-01", None, "51001", 999, 0)):            # الأخير خارج الفترة
+            eid = conn.execute("INSERT INTO journal_entries (entry_date, description, source_type) VALUES (?,?,?)",
+                               (day, "قيد", src)).lastrowid
+            for acc, d, c in ((code, dr, cr), ("11111", cr, dr)):
+                conn.execute("INSERT INTO journal_lines (entry_id, account_code, account_name, debit, credit) "
+                             "VALUES (?,?,?,?,?)", (eid, acc, acc, d, c))
+    res = F.import_pl_reference_compare(io.BytesIO(_xlsx(EXCEL_ROWS)), "p&l.xlsx", "2026-01-01", "2026-06-30")
+    rows = {r[1]: r for r in F.pl_compare_report(res["ref_id"]).rows if r[1]}
+    assert rows["43101"][4] == pytest.approx(223487.32) and rows["43101"][7] == "✓ مطابق"
+    assert rows["51001"][4] == pytest.approx(200000.00) and rows["51001"][7] == "✓ مطابق"     # مدين − دائن داخل الفترة
+
+
+def test_identical_accumulated_column_uses_same_period(world):
+    rows = [r[:3] + [r[2]] if len(r) >= 4 and isinstance(r[0], int) else r for r in EXCEL_ROWS]
+    pv = world["F"].preview_pl_reference(io.BytesIO(_xlsx(rows)), "p&l.xlsx", "2025-01-01", "2026-06-30")
+    assert pv["acc_period"] == ("2025-01-01", "2026-06-30")
+    pv = world["F"].preview_pl_reference(io.BytesIO(_xlsx(EXCEL_ROWS)), "p&l.xlsx", "2026-06-01", "2026-06-30")
+    assert pv["acc_period"] == ("2026-01-01", "2026-06-30")                                   # مختلفان: أول السنة
+
+
 def test_internal_mismatch_in_report_is_flagged(world):
     """إجمالي في التقرير لا يساوي مجموع بنوده: يُعلَّم «فرق داخل التقرير» ولا يُخفى."""
     F = world["F"]
