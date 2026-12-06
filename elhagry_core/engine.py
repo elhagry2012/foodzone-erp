@@ -25,6 +25,7 @@ import io
 import math
 import re
 import sys
+import threading
 import os
 import time
 import sqlite3
@@ -650,13 +651,78 @@ def _register_functions(conn):
         hook(conn)
 
 
+# ---------------------------------------------------------------- إعادة استخدام الاتصال وختم البيانات (أداء الويب)
+# فتح اتصال SQLite جديد يكلّف ~12ms (قراءة هيكل القاعدة بمشغلاتها) والصفحة الواحدة تفتح عشرات الاتصالات. عند التفعيل
+# (واجهة الويب فقط) يُعاد استخدام اتصال واحد لكل خيط: نفس المعاملات والحفظ والتراجع تماماً، والاتصال المتداخل (db داخل
+# db) يأخذ اتصالاً مستقلاً كالسابق. سطح المكتب والاختبارات و Turso بلا تغيير.
+_POOL = threading.local()
+_POOL_ON = {"on": False}
+_WRITE_GEN = [0]   # يزيد مع كل حفظ فيه تعديل من هذه العملية (لإبطال ذاكرة القراءة فوراً)
+
+
+def enable_connection_pool(on=True):
+    _POOL_ON["on"] = bool(on)
+
+
+def _pool_acquire():
+    """اتصال هذا الخيط المحفوظ إن كان متاحاً (وليس قيد الاستخدام)، وإلا None فيُفتح اتصال عادي."""
+    if not _POOL_ON["on"] or db_driver() != "sqlite3":
+        return None
+    slot = getattr(_POOL, "slot", None)
+    if slot is not None:
+        conn, path, busy = slot
+        if busy:
+            return None   # db() متداخل: اتصال مستقل كالسابق
+        if path == DB_FILE:
+            _POOL.slot = (conn, path, True)
+            return conn
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _POOL.slot = None
+    conn = _connect()
+    _register_functions(conn)
+    _POOL.slot = (conn, DB_FILE, True)
+    return conn
+
+
+def _pool_release(conn):
+    try:
+        if conn.in_transaction:   # إيقاف/إعادة تشغيل الصفحة أثناء الكتلة: لا يُحفظ شيء (كإغلاق الاتصال سابقاً)
+            conn.rollback()
+        _POOL.slot = (conn, _POOL.slot[1], False)
+    except Exception:  # noqa: BLE001  اتصال معطوب: يُغلق ويُفتح غيره لاحقاً
+        _POOL.slot = None
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def data_stamp():
+    """ختم رخيص يتغير مع أي كتابة في القاعدة — من هذه العملية أو من أي برنامج آخر (سطح المكتب، الاستيراد): زمن وحجم
+    ملف القاعدة وملف WAL، مع عدّاد حفظ هذه العملية. يُستخدم مفتاحاً لذاكرة القراءة في الواجهة فتظهر البيانات الجديدة فوراً."""
+    parts = [_WRITE_GEN[0]]
+    for ext in ("", "-wal"):
+        try:
+            s = os.stat(DB_FILE + ext)
+            parts += [s.st_mtime_ns, s.st_size]
+        except OSError:
+            parts += [0, 0]
+    return tuple(parts)
+
+
 @contextmanager
 def db():
     """اتصال آمن: حفظ تلقائي عند النجاح، تراجع كامل عند أي خطأ، وإغلاق دائماً.
     قبل الحفظ تُنفَّذ COMMIT_HOOKS داخل نفس المعاملة (الترحيل الآلي للدفتر العام)، فالمستند وقيده يُحفظان معاً."""
-    conn = _connect()
+    pooled = _pool_acquire()
+    conn = pooled if pooled is not None else _connect()
     _tune_connection(conn)
-    _register_functions(conn)
+    if pooled is None:
+        _register_functions(conn)
+    before = getattr(conn, "total_changes", None)
     try:
         yield conn
         if conn.in_transaction:
@@ -664,12 +730,18 @@ def db():
                 hook(conn)
             for hook in FINALIZE_HOOKS:
                 hook(conn)
+            _WRITE_GEN[0] += 1
         conn.commit()
+        if before is not None and getattr(conn, "total_changes", before) != before:
+            _WRITE_GEN[0] += 1
     except Exception:
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if pooled is not None:
+            _pool_release(conn)
+        else:
+            conn.close()
 
 
 SCHEMA_SQL = """

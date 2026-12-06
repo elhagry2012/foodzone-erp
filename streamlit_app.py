@@ -56,6 +56,29 @@ def L(text):
 
 
 I.install(st, LANG)
+F.enable_connection_pool()   # اتصال واحد لكل خيط بدل عشرات الاتصالات لكل صفحة (نفس المعاملات والحفظ)
+
+# ذاكرة القراءات الثقيلة (المؤشرات، التقارير، القوائم المالية): المفتاح يشمل ختم البيانات F.data_stamp() الذي يتغير مع
+# أي حفظ أو استيراد — من هذا البرنامج أو من سطح المكتب — فتظهر البيانات الجديدة فوراً، ومع المستخدم وصلاحياته فلا
+# يرى أحد نتيجة محسوبة لصلاحيات غيره. مدة قصوى احتياطية CACHE_TTL.
+CACHE_TTL = 300
+
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=256, show_spinner=False)
+def _cached_call(_fn, fn_key, stamp, who, args, kwargs):
+    return _fn(*args, **kwargs)
+
+
+def cached(fn, *args, **kwargs):
+    u = U() or {}
+    who = (u.get("username") or "", ",".join(sorted(u.get("perms") or ())), bool(u.get("is_admin")))
+    return _cached_call(fn, f"{fn.__module__}.{getattr(fn, '__qualname__', fn.__name__)}", F.data_stamp(), who,
+                        args, kwargs)
+
+
+def run_cached(fn, *args, **kwargs):
+    """مثل run_safe لكن بنتيجة محفوظة حتى يتغير شيء في البيانات (قراءة فقط: لا تُستخدم لأي عملية تكتب)."""
+    return run_safe(cached, fn, *args, **kwargs)
 
 APP_TITLE = F.BRAND_FULL
 SESSION_TIMEOUT_MIN = 30
@@ -535,7 +558,7 @@ img, svg, canvas {{ max-width:100%; }}
 
 /* ---------- موبايل */
 @media (max-width: 640px) {{
-  .block-container {{ padding:.6rem .7rem 3rem; }}
+  .block-container {{ padding:3.75rem .7rem 3rem; }}   /* تحت شريط Streamlit العلوي (60px) لا خلفه */
   [data-testid="stMain"] [data-testid="stHorizontalBlock"] {{ flex-direction:column; gap:.5rem; }}
   [data-testid="stMain"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
   [data-testid="stMain"] [data-testid="stHorizontalBlock"] > [data-testid="column"] {{
@@ -576,6 +599,35 @@ img, svg, canvas {{ max-width:100%; }}
   h3 {{ font-size:1.15rem; }} h4 {{ font-size:1.02rem; }}
   .fz-facts {{ grid-template-columns:1fr 1fr; }}
   .st-key-fz_crumbs .stButton > button, .st-key-fz_chain_nav .stButton > button {{ width:auto; }}
+}}
+
+/* ---------- موبايل وتابلت (≤ 992px): بطاقات الهوية والترويسة مضغوطة (شريط أفقي صغير بدل لوحة تملأ الشاشة) لتبقى
+   المساحة للوحدات ومساحة العمل. الحاسوب (> 992px) بلا أي تغيير. */
+@media (max-width: 992px) {{
+  .fz-login-panel {{ display:flex; align-items:center; gap:14px; text-align:start; padding:10px 14px !important;
+    border-radius:16px !important; min-height:0 !important; }}
+  .fz-login-panel img {{ width:58px !important; max-width:58px !important; flex:none; filter:none; }}
+  .fz-login-panel .ar {{ font-size:1.02rem !important; margin-top:0 !important; line-height:1.3; }}
+  .fz-login-panel .en {{ font-size:.6rem !important; letter-spacing:2px !important; margin-top:2px !important; }}
+  .fz-login-panel::before, .fz-login-panel::after {{ display:none; }}
+  .fz-login-title {{ font-size:1.45rem; margin-top:6px; }}
+  [data-testid="stMain"] .fz-client {{ margin-top:8px; padding:6px 10px; }}
+  .fz-client img {{ width:44px; height:28px; }}
+  .fz-side-brand {{ display:flex; align-items:center; gap:10px; text-align:start; padding:8px 10px !important;
+    margin:0 0 8px !important; border-radius:14px !important; }}
+  .fz-side-brand img {{ width:48px !important; max-width:48px !important; flex:none; filter:none; }}
+  .fz-side-brand .ar {{ font-size:.95rem !important; margin-top:0 !important; }}
+  .fz-side-brand .en {{ font-size:.55rem !important; letter-spacing:1.5px !important; }}
+  .fz-header, [data-testid="stMain"] .fz-header {{ padding:10px 14px !important; border-radius:14px !important;
+    margin-bottom:10px !important; min-height:0 !important; gap:6px !important; }}
+  .fz-header .t {{ font-size:1.08rem !important; line-height:1.3; }}
+  .fz-header .b {{ font-size:.68rem !important; }}
+  .fz-header .u {{ font-size:.74rem !important; padding:3px 10px !important; }}
+  .fz-header::before, .fz-header::after {{ display:none !important; }}
+  /* أخف على أجهزة الجوال: بلا تحريك ولا ظلال متعددة الطبقات مكلفة الرسم أثناء التمرير */
+  [data-testid="stMetric"], .fz-card, .fz-step, .fz-best, .fz-card-row {{ transition:none !important; }}
+  [data-testid="stMain"] [data-testid="stDataFrame"] {{ max-width:100%; overflow-x:auto; }}
+  [data-testid="stMain"] .block-container {{ overflow-x:hidden; }}
 }}
 </style>
 """
@@ -652,6 +704,32 @@ NAME_HINTS = ("الصنف", "الاسم", "اسم", "البيان", "الطرف"
               "Sales rep", "Report", "Fields")
 WRAP_AT = 34          # نص أطول من هذا = تفعيل التفاف النص داخل الخلية (صفوف أعلى)
 CARD_ROWS_MAX = 300   # أقصى صفوف تُعرض كبطاقات على الموبايل
+CARD_ROWS_MOBILE = 120   # على الموبايل/التابلت: بطاقات أقل = صفحة أخف على شبكات الجوال (والباقي بـ «عرض الكل» أو Excel)
+ROWS_LIMIT = 500      # الجداول والتقارير الكبيرة: أول 500 سطر مبدئياً مع زر «عرض كل الصفوف» (سرعة الرسم والتنقل)
+_MOBILE_UA = ("mobi", "android", "iphone", "ipad", "ipod", "tablet", "silk", "kindle", "opera mini")
+
+
+def is_mobile():
+    """متصفح جوال/تابلت (من User-Agent): بطاقات الجداول تُرسل له فقط؛ الحاسوب لا يحمّلها أصلاً (كانت مخفية بالـ CSS)."""
+    try:
+        ua = (st.context.headers.get("User-Agent") or "").lower()
+    except Exception:  # noqa: BLE001  خارج جلسة متصفح (الاختبارات)
+        return False
+    return any(k in ua for k in _MOBILE_UA)
+
+
+def rows_window(n, key, limit=ROWS_LIMIT):
+    """كم سطراً يُعرض من n: الكل لو n ≤ limit أو اختار المستخدم «عرض كل الصفوف»، وإلا أول limit مع شرح وزر."""
+    if not limit or n <= limit:
+        return n
+    c1, c2 = st.columns([3, 1], vertical_alignment="center")
+    show_all = c2.toggle("عرض كل الصفوف", key=key)
+    if LANG() == "en":
+        msg = f"Showing all {n:,} rows." if show_all else f"Showing the first {limit:,} of {n:,} rows for speed."
+    else:
+        msg = f"معروض كل الصفوف ({n:,})." if show_all else f"يُعرض أول {limit:,} سطر من {n:,} لسرعة الصفحة."
+    c1.caption("📄 " + msg)
+    return n if show_all else limit
 
 
 def _is_num_col(df, c, numeric):
@@ -671,7 +749,7 @@ def _cell_text(v, c, money_cols, qty_cols, pct_cols):
     return str(v)
 
 
-def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset()):
+def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset(), max_rows=CARD_ROWS_MAX):
     """نفس بيانات الجدول كبطاقات (تظهر على الموبايل فقط بدلاً من الجدول العريض): لا تمرير أفقي ولا قص للنص."""
     cols = list(df.columns)
     title_col = next((c for c in cols if any(h in str(c) for h in NAME_HINTS)), cols[0])
@@ -679,7 +757,7 @@ def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset
     meta = [(c, "n" if _is_num_col(df, c, numeric) else "", " hl" if c in highlight else "", html.escape(str(c)))
             for c in cols if c != title_col]
     out = ['<div class="fz-cards">']
-    for _, row in df.head(CARD_ROWS_MAX).iterrows():
+    for _, row in df.head(max_rows).iterrows():
         title = html.escape(_cell_text(row[title_col], title_col, money_cols, qty_cols, pct_cols))
         items = []
         for c, cls, hl, k in meta:
@@ -689,15 +767,15 @@ def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset
             items.append(f'<div class="fz-kv{hl}"><span class="k">{k}</span>'
                          f'<span class="v {cls}">{html.escape(v)}</span></div>')
         out.append(f'<div class="fz-card-row"><div class="t">{title or "—"}</div>{"".join(items)}</div>')
-    if len(df) > CARD_ROWS_MAX:
-        out.append(f'<div class="fz-cards-more">يُعرض أول {CARD_ROWS_MAX} سطراً من {len(df):,}. '
+    if len(df) > max_rows:
+        out.append(f'<div class="fz-cards-more">يُعرض أول {max_rows} سطراً من {len(df):,}. '
                    'لعرض الكل افتح الصفحة على شاشة أعرض أو نزّل Excel.</div>')
     out.append("</div>")
     return "".join(out)
 
 
 def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True, select_key=None, multi=False,
-          cards=None, highlight=(), quick_view=None, qv_key=None):
+          cards=None, highlight=(), quick_view=None, qv_key=None, limit=ROWS_LIMIT):
     """جدول تفاعلي موحد لكل البرنامج:
     - المحاذاة: العنوان والبيانات بنفس المحاذاة (يمين للعربي) فتقع القيم تحت عناوينها مباشرة.
     - النصوص الطويلة (البند، اسم الحساب، الملاحظات...): أعمدة عريضة + التفاف النص داخل الخلية بدون قص.
@@ -719,6 +797,13 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
         for c in df.columns:
             if c not in numeric_en and df[c].dtype == object:
                 df[c] = df[c].map(lambda v: L(v) if isinstance(v, str) else v)
+    # جدول كبير: أول limit سطر مبدئياً (الفهارس المختارة كما هي لأن العرض من البداية) مع زر «عرض كل الصفوف»
+    win_key = select_key or qv_key or f"t{st.session_state.get('_tbl_seq', 0) + 1}"
+    n_show = rows_window(len(df), f"fzall_{win_key}", limit)
+    if n_show < len(df):
+        df = df.head(n_show)
+        if quick_view is not None:
+            quick_view = list(quick_view)[:n_show]
     seen = {}
     cols = []
     for c in df.columns:  # أسماء أعمدة مكررة تكسر التنسيق: نميزها بمسافة غير مرئية
@@ -789,6 +874,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
     if height:
         kwargs["height"] = height
     show_cards = (not select_key and not eye_key) if cards is None else cards
+    show_cards = show_cards and is_mobile()   # الحاسوب لا يحتاج البطاقات (كانت تُرسل وتُخفى): DOM أخف وتنقل أسرع
     _drop_stale_selection(eye_key or select_key, len(df))
     st.session_state["_tbl_seq"] = st.session_state.get("_tbl_seq", 0) + 1
     box = st.container(key=f"fzt_{'c' if show_cards else 'n'}_{st.session_state['_tbl_seq']}")
@@ -807,7 +893,8 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
             st.dataframe(styler, **kwargs)
             rows = None
         if show_cards:
-            st.markdown(_cards_html(raw, set(money_cols), set(qty_cols), set(pct_cols), numeric, set(highlight)),
+            st.markdown(_cards_html(raw, set(money_cols), set(qty_cols), set(pct_cols), numeric, set(highlight),
+                                    CARD_ROWS_MOBILE),
                         unsafe_allow_html=True)
     if rows is not None:   # فهارس صالحة فقط (0 <= i < عدد الصفوف) — كل من يستخدم rows[sel[0]] آمن
         rows = [i for i in rows if isinstance(i, int) and 0 <= i < len(df)]
@@ -988,8 +1075,8 @@ def login_page():
     with right:
         uri = logo_data_uri(420)
         img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else f'<div class="ar" style="font-size:2.4rem">{F.BRAND_AR}</div>'
-        st.markdown(f'<div class="fz-login-panel">{img}<div class="ar">{F.BRAND_AR}</div>'
-                    f'<div class="en">{F.BRAND_EN.upper()}</div></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="fz-login-panel">{img}<div class="txt"><div class="ar">{F.BRAND_AR}</div>'
+                    f'<div class="en">{F.BRAND_EN.upper()}</div></div></div>', unsafe_allow_html=True)
         st.markdown(client_card_html(), unsafe_allow_html=True)
     with left:
         lang_switcher("ui_lang_login")
@@ -1053,7 +1140,7 @@ BEST_CARDS = [("customer", "🏆", "أفضل عميل", "أعلى صافي مب�
 
 
 def dashboard_bests_cards():
-    ok, b = run_safe(F.insights.dashboard_bests)
+    ok, b = run_cached(F.insights.dashboard_bests)
     if not ok:
         return
     cards = []
@@ -1071,7 +1158,7 @@ def dashboard_bests_cards():
 
 
 def expense_details_box(d1, d2, key):
-    ok, res = run_safe(F.insights.expense_details, d1, d2)
+    ok, res = run_cached(F.insights.expense_details, d1, d2)
     if not ok:
         return
     rows, total = res
@@ -1099,7 +1186,7 @@ def stagnant_section():
     choice = c1.segmented_control("فترة الركود", ["30", "60", "90", "مخصص"], default="30", required=True,
                                   key="stale_choice", format_func=lambda x: f"{x} يوماً" if x.isdigit() else "عدد مخصص")
     days = int(choice) if choice and choice.isdigit() else int(c2.number_input("عدد الأيام", 1, 3650, 120, key="stale_days"))
-    ok, res = run_safe(F.insights.stagnant_out_items, days)
+    ok, res = run_cached(F.insights.stagnant_out_items, days)
     if not ok:
         return
     rows, value = res
@@ -1132,7 +1219,7 @@ def page_dashboard():
                 c.button(t, key=f"quick_{k}", width="stretch", on_click=go_discount, args=(k.split(".")[0],))
             else:
                 c.button(t, key=f"quick_{k}", width="stretch", on_click=go_to, args=(k,))
-    ok, m = run_safe(F.fetch_dashboard_metrics)
+    ok, m = run_cached(F.fetch_dashboard_metrics)
     if not ok:
         return
     fin = can_fin("customer") and can_fin("supplier")
@@ -1156,14 +1243,19 @@ def page_dashboard():
                f"{m['opex_selling']:,.2f} + إدارية وعمومية (5) {m['opex_admin']:,.2f} + أخرى (41125…) {m['opex_other']:,.2f}")
     for w in m.get("warnings") or []:
         st.warning(w)
-    with st.expander(f"💸 إجمالي المصروفات التشغيلية {money(m['expenses'])} ر.س — التفاصيل بالحساب (👁️ للحركات)"):
-        expense_details_box(F.DASH_FROM, date.today().isoformat(), "dash")
+    # المحتوى الثقيل داخل المطويات يُحسب فقط عند فتحها (لا مع كل تحديث للصفحة)
+    exp_box = st.expander(f"💸 إجمالي المصروفات التشغيلية {money(m['expenses'])} ر.س — التفاصيل بالحساب (👁️ للحركات)",
+                          key="dash_exp_box", on_change="rerun")
+    if exp_box.open:
+        with exp_box:
+            expense_details_box(F.DASH_FROM, date.today().isoformat(), "dash")
     stagnant_section()
-    with st.expander("ℹ️ مصادر الأرقام ومطابقة قائمة الدخل مع HansaWorld"):
-        for key in ("dash_src", "hw_pl"):
+    src_box = st.expander("ℹ️ مصادر الأرقام ومطابقة قائمة الدخل مع HansaWorld", key="dash_src_box", on_change="rerun")
+    for key in (("dash_src", "hw_pl") if src_box.open else ()):
+        with src_box:
             if key not in F.REPORT_INDEX:
                 continue
-            ok_r, rep = run_safe(F.REPORT_INDEX[key][1], {})
+            ok_r, rep = run_cached(F.REPORT_INDEX[key][1], {})
             if not ok_r:
                 continue
             st.markdown(f"#### {rep.title}")
@@ -1172,7 +1264,7 @@ def page_dashboard():
             for n in rep.notes:
                 st.caption(n)
 
-    ok, ch = run_safe(F.fetch_dashboard_charts, 6)
+    ok, ch = run_cached(F.fetch_dashboard_charts, 6)
     if ok:
         keys, sales, purch = ch["flow"]
         c1, c2 = st.columns(2)
@@ -2193,7 +2285,7 @@ def reports_body():
                                           format_func=lambda c: f"{c} - {custs[c]}" if c else "كل العملاء")
     if d1 > d2:
         return
-    ok, rep = run_safe(F.run_report, key, params)
+    ok, rep = run_cached(F.run_report, key, params)
     if not ok:
         return
     extra = f"_{params['mode']}{int(params['nonzero'])}{int(params['shared_only'])}" if key in F.PARTY_REPORTS else ""
@@ -2256,7 +2348,10 @@ def render_report(rep, dl_key, height=None, key=None, quick_view=None):
     for alert in getattr(rep, "alerts", None) or ():   # سطور معزولة غير مكتملة البيانات (مثل فواتير بلا أصناف)
         st.warning(alert)
     cols = [h for h, _ in rep.columns]
-    rows = list(rep.rows) + ([rep.total] if rep.total else [])
+    shown = rows_window(len(rep.rows), f"fzall_rep_{dl_key}")   # التقارير الكبيرة: أول ROWS_LIMIT سطر + الإجمالي دائماً
+    rows = list(rep.rows[:shown]) + ([rep.total] if rep.total else [])
+    if quick_view is not None:
+        quick_view = list(quick_view)[:shown]
     df = pd.DataFrame([[F.fmt_cell(v, k) if k in ("t",) or isinstance(v, str) else v
                         for v, (_, k) in zip(r, rep.columns)] for r in rows], columns=cols)
     kinds = dict(rep.columns)
@@ -2270,12 +2365,14 @@ def render_report(rep, dl_key, height=None, key=None, quick_view=None):
                                                if key != "due_inv" else "تفاصيل الفاتورة وسدادها."))
     sel = table(df, money_cols=[c for c, k in kinds.items() if k == "m"], qty_cols=[c for c, k in kinds.items() if k == "q"],
                 pct_cols=[c for c, k in kinds.items() if k == "p"], height=height or min(560, 60 + 35 * len(df)),
-                select_key=sel_key, cards=True if drill else None, reverse=not getattr(rep, "ltr", False),
+                select_key=sel_key, cards=True if drill else None, reverse=not getattr(rep, "ltr", False), limit=None,
                 highlight=[cols[i] for i in getattr(rep, "highlight", ())],
                 quick_view=(quick_view + [None] * (len(df) - len(quick_view))) if quick_view is not None else None,
                 qv_key=f"qv_{dl_key}" if quick_view is not None else None)
     if drill:
         idx = sel[0] if sel else None
+        if idx is not None and idx >= shown:   # سطر الإجمالي (بعد الصفوف المعروضة) لا يُفتح
+            idx = None
         if open_once(sel_key, idx):
             _drill(key, rep, idx)
         # بديل مريح للمس (يظهر على كل الشاشات، وأساسي على الموبايل حيث يُعرض التقرير كبطاقات)
@@ -3339,7 +3436,7 @@ def page_ledger():
     d1, d2 = date_range("gl", start=date(date.today().year, 1, 1))
     if d1 > d2:
         return
-    ok, rep = run_safe(F.run_report, key, dict(d_from=d1, d_to=d2))
+    ok, rep = run_cached(F.run_report, key, dict(d_from=d1, d_to=d2))
     if ok:
         render_report(rep, f"{key}_{d1}_{d2}")
 
@@ -3453,7 +3550,7 @@ def page_ifrs():
     d1, d2 = date_range("ifrs", start=date(date.today().year, 1, 1))
     if d1 > d2:
         return
-    ok, fs = run_safe(F.ifrs_statements, d1, d2)
+    ok, fs = run_cached(F.ifrs_statements, d1, d2)
     if not ok:
         return
     ch = fs["checks"]
@@ -3518,7 +3615,7 @@ def page_ifrs():
                            f"البادئات من الإعداد «{F.IFRS_MAP_SETTING}».")
             _fs_export(fs, "notes", d1, d2)
         with n3:
-            ok, rep = run_safe(F.run_report, "gl_tb", dict(d_from=d1, d_to=d2))
+            ok, rep = run_cached(F.run_report, "gl_tb", dict(d_from=d1, d_to=d2))
             if ok:
                 render_report(rep, f"ifrs_tb_{d1}_{d2}")
         with n4:
@@ -3567,7 +3664,7 @@ def page_planning():
         gran = c2.selectbox("التجميع", ["شهري", "أسبوعي"], key="cf_gran")
         view = c3.selectbox("العرض", ["التوقع المجمع", "الفواتير المفتوحة بالاستحقاق"], key="cf_view")
         key = "cf_forecast" if view == "التوقع المجمع" else "due_inv"
-        ok, rep = run_safe(F.run_report, key, dict(d_to=to.isoformat(), group="month" if gran == "شهري" else "day"))
+        ok, rep = run_cached(F.run_report, key, dict(d_to=to.isoformat(), group="month" if gran == "شهري" else "day"))
         if ok:
             if key == "cf_forecast" and rep.rows:
                 low = min(r[5] for r in rep.rows)
@@ -3581,7 +3678,7 @@ def page_planning():
         st.divider()
         d1, d2 = date_range("bva", start=date(date.today().year, 1, 1))
         if d1 <= d2:
-            ok, rep = run_safe(F.run_report, "bva", dict(d_from=d1, d_to=d2))
+            ok, rep = run_cached(F.run_report, "bva", dict(d_from=d1, d_to=d2))
             if ok:
                 render_report(rep, f"bva_{d1}_{d2}")
     with t3:
@@ -3601,7 +3698,7 @@ def page_planning():
         st.caption("الحد الائتماني ومدة السداد والسياسة لكل عميل من صفحة «العملاء». سياسة «المنع» تطبَّق في المحرك على أوامر "
                    "البيع وأذون التسليم في كل الواجهات، ويتجاوزها مدير النظام فقط.")
         if can_fin("customer"):
-            ok, rep = run_safe(F.run_report, "credit", dict(d_from=F.today(), d_to=F.today()))
+            ok, rep = run_cached(F.run_report, "credit", dict(d_from=F.today(), d_to=F.today()))
             if ok:
                 render_report(rep, f"credit_{F.today()}", key="credit")
 
@@ -3759,7 +3856,7 @@ def cash_movements_box():
                                      format_func=lambda x: x or "الكل")
     if d1 > d2:
         return
-    ok, rep = run_safe(F.run_report, "cash_moves", dict(d_from=d1, d_to=d2, account=acc, direction=direction or ""))
+    ok, rep = run_cached(F.run_report, "cash_moves", dict(d_from=d1, d_to=d2, account=acc, direction=direction or ""))
     if ok:
         render_report(rep, f"cmv_{d1}_{d2}_{acc}_{direction}")
 
@@ -5125,8 +5222,8 @@ def theme_switcher():
 def sidebar_brand():
     uri = logo_data_uri(300)
     img = f'<img src="{uri}" alt="ELHAGRY"/>' if uri else ""
-    st.markdown(f'<div class="fz-side-brand">{img}<div class="ar">{F.BRAND_AR}</div>'
-                f'<div class="en">{F.BRAND_EN.upper()}</div></div>' + client_card_html(), unsafe_allow_html=True)
+    st.markdown(f'<div class="fz-side-brand">{img}<div class="txt"><div class="ar">{F.BRAND_AR}</div>'
+                f'<div class="en">{F.BRAND_EN.upper()}</div></div></div>' + client_card_html(), unsafe_allow_html=True)
 
 
 def main():
