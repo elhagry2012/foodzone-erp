@@ -84,6 +84,76 @@ THEMES = {
         edge="#c8d3e6", tint="#eff5ff")),
 }
 
+MODES = ("light", "dark")
+LANGS = ("ar", "en")
+DEFAULT_LANG = "ar"
+MODE_NAMES = {"ar": {"light": "☀️ فاتح", "dark": "🌙 داكن"}, "en": {"light": "☀️ Light", "dark": "🌙 Dark"}}
+THEME_NAMES_EN = {
+    "default": "🔵🟡 Default (royal navy)", "charcoal_gold": "⚫🟡 Charcoal and gold", "midnight": "🔵⚪ Midnight blue",
+    "emerald_copper": "🟢🟠 Emerald and copper", "graphite_burgundy": "⚫🔴 Graphite and burgundy",
+    "daylight": "⚪🔵 Daylight"}
+
+
+def _light(base, page_bg, glow, side_end, muted):
+    """النسخة الفاتحة لثيم داكن: خلفية وقائمة جانبية فاتحتان بنص داكن، والترويسات والأزرار والبطاقات بألوان الثيم نفسها
+    (يبقى العمق ثلاثي الأبعاد والتباين العالي)."""
+    return dict(base, dark=False,
+                page=f"radial-gradient(1100px 520px at 105% -8%, {glow} 0%, transparent 60%), "
+                     f"radial-gradient(900px 480px at -8% 108%, {glow} 0%, transparent 58%), {page_bg}",
+                page_ink=base["paper_ink"], page_muted=muted, heading=base["paper_head"],
+                side=f"linear-gradient(185deg, #ffffff 0%, {page_bg} 55%, {side_end} 100%)",
+                side_ink=base["paper_ink"], side_muted=muted)
+
+
+# النسخة الأخرى لكل ثيم (غير وضعه الأصلي): الثيمات الداكنة ← فاتح، والفاتحة (الافتراضي والنهاري) ← داكن
+ALT = {
+    "default": dict(
+        dark=True,
+        page="radial-gradient(1100px 560px at 108% -10%, rgba(30,64,175,.28) 0%, transparent 60%), "
+             "radial-gradient(900px 520px at -10% 110%, rgba(226,184,92,.12) 0%, transparent 58%), "
+             "linear-gradient(160deg, #0f2350 0%, #0b1a3d 50%, #060f24 100%)",
+        page_ink="#eef2fb", page_muted="#b3c0dc", heading="#f3d78b",
+        side="linear-gradient(185deg, #13306b 0%, #0b1e3f 50%, #060f22 100%)", side_ink="#e3e9f3", side_muted="#c9b27a",
+        head="linear-gradient(120deg, #060f22 0%, #0b1e3f 40%, #1e40af 82%, #2f5fd0 100%)", head_solid="#0b1e3f",
+        primary="linear-gradient(180deg, #4b7be6 0%, #1e40af 52%, #142d7c 100%)", primary_solid="#1e40af",
+        on_primary="#ffffff", shadow="rgba(30,64,175,.6)",
+        accent="#e2b85c", accent_lt="#f3d78b", paper_ink="#0f172a", paper_head="#1e3a8a",
+        paper="linear-gradient(160deg, #ffffff 0%, #f6f8fd 55%, #eceff8 100%)", paper_solid="#f8f9fe",
+        edge="#b9c4de", tint="#eef3ff"),
+    "daylight": dict(
+        dark=True,
+        page="radial-gradient(1100px 560px at 108% -10%, rgba(14,165,233,.20) 0%, transparent 60%), "
+             "radial-gradient(900px 520px at -10% 110%, rgba(37,99,235,.14) 0%, transparent 58%), "
+             "linear-gradient(160deg, #1b2537 0%, #121a29 50%, #0b111c 100%)",
+        page_ink="#e8eef7", page_muted="#a9b6c9", heading="#7dd3fc",
+        side="linear-gradient(185deg, #1e293b 0%, #131b2b 55%, #0a101b 100%)", side_ink="#e2e8f0", side_muted="#94a3b8",
+        head="linear-gradient(120deg, #0a101b 0%, #1e293b 40%, #1d4ed8 82%, #3b82f6 100%)", head_solid="#1e293b",
+        primary="linear-gradient(180deg, #4f8df7 0%, #2563eb 52%, #1d4fc4 100%)", primary_solid="#2563eb",
+        on_primary="#ffffff", shadow="rgba(37,99,235,.55)",
+        accent="#0ea5e9", accent_lt="#7dd3fc", paper_ink="#0f172a", paper_head="#1e40af",
+        paper="linear-gradient(160deg, #ffffff 0%, #f7f9fd 60%, #eef2f9 100%)", paper_solid="#ffffff",
+        edge="#c8d3e6", tint="#eff5ff"),
+    "charcoal_gold": _light(THEMES["charcoal_gold"][1], "#fbf8f1", "rgba(212,175,55,.10)", "#f1e9d8", "#6b5d40"),
+    "midnight": _light(THEMES["midnight"][1], "#f6f9ff", "rgba(59,130,246,.09)", "#e4ecfb", "#475569"),
+    "emerald_copper": _light(THEMES["emerald_copper"][1], "#f5fbf8", "rgba(16,185,129,.09)", "#e2f1ea", "#4b6359"),
+    "graphite_burgundy": _light(THEMES["graphite_burgundy"][1], "#fbf8f8", "rgba(159,29,58,.07)", "#efe7e8", "#5d5254"),
+}
+
+
+def native_mode(key):
+    """الوضع الأصلي للثيم (كما كان قبل إضافة الوضعين): الافتراضي والنهاري فاتحان، والباقي داكن."""
+    pal = THEMES.get(key, THEMES[DEFAULT_THEME])[1]
+    return "dark" if pal and pal.get("dark") else "light"
+
+
+def palette(key, mode=None):
+    """لوحة الثيم في الوضع المطلوب (None = الوضع الأصلي). الافتراضي الفاتح = None (التصميم الأصلي بلا طبقة)."""
+    key = key if key in THEMES else DEFAULT_THEME
+    if mode not in MODES or mode == native_mode(key):
+        return THEMES[key][1]
+    return ALT[key]
+
+
 # أسطح «الورق» الفاتحة: ما بداخلها يعود للنص الداكن
 _PAPER = ('[data-testid="stForm"]', '[data-testid="stExpander"]', '[data-testid="stMetric"]', '[data-testid="stAlert"]',
           '.fz-card', '.fz-step', '.fz-fact', '.fz-best', '.fz-policy', '.fz-fs-card', '.fz-card-row', '.fz-client',
@@ -91,13 +161,15 @@ _PAPER = ('[data-testid="stForm"]', '[data-testid="stExpander"]', '[data-testid=
           '[data-testid="stFileUploaderDropzone"]', '[data-testid="stButtonGroup"]', '.fz-income', 'table.fz-fs')
 
 
-def theme_names():
+def theme_names(lang=DEFAULT_LANG):
+    if lang == "en":
+        return {k: THEME_NAMES_EN.get(k, k) for k in THEMES}
     return {k: v[0] for k, v in THEMES.items()}
 
 
-def theme_css(key):
-    """طبقة CSS للثيم (نص فارغ للافتراضي أو لمفتاح غير معروف)."""
-    pal = THEMES.get(key, THEMES[DEFAULT_THEME])[1]
+def theme_css(key, mode=None):
+    """طبقة CSS للثيم في الوضع المطلوب (None = الوضع الأصلي). نص فارغ للافتراضي الفاتح أو لمفتاح غير معروف."""
+    pal = palette(key, mode)
     if not pal:
         return ""
     p = pal
@@ -156,14 +228,14 @@ table.fz-fs tr.head td {{ background:{p['primary']} !important; color:var(--th-o
 .stButton > button[kind="primary"], .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"],
 [data-testid="stMain"] [data-testid="stTab"][aria-selected="true"], [role="dialog"] [data-testid="stTab"][aria-selected="true"],
 [data-testid="stMain"] [data-testid="stRadioOption"]:has(input:checked),
-[data-testid="stMain"] [data-testid="stButtonGroup"] button[kind*="Active"],
+[data-testid="stMain"] [data-testid="stButtonGroup"] :is(button[kind*="Active"], button[aria-checked="true"]),
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] {{
   background:var(--grad) !important; color:var(--th-on-primary) !important; border-color:{p['primary_solid']} !important;
   border-bottom-color:{p['accent']} !important; }}
 .stButton > button[kind="primary"] p, .stFormSubmitButton > button[data-testid="stBaseButton-primaryFormSubmit"] p,
 [data-testid="stMain"] [data-testid="stTab"][aria-selected="true"] p, [role="dialog"] [data-testid="stTab"][aria-selected="true"] p,
 [data-testid="stMain"] [data-testid="stRadioOption"]:has(input:checked) p,
-[data-testid="stMain"] [data-testid="stButtonGroup"] button[kind*="Active"] p,
+[data-testid="stMain"] [data-testid="stButtonGroup"] :is(button[kind*="Active"], button[aria-checked="true"]) p,
 [data-testid="stSidebar"] [class*="st-key-nav_btn_"] button[data-testid="stBaseButton-primary"] p {{
   color:var(--th-on-primary) !important; }}
 .stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {{
@@ -219,8 +291,49 @@ def save_theme(data_dir, username, key):
     if username:
         users[username] = key
     d.update(users=users, last=key)
+    _write(data_dir, d)
+
+
+def _write(data_dir, d):
+    """كتابة ذرية لملف التفضيلات (لا يتلف لو انقطع التشغيل أثناء الحفظ)."""
     os.makedirs(data_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=data_dir, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(d, fh, ensure_ascii=False, indent=1)
     os.replace(tmp, _prefs_path(data_dir))
+
+
+def saved_ui(data_dir, username=None):
+    """تفضيلات العرض كاملة: {theme, mode, lang}. الوضع الغائب = الوضع الأصلي للثيم، واللغة الغائبة = العربية.
+    للمستخدم ما حفظه، وإلا آخر اختيار على هذا الجهاز (لشاشة الدخول)."""
+    d = load_prefs(data_dir)
+    theme = saved_theme(data_dir, username)
+    ui = d.get("ui") if isinstance(d.get("ui"), dict) else {}
+    mine = ui.get(username) if username and isinstance(ui.get(username), dict) else {}
+    last = d.get("ui_last") if isinstance(d.get("ui_last"), dict) else {}
+    mode = mine.get("mode") or last.get("mode")
+    lang = mine.get("lang") or last.get("lang")
+    return dict(theme=theme, mode=mode if mode in MODES else native_mode(theme),
+                lang=lang if lang in LANGS else DEFAULT_LANG)
+
+
+def save_ui(data_dir, username, theme=None, mode=None, lang=None):
+    """يحفظ ما تغيّر من الثيم/الوضع/اللغة للمستخدم (ولآخر اختيار على الجهاز). ملف عرض فقط خارج قاعدة البيانات."""
+    if theme is not None:
+        save_theme(data_dir, username, theme)
+    if mode is None and lang is None:
+        return
+    if mode is not None and mode not in MODES:
+        raise ValueError(mode)
+    if lang is not None and lang not in LANGS:
+        raise ValueError(lang)
+    d = load_prefs(data_dir)
+    ui = d.get("ui") if isinstance(d.get("ui"), dict) else {}
+    last = d.get("ui_last") if isinstance(d.get("ui_last"), dict) else {}
+    for target in ([ui.setdefault(username, {})] if username else []) + [last]:
+        if mode is not None:
+            target["mode"] = mode
+        if lang is not None:
+            target["lang"] = lang
+    d.update(ui=ui, ui_last=last)
+    _write(data_dir, d)

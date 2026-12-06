@@ -38,6 +38,24 @@ def _secrets_to_env():
 _secrets_to_env()
 import elhagry_core as F  # noqa: E402
 import ui_themes as T  # noqa: E402   (ثيمات العرض فقط)
+import ui_i18n as I  # noqa: E402   (لغة الواجهة AR / EN: عرض فقط)
+
+
+def LANG():
+    """لغة واجهة هذه الجلسة (تُحدَّد مرة لكل تشغيل في apply_theme من تفضيلات المستخدم)."""
+    try:
+        lang = st.session_state.get("_ui_lang")
+    except Exception:  # noqa: BLE001  خارج جلسة Streamlit
+        return I.DEFAULT_LANG
+    return lang if lang in I.LANGS else I.DEFAULT_LANG
+
+
+def L(text):
+    """ترجمة نص للغة الواجهة (للنصوص المركبة يدوياً في HTML)."""
+    return I.tr(text, LANG())
+
+
+I.install(st, LANG)
 
 APP_TITLE = F.BRAND_FULL
 SESSION_TIMEOUT_MIN = 30
@@ -433,6 +451,17 @@ input[type="number"] {{ direction:ltr; text-align:right; font-family:var(--font-
 [data-testid="stSidebar"] .st-key-ui_theme_pick :is(input, svg, [data-baseweb="select"] *) {{ color:#0f172a !important;
   -webkit-text-fill-color:#0f172a !important; opacity:1 !important; }}
 [data-testid="stSidebar"] .st-key-ui_theme_pick {{ margin-bottom:6px; }}
+/* مبدّلا اللغة (AR / EN) والوضع (فاتح / داكن): غير المختار أبيض بنص داكن، والمختار بلون الثيم بنص أبيض — بكل الثيمات */
+:is([data-testid="stSidebar"], [data-testid="stMain"]) :is(.st-key-ui_lang_pick, .st-key-ui_mode_pick, .st-key-ui_lang_login) button[data-variant] {{
+  background:#ffffff !important; border:1px solid rgba(243,215,139,.55) !important; min-height:2.1rem; }}
+:is([data-testid="stSidebar"], [data-testid="stMain"]) :is(.st-key-ui_lang_pick, .st-key-ui_mode_pick, .st-key-ui_lang_login) button[data-variant] :is(p, span, div) {{
+  color:#0f172a !important; font-weight:800 !important; }}
+:is([data-testid="stSidebar"], [data-testid="stMain"]) :is(.st-key-ui_lang_pick, .st-key-ui_mode_pick, .st-key-ui_lang_login) button[aria-checked="true"] {{
+  background:var(--grad) !important; border-color:{GOLD} !important; }}
+:is([data-testid="stSidebar"], [data-testid="stMain"]) :is(.st-key-ui_lang_pick, .st-key-ui_mode_pick, .st-key-ui_lang_login) button[aria-checked="true"] :is(p, span, div) {{
+  color:var(--th-on-primary, #ffffff) !important; }}
+[data-testid="stSidebar"] .st-key-ui_lang_pick [data-testid="stWidgetLabel"] p {{ color:inherit !important;
+  font-weight:800 !important; opacity:.95; }}
 [data-testid="stSidebar"] .st-key-logout_btn button:hover {{ background:rgba(239,68,68,.18) !important; border-color:rgba(239,68,68,.5) !important; }}
 
 /* ---------- محدد الأقسام داخل الصفحات (أزرار حبوب) */
@@ -617,7 +646,10 @@ def money(v):
 
 
 NAME_HINTS = ("الصنف", "الاسم", "اسم", "البيان", "الطرف", "العميل", "المورد", "الحساب", "الحركة", "البند", "الملاحظات",
-              "ملاحظات", "الوصف", "المندوب", "التقرير", "الحقول", "القيمة")
+              "ملاحظات", "الوصف", "المندوب", "التقرير", "الحقول", "القيمة",
+              # نفس الأعمدة بعد ترجمتها (واجهة EN)
+              "Item", "Name", "Description", "Party", "Customer", "Supplier", "Account", "Movement", "Notes",
+              "Sales rep", "Report", "Fields")
 WRAP_AT = 34          # نص أطول من هذا = تفعيل التفاف النص داخل الخلية (صفوف أعلى)
 CARD_ROWS_MAX = 300   # أقصى صفوف تُعرض كبطاقات على الموبايل
 
@@ -678,6 +710,15 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
         _drop_stale_selection(select_key or (qv_key if quick_view is not None else None), 0)
         st.caption("لا توجد بيانات.")
         return [] if select_key else None
+    if LANG() == "en":   # عرض فقط: عناوين الأعمدة والقيم النصية المعروفة بالإنجليزية (ترتيب الصفوف وفهارسها كما هي)
+        names = {c: L(c) if isinstance(c, str) else c for c in df.columns}
+        df = df.rename(columns=names)
+        money_cols, qty_cols, pct_cols, highlight = ([names.get(c, c) for c in grp]
+                                                     for grp in (money_cols, qty_cols, pct_cols, highlight))
+        numeric_en = set(money_cols) | set(qty_cols) | set(pct_cols)
+        for c in df.columns:
+            if c not in numeric_en and df[c].dtype == object:
+                df[c] = df[c].map(lambda v: L(v) if isinstance(v, str) else v)
     seen = {}
     cols = []
     for c in df.columns:  # أسماء أعمدة مكررة تكسر التنسيق: نميزها بمسافة غير مرئية
@@ -693,7 +734,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
         elif df[c].dtype == object:
             df[c] = df[c].map(lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v)) else v)
     raw = df
-    if reverse:
+    if reverse and LANG() != "en":   # RTL: أول عمود منطقي يميناً؛ في الإنجليزية يبقى يساراً كترتيبه الطبيعي
         df = df[list(reversed(df.columns))]
     if eye_key:   # العين دائماً أول عمود (بجوار مربع اختيار الصف) مهما كانت الأعمدة المثبتة الأخرى
         df = df.copy()
@@ -737,7 +778,8 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
         if first in text_cols and first != main and int(raw[first].astype(str).str.len().max() or 0) <= 14:
             pin.add(first)
     for c in df.columns:
-        config[c] = st.column_config.Column(width=widths[c][0], alignment="right", pinned=True if c in pin else None)
+        align = "left" if LANG() == "en" and not _is_num_col(df, c, numeric) else "right"
+        config[c] = st.column_config.Column(width=widths[c][0], alignment=align, pinned=True if c in pin else None)
     if eye_key:
         config[EYE_COL] = st.column_config.TextColumn(EYE_COL, width=48, pinned=True, alignment="center",
                                                       help="معاينة سريعة: انقر العين لعرض كل التفاصيل في نافذة عائمة")
@@ -950,6 +992,7 @@ def login_page():
                     f'<div class="en">{F.BRAND_EN.upper()}</div></div>', unsafe_allow_html=True)
         st.markdown(client_card_html(), unsafe_allow_html=True)
     with left:
+        lang_switcher("ui_lang_login")
         st.markdown(f'<div class="fz-login-title">تسجيل الدخول</div>'
                     f'<div class="fz-login-sub">أهلاً بك في {F.BRAND_AR}</div>', unsafe_allow_html=True)
         with st.form("login", clear_on_submit=False):
@@ -4991,42 +5034,92 @@ NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخ
               ("الإدارة", ["company", "users", "audit"])]
 
 
-def current_theme():
-    """ثيم الجلسة: المحفوظ للمستخدم (أو آخر ثيم على هذا الجهاز لشاشة الدخول)، أو اختيار لم يُحفظ لتعذّر الكتابة."""
+def current_ui():
+    """تفضيلات العرض للجلسة {theme, mode, lang}: المحفوظة للمستخدم (أو آخر اختيار على هذا الجهاز لشاشة الدخول)،
+    مع أي اختيار لم يُحفظ لتعذّر الكتابة (مجلد للقراءة فقط). ملف عرض فقط: لا يمس قاعدة البيانات أو القيود."""
+    u = U()
+    ui = T.saved_ui(F.DATA_DIR, u["username"] if u else None)
     unsaved = st.session_state.get("_theme_unsaved")
     if unsaved in T.THEMES:
-        return unsaved
-    u = U()
-    return T.saved_theme(F.DATA_DIR, u["username"] if u else None)
+        ui["theme"] = unsaved
+    ui.update({k: v for k, v in (st.session_state.get("_ui_unsaved") or {}).items() if v})
+    return ui
+
+
+def current_theme():
+    return current_ui()["theme"]
 
 
 def apply_theme():
-    css = T.theme_css(current_theme())
+    ui = current_ui()
+    st.session_state["_ui_lang"] = ui["lang"]
+    css = T.theme_css(ui["theme"], ui["mode"]) + I.direction_css(ui["lang"])
     if css:
         st.html(css)
 
 
-def _on_theme_change():
-    key = st.session_state.get("ui_theme_pick")
-    if key not in T.THEMES:
-        return
+def _save_ui(**change):
     u = U()
     try:
-        T.save_theme(F.DATA_DIR, u["username"] if u else None, key)
-        st.session_state.pop("_theme_unsaved", None)
-    except OSError:   # مجلد للقراءة فقط: يبقى الثيم لهذه الجلسة
-        st.session_state["_theme_unsaved"] = key
+        T.save_ui(F.DATA_DIR, u["username"] if u else None, **change)
+        if "theme" in change:
+            st.session_state.pop("_theme_unsaved", None)
+    except OSError:   # مجلد للقراءة فقط: يبقى الاختيار لهذه الجلسة
+        change = dict(change)
+        if "theme" in change:
+            st.session_state["_theme_unsaved"] = change.pop("theme")
+        st.session_state.setdefault("_ui_unsaved", {}).update(change)
+
+
+def _on_theme_change():
+    key = st.session_state.get("ui_theme_pick")
+    if key in T.THEMES:   # الثيم الجديد يبدأ بوضعه الأصلي، ثم يقلبه المستخدم فاتح/داكن كما يشاء
+        mode = T.native_mode(key)
+        _save_ui(theme=key, mode=mode)
+        st.session_state["ui_mode_pick"] = mode
+
+
+def _on_mode_change():
+    mode = st.session_state.get("ui_mode_pick")
+    if mode in T.MODES:
+        _save_ui(mode=mode)
+
+
+def _on_lang_change():
+    lang = st.session_state.get("ui_lang_pick")
+    if lang in I.LANGS:
+        _save_ui(lang=lang)
+        st.session_state["_ui_lang"] = lang
+
+
+def lang_switcher(key="ui_lang_pick"):
+    """مبدّل اللغة AR / EN: واضح في أعلى القائمة الجانبية (وفي شاشة الدخول)، يُحفظ للمستخدم ويقلب اتجاه الصفحة."""
+    cur = current_ui()["lang"]
+    st.segmented_control("اللغة / Language", list(I.LANGS), default=cur, format_func=I.LANG_LABELS.get, key=key,
+                         on_change=_on_lang_change if key == "ui_lang_pick" else _on_login_lang_change,
+                         required=True, width="stretch",
+                         help="العربية (من اليمين لليسار) / English (left to right)")
+
+
+def _on_login_lang_change():
+    lang = st.session_state.get("ui_lang_login")
+    if lang in I.LANGS:
+        _save_ui(lang=lang)
+        st.session_state["_ui_lang"] = lang
 
 
 def theme_switcher():
-    """اختيار الثيم أسفل القائمة الجانبية: يتبدّل فوراً ويُحفظ للمستخدم ليبقى عند إعادة فتح البرنامج."""
-    names = T.theme_names()
+    """اختيار الثيم والوضع (فاتح / داكن) أسفل القائمة الجانبية: يتبدّلان فوراً ويُحفظان للمستخدم."""
+    ui = current_ui()
+    names = T.theme_names(ui["lang"])
     keys = list(names)
-    cur = current_theme()
-    st.markdown('<div class="fz-nav-h">🎨 الثيم</div>', unsafe_allow_html=True)
-    st.selectbox("الثيم", keys, index=keys.index(cur), format_func=names.get, key="ui_theme_pick",
+    st.markdown(f'<div class="fz-nav-h">🎨 {L("الثيم")}</div>', unsafe_allow_html=True)
+    st.selectbox("الثيم", keys, index=keys.index(ui["theme"]), format_func=names.get, key="ui_theme_pick",
                  on_change=_on_theme_change, label_visibility="collapsed",
                  help="يُحفظ تلقائياً لحسابك. «الافتراضي» يعيد التصميم الأصلي في أي وقت.")
+    modes = T.MODE_NAMES[ui["lang"]]
+    st.segmented_control("الوضع", list(T.MODES), default=ui["mode"], format_func=modes.get, key="ui_mode_pick",
+                         on_change=_on_mode_change, required=True, width="stretch", label_visibility="collapsed")
 
 
 def sidebar_brand():
@@ -5059,9 +5152,10 @@ def main():
         st.session_state["nav"] = current
     with st.sidebar:
         sidebar_brand()
+        lang_switcher()
         initial = html.escape((u["full_name"] or u["username"])[:1])
         st.markdown(f'<div class="fz-user-chip"><div class="av">{initial}</div><div><div class="n">'
-                    f'{html.escape(u["full_name"])}</div><div class="r">{"مدير النظام" if u["is_admin"] else "مستخدم"} • '
+                    f'{html.escape(u["full_name"])}</div><div class="r">{L("مدير النظام" if u["is_admin"] else "مستخدم")} • '
                     f'{html.escape(u["username"])}</div></div></div>', unsafe_allow_html=True)
         if not allowed:
             st.warning("لا توجد صلاحيات لهذا المستخدم.")
@@ -5069,7 +5163,7 @@ def main():
             keys = [k for k in keys if k in allowed]
             if not keys:
                 continue
-            st.markdown(f'<div class="fz-nav-h">{group}</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="fz-nav-h">{L(group)}</div>', unsafe_allow_html=True)
             for k in keys:
                 st.button(allowed[k][0], key=f"nav_btn_{k}", width="stretch",
                           type="primary" if k == current else "secondary", on_click=go_to, args=(k,))
