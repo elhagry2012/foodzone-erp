@@ -2799,6 +2799,12 @@ def sales_ref_tab():
                        + f". استُكمل Channel لـ {res['customers']} عميل وتصنيفات {res['items']} صنف"
                        + (f"، واستُكمل المندوب/القناة لـ {res['enriched']:,} سطر سابق" if res.get("enriched") else "")
                        + ".")
+            if res.get("reps_created") or res.get("reps_linked") or res.get("channels_linked"):
+                st.info("🧑‍💼 ربط تلقائي: " + "، ".join(x for x in (
+                    f"مناديب جدد في السجل: {'، '.join(res['reps_created'])}" if res.get("reps_created") else "",
+                    f"فواتير رُبطت بمندوبها: {res['reps_linked']:,}" if res.get("reps_linked") else "",
+                    f"عملاء استُكملت قناتهم: {res['channels_linked']:,}" if res.get("channels_linked") else "") if x)
+                        + ". يمكن مراجعة الربط أو تعديله من الجدول أدناه.")
     ref_salesmen_mapping()
 
 

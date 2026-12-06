@@ -1786,6 +1786,10 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                 details.update(tb_details)
                 failed = sum(1 for r in rep.rows if str(r[5]).startswith("❌"))
                 rep.notes[-1] = f"النتيجة: {len(rep.rows) - failed} بند مطابق، {failed} بند به فرق."
+            # مرجع Sales Manager المحفوظ (يبقى بعد التصفير): مناديب الفواتير المعاد استيرادها وقنوات العملاء تلقائياً
+            sync = E.sync_ref_salesmen(conn)
+            stats["ref_reps_created"] = len(sync["created"])
+            stats["ref_reps_linked"] = sync["invoices"]
             conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)",
                          (HW_DONE_SETTING, f"{datetime.now():%Y-%m-%d %H:%M} — {rep.notes[-1]}"))
             out = dict(stats=dict(stats), problems=problems, report=rep, details=details, dry_run=dry_run, swapped=swapped,

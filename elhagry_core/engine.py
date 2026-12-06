@@ -8387,7 +8387,8 @@ def _match_deliveries(invoices, refs, value):
     return {invoices[i][0]: refs[k] for i, k in zip(best[1], best[2])} if best else {}
 
 
-REF_REP_ALIAS_KEY = "sales_ref_rep_aliases"   # {اسم المندوب في المرجع (بعد التطبيع): اسم المندوب في النظام}
+REF_REP_ALIAS_KEY = "sales_ref_rep_aliases"
+HW_SOURCE_TYPE = "HansaWorld"   # مصدر فواتير HansaWorld المستوردة (source_type)   # {اسم المندوب في المرجع (بعد التطبيع): اسم المندوب في النظام}
 
 
 def _sales_ref_index(by_inv):
@@ -8439,7 +8440,106 @@ def _canon_rep(name, aliases, sys_reps):
     """اسم المندوب الموحد عبر الفترات: الربط المحفوظ (اسم المرجع ← مندوب النظام)، أو مندوب النظام بنفس الاسم، أو اسم
     المرجع كما هو (بلا مسافات زائدة)."""
     key = norm_name(name or "")
-    return aliases.get(key) or sys_reps.get(key) or (name or "").strip() or None
+    if not key or key in REF_REP_PLACEHOLDERS:
+        return None
+    return aliases.get(key) or sys_reps.get(key) or ref_rep_display(name) or None
+
+
+# أسماء في عمود Salesman Name ليست مندوباً فعلياً: لا يُنشأ لها مندوب ولا تُربط بها فواتير
+REF_REP_PLACEHOLDERS = {"system", "systems", "n/a", "na", "none", "null", "-", "--", "0", "غير محدد", "بدون"}
+
+
+def ref_rep_display(name):
+    """اسم المندوب كما يُحفظ ويُعرض: بلا مسافات زائدة أو علامات اتجاه، بنفس حروفه (عربي أو إنجليزي)."""
+    return clean_name(name or "")
+
+
+def _ref_rep_resolver(conn, create=True, user="استيراد Sales Report"):
+    """دالة: اسم المرجع ← مندوب النظام. الترتيب: الربط اليدوي المحفوظ ← مندوب موجود بنفس الاسم بعد التطبيع (مسافات،
+    حجم الحروف، الهمزات) ← إنشاء مندوب جديد بالاسم النظيف (create=True). الأسماء الوهمية (Systems...) ← None."""
+    aliases = _ref_rep_aliases(conn)
+    reps = {norm_name(n): n for (n,) in conn.execute("SELECT name FROM sales_reps") if n}
+    created = []
+
+    def resolve(raw):
+        key = norm_name(raw or "")
+        if not key or key in REF_REP_PLACEHOLDERS:
+            return None
+        if key in aliases:
+            return aliases[key]
+        if key in reps:
+            return reps[key]
+        if not create:
+            return ref_rep_display(raw)
+        name = ensure_rep(conn, ref_rep_display(raw), user)
+        if name:
+            reps[key] = name
+            created.append(name)
+        return name or None
+
+    resolve.created = created
+    return resolve
+
+
+def sync_ref_salesmen(conn, previous=None):
+    """يربط مناديب وقنوات مرجع Sales Manager تلقائياً (بعد استيراد المرجع، وبعد استيراد ملفات HansaWorld، وبعد تعديل
+    الربط يدوياً) فتظهر تقارير المناديب مباشرة بعد تصفير + استيراد:
+    1) ينشئ في سجل المناديب كل اسم جديد في المرجع (الربط اليدوي والمناديب الموجودة لها الأولوية).
+    2) يملأ مندوب فواتير HansaWorld المستوردة (بنفس رقم الفاتورة بعد التطبيع ونفس العميل أو نفس المنشأة) إن كان فارغاً،
+       أو إن كان هو الاسم المربوط سابقاً تلقائياً (previous: {اسم المرجع بعد التطبيع: المندوب السابق}) فيتبع تعديل الربط.
+    3) يملأ Channel العميل الفارغ بأكثر قناة له في المرجع.
+    لا يغيّر مبالغ أو قيوداً أو مخزوناً، ولا يمس فواتير النظام المدخلة يدوياً. يرجع إحصائية."""
+    if not _table_exists(conn, "hw_sales_ref_lines"):
+        return dict(created=[], invoices=0, channels=0)
+    ensure_sales_ref_table(conn)
+    resolve = _ref_rep_resolver(conn)
+    doc = defaultdict(Counter)    # رقم الفاتورة بعد التطبيع ← {(العميل، المندوب الخام): سطور}
+    chans = defaultdict(Counter)  # العميل ← {القناة: سطور}
+    for no, code, sman, chan in conn.execute(
+            "SELECT invoice_no, COALESCE(customer_code,''), NULLIF(TRIM(salesman),''), NULLIF(TRIM(channel),'') "
+            "FROM hw_sales_ref_lines"):
+        if sman:
+            doc[norm_doc_no(no)][(code, sman)] += 1
+        if chan and code:
+            chans[code][clean_name(chan)] += 1
+    names = {}
+    for counts in doc.values():
+        for _c, raw in counts:
+            key = norm_name(raw)
+            if key not in names:
+                names[key] = resolve(raw)
+    # نفس المنشأة بأكثر من كود (اسم مطابق) كما في تقرير مدير المبيعات
+    by_name = defaultdict(list)
+    for pc, nm in conn.execute("SELECT partner_code, name FROM business_partners WHERE is_customer=1"):
+        if norm_name(nm or ""):
+            by_name[norm_name(nm)].append(pc)
+    alias = {pc: min(codes) for codes in by_name.values() if len(codes) > 1 for pc in codes}
+    linked = 0
+    previous = previous or {}
+    for iid, no, code, cur in conn.execute(
+            "SELECT invoice_id, COALESCE(invoice_no, CAST(invoice_id AS TEXT)), customer_code, COALESCE(sales_rep,'') "
+            "FROM sales_invoices WHERE COALESCE(source_type,'')=?", (HW_SOURCE_TYPE,)).fetchall():
+        counts = doc.get(norm_doc_no(no))
+        if not counts:
+            continue
+        mine = [(raw, k) for (c, raw), k in counts.items() if not c or alias.get(c, c) == alias.get(code, code)]
+        if not mine:
+            continue
+        raw = max(mine, key=lambda x: x[1])[0]
+        target = names.get(norm_name(raw))
+        if not target or cur == target:
+            continue
+        if cur and cur != previous.get(norm_name(raw)):
+            continue   # مندوب أُدخل يدوياً أو مختلف: لا يُستبدل
+        conn.execute("UPDATE sales_invoices SET sales_rep=? WHERE invoice_id=?", (target, iid))
+        linked += 1
+    have_channel = "channel" in {r[1] for r in conn.execute("PRAGMA table_info(business_partners)")}
+    filled = 0
+    if have_channel:
+        for code, cnt in chans.items():
+            filled += conn.execute("UPDATE business_partners SET channel=? WHERE partner_code=? "
+                                   "AND COALESCE(TRIM(channel),'')=''", (cnt.most_common(1)[0][0], code)).rowcount
+    return dict(created=list(resolve.created), invoices=linked, channels=filled)
 
 
 def sales_ref_salesmen():
@@ -8452,7 +8552,14 @@ def sales_ref_salesmen():
         sys_reps = {norm_name(n): n for (n,) in conn.execute("SELECT name FROM sales_reps") if n}
         rows = conn.execute("SELECT TRIM(salesman), COUNT(*) FROM hw_sales_ref_lines WHERE TRIM(COALESCE(salesman,''))<>'' "
                             "GROUP BY TRIM(salesman) ORDER BY COUNT(*) DESC").fetchall()
-    return [(n, k, _canon_rep(n, aliases, sys_reps)) for n, k in rows]
+    merged = {}   # نفس الاسم بمسافات/حجم حروف مختلف = سطر واحد
+    for n, k in rows:
+        key = norm_name(n)
+        if key in REF_REP_PLACEHOLDERS:
+            continue
+        name, cnt = merged.get(key, (ref_rep_display(n), 0))
+        merged[key] = (name, cnt + k)
+    return sorted(((n, k, _canon_rep(n, aliases, sys_reps)) for n, k in merged.values()), key=lambda r: -r[1])
 
 
 def save_sales_ref_rep_aliases(mapping):
@@ -8461,8 +8568,11 @@ def save_sales_ref_rep_aliases(mapping):
     require_perm("import", "ربط مناديب مرجع Sales Report")
     clean = {str(k).strip(): str(v).strip() for k, v in (mapping or {}).items() if str(k).strip() and str(v or "").strip()}
     with db() as conn:
+        before = _ref_rep_resolver(conn, create=False)
+        previous = {norm_name(k): before(k) for k in (mapping or {})}
         conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
                      (REF_REP_ALIAS_KEY, json.dumps(clean, ensure_ascii=False)))
+        sync_ref_salesmen(conn, previous)   # الفواتير المربوطة تلقائياً تتبع الربط الجديد فوراً
     return clean
 
 
@@ -9003,11 +9113,13 @@ def import_sales_report_reference(src, src_name=None, replace=False):
                               r["qty"], r["price"], r["amount"], r["net_cost"], r["cogs"], r["uom"], r["salesman"],
                               r["channel"], name, r["src_sheet"], r["src_row"]))
                 lines += 1
+        sync = sync_ref_salesmen(conn)   # المناديب الجدد + ربط الفواتير والقنوات فوراً
     if hasattr(src, "seek"):
         src.seek(0)
     attrs = import_sales_report_attributes(src)
     return dict(read=n_read, invoices=len(refs), added=added, skipped=skipped, replaced=replaced, lines=lines,
-                enriched=enriched, **attrs)
+                enriched=enriched, reps_created=sync["created"], reps_linked=sync["invoices"],
+                channels_linked=sync["channels"], **attrs)
 
 
 def import_sales_report_attributes(src, overwrite=False):

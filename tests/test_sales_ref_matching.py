@@ -115,3 +115,76 @@ def test_reimport_fills_salesman_without_rewriting(world, tmp_path):
         row = conn.execute("SELECT qty, amount, net_cost, salesman, channel FROM hw_sales_ref_lines "
                            "WHERE invoice_no='10004010'").fetchall()
     assert row == [(4, 100, 20.0, "Ahmed Ramdan", "عملاء جملة")]
+
+
+# ------------------------------------------------------------------ إنشاء المناديب وربطهم تلقائياً عند الاستيراد
+def _ref_book(path, rows):
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sales Report"
+    ws.append(HEAD)
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+    return path
+
+
+def _line(sman, chan, code, no, d, sku="ELH-T1", qty=2, price=50, cost=30):
+    return [sman, chan, code, sku, "x", "REGULAR", datetime.strptime(d, "%Y-%m-%d"), qty, price, qty * price, int(no) if str(no).isdigit() else no,
+            cost, qty * cost]
+
+
+def test_import_creates_normalized_reps_and_links_invoices(world, tmp_path):
+    F, cust = world["F"], world["cust"]
+    with F.db() as conn:
+        conn.execute("INSERT INTO sales_reps (name) VALUES ('محمد صبحي')")
+        conn.execute("UPDATE business_partners SET channel=NULL WHERE partner_code=?", (cust[0],))
+        for no in ("10005001", "10005002", "10005003", "10005004", "10005005"):
+            _hw_invoice(conn, no, "2026-08-10", cust, 100)
+        conn.execute("UPDATE sales_invoices SET sales_rep='مدخل يدوياً' WHERE invoice_no='10005005'")
+    path = _ref_book(str(tmp_path / "r.xlsx"), [
+        _line("  Ahmed   Ramdan ", "عملاء جملة", cust[0], "10005001", "2026-08-10"),
+        _line("AHMED RAMDAN", "عملاء جملة", cust[0], "10005002", "2026-08-10"),          # نفس الاسم بحجم حروف مختلف
+        _line("محمد  صبحي", None, cust[0], "10005003", "2026-08-10"),                      # مندوب موجود (مسافات زائدة)
+        _line("Systems", None, cust[0], "10005004", "2026-08-10"),                         # اسم وهمي: لا مندوب
+        _line("Ahmed Ramdan", None, cust[0], "10005005", "2026-08-10"),                    # مندوب يدوي: لا يُستبدل
+    ])
+    res = F.import_sales_report_reference(path, "r.xlsx")
+    assert res["reps_created"] == ["Ahmed Ramdan"]
+    with F.db() as conn:
+        reps = [r[0] for r in conn.execute("SELECT name FROM sales_reps ORDER BY rep_id")]
+        inv = dict(conn.execute("SELECT invoice_no, COALESCE(sales_rep,'') FROM sales_invoices WHERE invoice_no LIKE '100050%'"))
+        chan = conn.execute("SELECT channel FROM business_partners WHERE partner_code=?", (cust[0],)).fetchone()[0]
+    assert reps.count("Ahmed Ramdan") == 1 and "Systems" not in reps
+    assert inv == {"10005001": "Ahmed Ramdan", "10005002": "Ahmed Ramdan", "10005003": "محمد صبحي",
+                   "10005004": "", "10005005": "مدخل يدوياً"}
+    assert chan == "عملاء جملة"
+    rows, _ = _rows(F, "10005002")
+    assert rows[0]["Salesman Name"] == "Ahmed Ramdan"                                       # التقرير بنفس الاسم
+    assert [n for n, _, _ in F.sales_ref_salesmen()].count("Ahmed Ramdan") == 1             # سطر واحد للمراجعة
+    # مراجعة/تعديل الربط: الفواتير المربوطة تلقائياً تتبع، واليدوية تبقى
+    F.save_sales_ref_rep_aliases({"Ahmed Ramdan": "محمد صبحي"})
+    with F.db() as conn:
+        inv = dict(conn.execute("SELECT invoice_no, COALESCE(sales_rep,'') FROM sales_invoices WHERE invoice_no LIKE '100050%'"))
+    assert inv["10005001"] == inv["10005002"] == "محمد صبحي" and inv["10005005"] == "مدخل يدوياً"
+    assert _rows(F, "10005001")[0][0]["Salesman Name"] == "محمد صبحي"
+
+
+def test_reset_then_reimport_relinks_without_manual_mapping(world, tmp_path):
+    from elhagry_core import engine as E
+    F, cust = world["F"], world["cust"]
+    with F.db() as conn:
+        _hw_invoice(conn, "10005101", "2026-08-11", cust, 100)
+    F.import_sales_report_reference(_ref_book(str(tmp_path / "r.xlsx"), [
+        _line("Waleed Ismail", "عملاء مطاعم", cust[0], "INV-0010005101", "2026-08-11")]), "r.xlsx")
+    with F.db() as conn:   # كما بعد التصفير وإعادة استيراد ملفات HansaWorld: الفاتورة نفسها من جديد بلا مندوب
+        conn.execute("DELETE FROM sales_invoices WHERE invoice_no='10005101'")
+        _hw_invoice(conn, "10005101", "2026-08-11", cust, 100)
+        res = E.sync_ref_salesmen(conn)                  # تُستدعى في نهاية run_hansa_import
+    assert res["invoices"] == 1 and res["created"] == []
+    with F.db() as conn:
+        assert conn.execute("SELECT sales_rep FROM sales_invoices WHERE invoice_no='10005101'").fetchone()[0] == "Waleed Ismail"
+    import inspect
+    from elhagry_core import hansa_import as H
+    assert "E.sync_ref_salesmen(conn)" in inspect.getsource(H.run_hansa_import)
