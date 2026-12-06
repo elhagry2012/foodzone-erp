@@ -1966,15 +1966,123 @@ def copy_database(path):
         src = sqlite3.connect(f"file:{os.path.abspath(DB_FILE)}?mode=ro", uri=True, timeout=DB_TIMEOUT)
     else:
         src = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
-    dst = sqlite3.connect(path)
+    done = False
     try:
-        src.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
-        src.backup(dst)
-        dst.execute("PRAGMA journal_mode = DELETE")
+        dst = sqlite3.connect(path)
+        try:
+            src.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+            _copy_pages(src, dst)
+            dst.execute("PRAGMA journal_mode = DELETE")
+            done = True
+        finally:
+            dst.close()
     finally:
-        dst.close()
         src.close()
+        if not done:   # نسخة ناقصة لا تبقى في المجلد كأنها نسخة سليمة
+            _remove_quietly(path)
     return path
+
+
+def _remove_quietly(path):
+    for ext in ("", "-journal", "-wal", "-shm"):
+        try:
+            os.remove(path + ext)
+        except OSError:
+            pass
+
+
+def _copy_pages(src, dst):
+    """sqlite3.backup بمهلة: بدونها ينتظر بلا نهاية لو بقيت القاعدة مقفلة من برنامج آخر."""
+    deadline = time.monotonic() + DB_TIMEOUT
+
+    def progress(status, _remaining, _total):
+        if status in (5, 6) and time.monotonic() >= deadline:   # SQLITE_BUSY / SQLITE_LOCKED
+            raise sqlite3.OperationalError("database is locked")
+
+    src.backup(dst, progress=progress)
+
+
+RESTORE_REQUIRED_TABLES = {"business_partners", "inventory", "sales_invoices", "purchase_invoices", "chart_of_accounts"}
+
+
+def _check_restore_file(path):
+    """يتحقق أن الملف نسخة سليمة من قاعدة هذا النظام (على ملف مؤقت؛ قبل لمس القاعدة الحالية)."""
+    conn = sqlite3.connect(path)
+    try:
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise UserError("قاعدة البيانات المرفوعة تالفة.")
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        version = read_schema_version(conn)
+    except sqlite3.DatabaseError as e:   # ملف مبتور أو تالف: SQLite يرفض قراءته
+        log_error(e, "restore_database: check")
+        raise UserError("قاعدة البيانات المرفوعة تالفة.") from e
+    finally:
+        conn.close()
+    missing = RESTORE_REQUIRED_TABLES - tables
+    if missing:
+        raise UserError("الملف ليس نسخة من قاعدة بيانات نظام الحاجري المالي (جداول ناقصة) — " + ", ".join(sorted(missing)))
+    if version > SCHEMA_VERSION:
+        raise UserError("النسخة محفوظة من إصدار أحدث من البرنامج. حدّث البرنامج أولاً ثم أعد الاستعادة.")
+
+
+def _overwrite_live(path):
+    src = sqlite3.connect(path)
+    try:
+        dst = sqlite3.connect(DB_FILE, timeout=DB_TIMEOUT)
+        try:
+            _copy_pages(src, dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def restore_database(data):
+    """يستبدل القاعدة الحالية بمحتوى نسخة احتياطية (bytes). الملف يُفحص أولاً، وتُحفظ نسخة before_restore من الحالية،
+    ولو فشلت الترقية بعد الاستبدال تعود البيانات السابقة تلقائياً."""
+    if using_turso():
+        raise UserError("القاعدة محفوظة على Turso: الاستعادة تتم من لوحة Turso (استعادة لنقطة زمنية) لا من هنا.")
+    if not data.startswith(b"SQLite format 3\x00"):
+        raise UserError("الملف ليس قاعدة بيانات SQLite صالحة.")
+    import tempfile
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        _check_restore_file(tmp)
+        before = backup_database("before_restore")
+        with db() as live:
+            page = live.execute("PRAGMA page_size").fetchone()[0]
+        conn = sqlite3.connect(tmp)
+        try:   # النسخ إلى قاعدة WAL يرفض اختلاف حجم الصفحة: يُوحَّد على الملف المؤقت فقط (VACUUM)
+            if conn.execute("PRAGMA page_size").fetchone()[0] != page:
+                conn.execute("PRAGMA journal_mode = DELETE")
+                conn.execute(f"PRAGMA page_size = {int(page)}")
+                conn.execute("VACUUM")
+        finally:
+            conn.close()
+        _overwrite_live(tmp)
+    finally:
+        _remove_quietly(tmp)
+    try:
+        init_db()  # ترقية الهيكل للإصدار الحالي وفرض بيانات دخول المدير الرئيسي
+        with db() as conn:
+            _audit_restore(conn, len(data))
+    except Exception as e:
+        if before:
+            try:
+                _overwrite_live(before)
+            except Exception as e2:  # noqa: BLE001
+                log_error(e, "restore_database: upgrade")
+                log_error(e2, "restore_database: rollback")
+                raise UserError("فشلت الاستعادة وتعذّر إرجاع البيانات السابقة تلقائياً. نسختها محفوظة في مجلد backups — "
+                                + os.path.basename(before)) from e
+        raise
+
+
+def _audit_restore(conn, size):
+    from . import audit as _audit
+    _audit.audit_event(conn, _audit.ACT_EVENT, "استعادة قاعدة البيانات", "ملف مرفوع", new={"size": size})
 
 
 # ============================================================

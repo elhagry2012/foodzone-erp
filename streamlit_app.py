@@ -10,6 +10,7 @@
 (python foodzone_erp.py). التصميم متجاوب بالكامل: موبايل، تابلت، لابتوب.
 """
 import base64
+import errno
 import functools
 import html
 import io
@@ -18,7 +19,7 @@ import re
 import sqlite3
 import tempfile
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -686,10 +687,11 @@ def run_safe(fn, *args, **kwargs):
         if "locked" in str(e):
             st.error("قاعدة البيانات مشغولة أو مقفلة مؤقتاً، أعد المحاولة بعد لحظات.")
         else:   # التفاصيل (أسماء الجداول/الأعمدة) في سجل الأخطاء المحلي فقط
-            st.error(f"تعذّر تنفيذ العملية على قاعدة البيانات. رقم مرجعي للدعم: {F.log_error(e, fn.__name__)}")
+            st.error(f"{L('تعذّر تنفيذ العملية على قاعدة البيانات. رقم مرجعي للدعم')}: "
+                     f"{F.log_error(e, getattr(fn, '__name__', ''))}")
     except Exception as e:  # noqa: BLE001
-        st.error(f"حدث خطأ غير متوقع. رقم مرجعي للدعم: {F.log_error(e, getattr(fn, '__name__', ''))} "
-                 "(التفاصيل في سجل الأخطاء المحلي).")
+        st.error(f"{L('حدث خطأ غير متوقع. رقم مرجعي للدعم')}: {F.log_error(e, getattr(fn, '__name__', ''))} "
+                 f"({L('التفاصيل في سجل الأخطاء المحلي')}).")
     return False, None
 
 
@@ -995,7 +997,12 @@ def open_locally(data, filename):
     with open(path, "wb") as fh:
         fh.write(data)
     if not os.environ.get("ELHAGRY_NO_AUTO_OPEN"):   # الاختبارات لا تفتح برامج
-        os.startfile(path)  # noqa: S606  مسار داخل مجلد exports فقط وباسم منقّى
+        try:
+            os.startfile(path)  # noqa: S606  مسار داخل مجلد exports فقط وباسم منقّى
+        except OSError as e:   # لا برنامج مرتبط بنوع الملف (WinError 1155) أو تعذّر تشغيله: زر الحفظ يبقى متاحاً
+            F.log_error(e, "open_locally")
+            raise F.UserError("الملف جاهز لكن تعذّر فتحه: لا يوجد على هذا الجهاز برنامج مناسب لهذا النوع من الملفات. "
+                              "احفظه من زر «حفظ باسم».") from e
     return path
 
 
@@ -3230,51 +3237,73 @@ def page_users():
 # ============================================================
 # الإعدادات: الترقيم التسلسلي، حسابات قيد الخصم، النسخ الاحتياطي
 # ============================================================
-REQUIRED_TABLES = {"business_partners", "inventory", "sales_invoices", "purchase_invoices", "chart_of_accounts"}
-
-
 def _restore_db(data):
-    if F.using_turso():
-        raise F.UserError("القاعدة محفوظة على Turso: الاستعادة تتم من لوحة Turso (استعادة لنقطة زمنية) لا من هنا.")
-    if not data.startswith(b"SQLite format 3\x00"):
-        raise F.UserError("الملف ليس قاعدة بيانات SQLite صالحة.")
-    fd, tmp = tempfile.mkstemp(suffix=".db")
-    os.close(fd)
+    F.restore_database(data)
+
+
+def db_file_action(fn, failed):
+    """ينفذ نسخاً/استعادة لقاعدة البيانات: أي عطل يُسجل بتتبعه الكامل في سجل الأخطاء المحلي، ويظهر للمستخدم السبب
+    المفهوم بلغة الواجهة مع الرقم المرجعي. يرجع (نجح، النتيجة)."""
     try:
-        with open(tmp, "wb") as f:
-            f.write(data)
-        conn = sqlite3.connect(tmp)
-        try:
-            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise F.UserError("قاعدة البيانات المرفوعة تالفة.")
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        finally:
-            conn.close()
-        missing = REQUIRED_TABLES - tables
-        if missing:
-            raise F.UserError("الملف ليس قاعدة بيانات نظام الحاجري المالي (جداول ناقصة: " + "، ".join(sorted(missing)) + ").")
-        F.backup_database("before_restore")
-        with F.db() as live:
-            page = live.execute("PRAGMA page_size").fetchone()[0]
-        conn = sqlite3.connect(tmp)
-        try:   # النسخ إلى قاعدة WAL يرفض اختلاف حجم الصفحة: يُوحَّد على الملف المؤقت فقط (VACUUM)
-            if conn.execute("PRAGMA page_size").fetchone()[0] != page:
-                conn.execute("PRAGMA journal_mode = DELETE")
-                conn.execute(f"PRAGMA page_size = {int(page)}")
-                conn.execute("VACUUM")
-        finally:
-            conn.close()
-        src, dst = sqlite3.connect(tmp), sqlite3.connect(F.DB_FILE, timeout=F.DB_TIMEOUT)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-            src.close()
-    finally:
-        os.remove(tmp)
-    F.init_db()  # ترقية الهيكل للإصدار الحالي وفرض بيانات دخول المدير الرئيسي
-    with F.db() as conn:
-        F.audit_event(conn, F.ACT_EVENT, "استعادة قاعدة البيانات", "ملف مرفوع", new={"size": len(data)})
+        return True, fn()
+    except F.UserError as e:
+        st.error(str(e))
+        return False, None
+    except Exception as e:  # noqa: BLE001
+        ref = F.log_error(e, f"db_file_action: {getattr(fn, '__name__', '')}")
+        if isinstance(e, F.TursoConnectError):
+            why = "تعذّر الاتصال بقاعدة Turso. تحقق من الإنترنت وإعدادات Turso ثم أعد المحاولة."
+        elif isinstance(e, sqlite3.OperationalError) and "locked" in str(e):
+            why = "قاعدة البيانات مشغولة أو مقفلة مؤقتاً، أعد المحاولة بعد لحظات."
+        elif isinstance(e, PermissionError):
+            why = "لا توجد صلاحية للكتابة في مجلد بيانات الشركة، أو الملف مفتوح في برنامج آخر."
+        elif getattr(e, "errno", None) == errno.ENOSPC or "disk is full" in str(e):
+            why = "لا توجد مساحة كافية على القرص."
+        else:
+            why = "التفاصيل في سجل الأخطاء المحلي."
+        st.error(f"{L(failed)} {L(why)} {L('رقم مرجعي للدعم')}: {ref}")
+        return False, None
+
+
+def _save_backup_here():
+    """نسخة دائمة في مجلد backups للشركة (لا exports الذي يُنظَّف أسبوعياً) ثم فتح المجلد."""
+    path = F.backup_database("manual")
+    if not path:
+        raise F.UserError("لا توجد قاعدة بيانات لنسخها بعد.")
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if not os.environ.get("ELHAGRY_NO_AUTO_OPEN"):
+        try:   # المجلد لا ملف ‎.db نفسه: لا يوجد برنامج في ويندوز يفتح هذا النوع
+            os.startfile(os.path.dirname(os.path.abspath(path)))  # noqa: S606
+        except OSError as e:   # النسخة محفوظة فعلاً ومسارها معروض
+            F.log_error(e, "open backups folder")
+    return dict(data=data, path=os.path.abspath(path))
+
+
+def _prepare_backup_download():
+    return dict(data=build_file(_copy_db, ".db"), path=None)
+
+
+def backup_panel():
+    local = can_open_locally()
+    c1, c2 = st.columns(2)
+    if c1.button("💾 حفظ نسخة احتياطية وفتح مجلدها" if local else "⚙️ تجهيز نسخة احتياطية للتنزيل",
+                 key="prep_dbbackup", width="stretch"):
+        st.session_state.pop("_db_backup", None)
+        ok, res = db_file_action(_save_backup_here if local else _prepare_backup_download,
+                                 "تعذّر إنشاء النسخة الاحتياطية.")
+        if ok:
+            st.session_state["_db_backup"] = dict(res, name=f"elhagry_backup_{datetime.now():%Y%m%d_%H%M%S}.db")
+    res = st.session_state.get("_db_backup")
+    if not res:
+        return
+    c2.download_button("⬇️ تنزيل النسخة الاحتياطية", res["data"], file_name=res["name"],
+                       mime="application/octet-stream", key="dl_dbbackup", width="stretch")
+    if res["path"]:
+        st.success("✅ تم حفظ النسخة الاحتياطية على هذا الجهاز. لاستعادتها ارفع الملف في الخانة بالأسفل.")
+        st.code(res["path"], language=None)
+    else:
+        st.success("✅ النسخة الاحتياطية جاهزة. اضغط زر التنزيل لحفظها على جهازك.")
 
 
 def company_form():
@@ -3358,15 +3387,14 @@ def page_settings():
             st.warning("تنبيه: ملفات Streamlit Cloud مؤقتة؛ قد تُفقد البيانات عند إعادة تشغيل التطبيق أو تحديثه. "
                        "نزّل نسخة احتياطية بانتظام، واستعدها من هنا عند الحاجة.")
         st.caption(f"قاعدة البيانات النشطة: {os.path.basename(F.DB_FILE)}" + (" (Turso)" if F.using_turso() else ""))
-        download_on_demand("نسخة احتياطية من قاعدة البيانات", "dbbackup",
-                           lambda path: _copy_db(path), ".db", "application/octet-stream",
-                           f"elhagry_backup_{date.today():%Y%m%d}.db")
+        backup_panel()
         up = st.file_uploader("استعادة قاعدة بيانات (ملف ‎.db)", type=["db", "sqlite", "sqlite3"], key="db_restore")
         if up:
             confirm = st.checkbox("أؤكد استبدال البيانات الحالية بالملف المرفوع (تُحفظ نسخة من الحالية تلقائياً)",
                                   key="db_restore_c")
             if st.button("♻️ استعادة", disabled=not confirm, type="primary", key="db_restore_go"):
-                ok, _ = run_safe(_restore_db, up.getvalue())
+                ok, _ = db_file_action(lambda: _restore_db(up.getvalue()),
+                                       "لم تتم الاستعادة وبقيت البيانات الحالية كما هي.")
                 if ok:
                     st.session_state.clear()
                     flash("تمت الاستعادة. سجّل الدخول مرة أخرى.", "success")
