@@ -2278,7 +2278,9 @@ def reports_body():
         params["nonzero"] = c2.checkbox("الأرصدة غير الصفرية فقط", value=True, key="pd_nz")
     if key == "sales_mgr":
         c1, c2 = st.columns(2)
-        reps = [""] + F.rep_names() + [F.NO_REP]
+        ok_s, sm = run_safe(F.sales_ref_salesmen) or (False, [])
+        ref_reps = [c for _, _, c in (sm or [])] if ok_s else []   # أسماء مرجع غير مربوطة بمندوب نظام
+        reps = [""] + list(dict.fromkeys(F.rep_names() + [r for r in ref_reps if r])) + [F.NO_REP]
         params["rep"] = c1.selectbox("المندوب", reps, key="smr_rep", format_func=lambda x: x or "كل المناديب")
         custs = dict(partners("customer"))
         params["customer"] = c2.selectbox("العميل", [""] + list(custs), key="smr_cust",
@@ -2794,7 +2796,30 @@ def sales_ref_tab():
             st.success(f"✅ قُرئ {res['read']:,} سطر لـ {res['invoices']:,} فاتورة: أُضيفت {res['added']:,} فاتورة "
                        f"({res['lines']:,} سطر)، تُخطّيت {res['skipped']:,} موجودة"
                        + (f"، استُبدلت {res['replaced']:,}" if res["replaced"] else "")
-                       + f". استُكمل Channel لـ {res['customers']} عميل وتصنيفات {res['items']} صنف.")
+                       + f". استُكمل Channel لـ {res['customers']} عميل وتصنيفات {res['items']} صنف"
+                       + (f"، واستُكمل المندوب/القناة لـ {res['enriched']:,} سطر سابق" if res.get("enriched") else "")
+                       + ".")
+    ref_salesmen_mapping()
+
+
+def ref_salesmen_mapping():
+    """ربط أسماء مناديب مرجع Sales Manager (Salesman Name) بمناديب النظام، فيظهر المندوب الواحد باسم واحد في تقرير مدير
+    المبيعات عبر كل الفترات. إعداد تحليلي فقط: لا يغيّر الفواتير ولا العمولات ولا القيود."""
+    ok, sm = run_safe(F.sales_ref_salesmen) or (False, [])
+    if not ok or not sm:
+        return
+    st.markdown("##### 🧑‍💼 ربط مناديب المرجع بمناديب النظام")
+    st.caption("اختر لكل اسم في المرجع مندوبه في النظام (فارغ = يبقى اسم المرجع كما هو في التقرير).")
+    system = [""] + F.rep_names()
+    df = pd.DataFrame([(n, k, c if c in system else "") for n, k, c in sm],
+                      columns=["اسم المندوب في المرجع", "عدد السطور", "مندوب النظام"])
+    ed = st.data_editor(df, key="sref_rep_map", hide_index=True, width="stretch", disabled=["اسم المندوب في المرجع", "عدد السطور"],
+                        column_config={"مندوب النظام": st.column_config.SelectboxColumn(options=system, required=False)})
+    if st.button("💾 حفظ ربط المناديب", key="sref_rep_save"):
+        mapping = {r["اسم المندوب في المرجع"]: (r["مندوب النظام"] or "") for _, r in ed.iterrows()}
+        ok, saved = run_safe(F.save_sales_ref_rep_aliases, mapping)
+        if ok:
+            st.success(f"✅ حُفظ ربط {len(saved)} اسم.")
 
 
 def _iso(d):

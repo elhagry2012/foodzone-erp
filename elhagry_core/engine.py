@@ -22,6 +22,7 @@ import contextvars
 import hashlib
 import hmac
 import io
+import json
 import math
 import re
 import sys
@@ -29,7 +30,7 @@ import threading
 import os
 import time
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, date, timedelta
 from xml.sax.saxutils import escape
@@ -8177,7 +8178,9 @@ def _hw_sales_moves(conn, move_type, doc_types):
 
 
 HW_MIN_UNIT_COST = 0.05   # سعر شراء أقل من ذلك للوحدة = فاتورة رمزية/عينة، لا يصلح مرجعاً للتكلفة
-COST_BASIS_LABELS = (("line", "تكلفة السطر (متوسط مرجح وقت الصرف)"), ("cost", "Cost Pr. (متوسط تكلفة الصنف)"),
+COST_BASIS_LABELS = (("line", "تكلفة السطر (متوسط مرجح وقت الصرف)"),
+                     ("ref_line", "Net Cost من سطر Sales Manager المطابق (نفس الفاتورة والصنف)"),
+                     ("cost", "Cost Pr. (متوسط تكلفة الصنف)"),
                      ("last", "Last Pr. (آخر سعر شراء بملف التكلفة)"),
                      ("purchase", "آخر سعر شراء من فواتير مشتريات HansaWorld المربوطة"),
                      ("ref", "Net Cost من مرجع Sales Report المستورد"),
@@ -8197,6 +8200,8 @@ SALES_REF_SQL = """CREATE TABLE IF NOT EXISTS hw_sales_ref_lines (
     net_cost REAL,
     cogs REAL,
     uom TEXT,
+    salesman TEXT,
+    channel TEXT,
     src_file TEXT,
     src_sheet TEXT,
     src_row INTEGER,
@@ -8207,10 +8212,19 @@ CREATE INDEX IF NOT EXISTS idx_sales_ref_sku ON hw_sales_ref_lines(sku)"""
 
 
 def ensure_sales_ref_table(conn):
-    """جدول مرجع Sales Report (مرجع تحليلي فقط: لا يُرحَّل ولا يغيّر الفواتير أو المخزون). آمن للتكرار."""
+    """جدول مرجع Sales Report (مرجع تحليلي فقط: لا يُرحَّل ولا يغيّر الفواتير أو المخزون). آمن للتكرار، ويضيف عمودي
+    المندوب والقناة لقاعدة أقدم."""
     for stmt in SALES_REF_SQL.split(";"):
         if stmt.strip():
             conn.execute(stmt)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(hw_sales_ref_lines)")}
+    for c in ("salesman", "channel"):
+        if c not in have:
+            try:
+                conn.execute(f"ALTER TABLE hw_sales_ref_lines ADD COLUMN {c} TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    raise
 
 
 INIT_HOOKS.append(ensure_sales_ref_table)
@@ -8257,15 +8271,18 @@ COMMIT_HOOKS.insert(0, stamp_created_by)   # قبل الترحيل الآلي ل
 
 
 def _sales_ref_data(conn):
-    """سطور المرجع: ({رقم الفاتورة: [سطر]}، {الصنف: [(التاريخ، Net Cost)] مرتبة}). جدول غائب = لا مرجع."""
+    """سطور المرجع: ({رقم الفاتورة بعد التطبيع: [سطر]}، {الصنف: [(التاريخ، Net Cost)] مرتبة}). جدول غائب = لا مرجع."""
     by_inv, costs = defaultdict(list), defaultdict(list)
     if not _table_exists(conn, "hw_sales_ref_lines"):
         return by_inv, costs
-    for no, code, sku, desc, typ, d, qty, amt, cost, uom in conn.execute(
+    have = {r[1] for r in conn.execute("PRAGMA table_info(hw_sales_ref_lines)")}
+    col = lambda c: f"NULLIF(TRIM({c}),'')" if c in have else "NULL"   # noqa: E731  قاعدة لم تُرقَّ بعد
+    for no, code, sku, desc, typ, d, qty, amt, cost, uom, sman, chan in conn.execute(
             "SELECT invoice_no, COALESCE(customer_code,''), COALESCE(sku,''), description, COALESCE(sales_type,''), "
-            "invoice_date, COALESCE(qty,0), COALESCE(amount,0), net_cost, uom FROM hw_sales_ref_lines "
-            "ORDER BY invoice_no, src_row, ref_id"):
-        by_inv[no].append(dict(code=code, sku=sku, desc=desc, type=typ, date=d, qty=qty, amount=amt, cost=cost, uom=uom))
+            f"invoice_date, COALESCE(qty,0), COALESCE(amount,0), net_cost, uom, {col('salesman')}, {col('channel')} "
+            "FROM hw_sales_ref_lines ORDER BY invoice_no, src_row, ref_id"):
+        by_inv[norm_doc_no(no)].append(dict(code=code, sku=sku, desc=desc, type=typ, date=d, qty=qty, amount=amt,
+                                            cost=cost, uom=uom, salesman=sman, channel=chan))
         if sku and cost is not None and cost >= HW_MIN_UNIT_COST and d:
             costs[sku].append((d, cost))
     for v in costs.values():
@@ -8370,6 +8387,85 @@ def _match_deliveries(invoices, refs, value):
     return {invoices[i][0]: refs[k] for i, k in zip(best[1], best[2])} if best else {}
 
 
+REF_REP_ALIAS_KEY = "sales_ref_rep_aliases"   # {اسم المندوب في المرجع (بعد التطبيع): اسم المندوب في النظام}
+
+
+def _sales_ref_index(by_inv):
+    """فهرسا المرجع: ({(رقم الفاتورة، الصنف): [(التاريخ، الكمية، Net Cost)]}، {رقم الفاتورة: (المندوب، القناة)})."""
+    lines, docs = defaultdict(list), {}
+    for no, rows in by_inv.items():
+        sm = Counter(x["salesman"] for x in rows if x.get("salesman"))
+        ch = Counter(x["channel"] for x in rows if x.get("channel"))
+        docs[no] = (sm.most_common(1)[0][0] if sm else None, ch.most_common(1)[0][0] if ch else None)
+        for x in rows:
+            c = x["cost"]
+            if x["sku"] and c is not None and c >= HW_MIN_UNIT_COST:
+                lines[(no, x["sku"])].append((x["date"] or "", abs(x["qty"] or 0.0), c))
+    return lines, docs
+
+
+def _ref_line_cost(lines, no, sku, d):
+    """Net Cost سطر المرجع المطابق لنفس الفاتورة (بعد التطبيع) ونفس الصنف. عند تعدد السطور: سطور نفس تاريخ الفاتورة
+    (وإلا الأقرب تاريخاً)، ومتوسطها المرجّح بالكمية. None لو لا تطابق."""
+    rows = lines.get((norm_doc_no(no), sku or ""))
+    if not rows:
+        return None
+    dates = {r[0] for r in rows}
+    if len(dates) > 1:
+        pick = d if d in dates else min(dates, key=lambda x: (abs((_as_date(x) - _as_date(d)).days)
+                                                             if _as_date(x) and _as_date(d) else 10 ** 6, x))
+        rows = [r for r in rows if r[0] == pick]
+    w = sum(q for _, q, _ in rows)
+    return round(sum(q * c for _, q, c in rows) / w, 5) if w > EPS else round(rows[0][2], 5)
+
+
+def _as_date(v):
+    try:
+        return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _ref_rep_aliases(conn):
+    try:
+        row = conn.execute("SELECT value FROM app_settings WHERE key=?", (REF_REP_ALIAS_KEY,)).fetchone()
+        d = json.loads(row[0]) if row and row[0] else {}
+    except (sqlite3.OperationalError, ValueError, TypeError):
+        return {}
+    return {norm_name(k): v for k, v in d.items() if isinstance(v, str) and v.strip()} if isinstance(d, dict) else {}
+
+
+def _canon_rep(name, aliases, sys_reps):
+    """اسم المندوب الموحد عبر الفترات: الربط المحفوظ (اسم المرجع ← مندوب النظام)، أو مندوب النظام بنفس الاسم، أو اسم
+    المرجع كما هو (بلا مسافات زائدة)."""
+    key = norm_name(name or "")
+    return aliases.get(key) or sys_reps.get(key) or (name or "").strip() or None
+
+
+def sales_ref_salesmen():
+    """مناديب مرجع Sales Manager وعدد سطورهم وما يقابلهم في النظام: [(اسم المرجع، السطور، المندوب الموحد)]."""
+    with db() as conn:
+        if not _table_exists(conn, "hw_sales_ref_lines"):
+            return []
+        ensure_sales_ref_table(conn)
+        aliases = _ref_rep_aliases(conn)
+        sys_reps = {norm_name(n): n for (n,) in conn.execute("SELECT name FROM sales_reps") if n}
+        rows = conn.execute("SELECT TRIM(salesman), COUNT(*) FROM hw_sales_ref_lines WHERE TRIM(COALESCE(salesman,''))<>'' "
+                            "GROUP BY TRIM(salesman) ORDER BY COUNT(*) DESC").fetchall()
+    return [(n, k, _canon_rep(n, aliases, sys_reps)) for n, k in rows]
+
+
+def save_sales_ref_rep_aliases(mapping):
+    """يحفظ ربط أسماء مناديب المرجع بمناديب النظام {اسم المرجع: مندوب النظام أو ""} (فارغ = يبقى اسم المرجع).
+    إعداد عرض تحليلي فقط: لا يغيّر أي فاتورة أو عمولة أو قيد."""
+    require_perm("import", "ربط مناديب مرجع Sales Report")
+    clean = {str(k).strip(): str(v).strip() for k, v in (mapping or {}).items() if str(k).strip() and str(v or "").strip()}
+    with db() as conn:
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+                     (REF_REP_ALIAS_KEY, json.dumps(clean, ensure_ascii=False)))
+    return clean
+
+
 def sales_manager_rows(d_from, d_to, rep=None, customer=None):
     """سطور تقرير مدير المبيعات (سطر لكل صنف في كل فاتورة REGULAR ومرتجع RETERN، وسطر لكل إشعار دائن Credit Note):
     - فواتير النظام من بنودها الفعلية، ومرتجعات النظام من مستند المرتجع.
@@ -8415,6 +8511,19 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
     known = {s: (it[5] if it[5] > EPS else it[7]) for s, it in items.items() if it[5] > EPS or it[7] > EPS}
     bought = _hw_purchase_costs(conn, known)
     ref_inv, ref_cost = _sales_ref_data(conn)
+    ref_lines, ref_docs = _sales_ref_index(ref_inv)
+    aliases = _ref_rep_aliases(conn)
+    sys_reps = {norm_name(n): n for (n,) in conn.execute("SELECT name FROM sales_reps") if n}
+
+    def ref_doc(no):
+        """(المندوب، القناة) لمستند HansaWorld المستورد من مرجع Sales Manager بنفس الرقم (بعد التطبيع)، أو (None، None)."""
+        sman, chan = ref_docs.get(norm_doc_no(str(no).split("/")[0]), (None, None))
+        return (_canon_rep(sman, aliases, sys_reps) if sman else None), chan
+
+    def hw_cost(no, sku, d):
+        """تكلفة سطر مستورد: Net Cost سطر المرجع المطابق (نفس الفاتورة والصنف، وبالتاريخ عند التعدد) أولاً، ثم السلسلة."""
+        c = _ref_line_cost(ref_lines, str(no).split("/")[0], sku, d)
+        return (c, "ref_line") if c is not None else unit_cost(sku, d)
 
     def unit_cost(sku, d, line_cost=0.0):
         """(تكلفة الوحدة، مصدرها) بالسلسلة المعتمدة؛ (None، 'estimate') لو لم يوجد أي مصدر."""
@@ -8440,19 +8549,20 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
         it = items.get(sku)
         return (it[6] if it and it[6] > EPS else None) or unit_cost(sku, d)[0] or 1.0
 
-    def add(code, name, sku, desc, typ, d, qty, amount, no, cost, unit=None, doc_rep=None, rep_name=None):
+    def add(code, name, sku, desc, typ, d, qty, amount, no, cost, unit=None, doc_rep=None, rep_name=None, chan=None):
         it = items.get(sku) or (desc, unit, "", "", "", 0.0, 1.0, 0.0)
         ucost, basis = cost
-        out.append(dict(rep=rep_name or who(code, d, doc_rep), channel=channel.get(code, ""), code=code, name=name,
+        out.append(dict(rep=rep_name or who(code, d, doc_rep), channel=chan or channel.get(code, ""), code=code, name=name,
                         sku=sku or "", desc=desc or it[0] or "", sku_desc=it[2], cat=it[3], main_cat=it[4],
                         type=typ, date=d, uom=(unit or it[1] or "") if sku else "", qty=qty, amount=amount,
                         no=str(no), ucost=ucost, basis=basis))
 
     def add_hw_items(code, name, typ, d, no, total, moves, sign, doc_rep=None, share=1.0, linked=None):
         weights = [q * ref_price(sku, d) for sku, _, _, q in moves]
+        sman, chan = ref_doc(no)
         for (sku, iname, unit, q), amt in zip(moves, _allocate(total, weights)):
-            add(code, name, sku, iname, typ, d, sign * round(q * share, 4), sign * amt, no, unit_cost(sku, d), unit,
-                doc_rep)
+            add(code, name, sku, iname, typ, d, sign * round(q * share, 4), sign * amt, no, hw_cost(no, sku, d), unit,
+                doc_rep, sman, chan)
             if linked:
                 out[-1]["linked"] = linked
 
@@ -8490,15 +8600,17 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
     # 2-أ) مرجع Sales Report المستورد بنفس رقم الفاتورة: يُقبل فقط لنفس العميل (أو نفس المنشأة) وبإجمالي مطابق، وكل
     # سطوره بصنف وكمية؛ وتوزَّع قيمة الفاتورة على سطوره بنسبة قيمها فيبقى إجمالي المبيعات = قيمة الفاتورة تماماً.
     for d, code, name, sub, no, doc_rep in pending:
-        lines = [x for x in ref_inv.get(str(no), ()) if x["type"].upper() not in ("RETERN", "RETURN", "CREDIT NOTE")]
+        lines = [x for x in ref_inv.get(norm_doc_no(no), ()) if x["type"].upper() not in ("RETERN", "RETURN", "CREDIT NOTE")]
         same = lines and all(alias.get(x["code"], x["code"]) == alias.get(code, code) for x in lines)
         total = sum(x["amount"] for x in lines)
         if (same and all(x["sku"] and abs(x["qty"]) > EPS for x in lines)
                 and abs(total - sub) <= max(1.0, abs(sub) * SALES_REF_TOLERANCE)):
+            sman, chan = ref_doc(no)
             for x, amt in zip(lines, _allocate(sub, [abs(x["amount"]) for x in lines])):
                 c = x["cost"]
-                cost = (round(c, 5), "ref") if c is not None and c >= HW_MIN_UNIT_COST else unit_cost(x["sku"], d)
-                add(code, name, x["sku"], x["desc"], SALES_TYPE_SALE, d, x["qty"], amt, no, cost, x["uom"], doc_rep)
+                cost = (round(c, 5), "ref_line") if c is not None and c >= HW_MIN_UNIT_COST else unit_cost(x["sku"], d)
+                add(code, name, x["sku"], x["desc"], SALES_TYPE_SALE, d, x["qty"], amt, no, cost, x["uom"], doc_rep,
+                    sman, chan)
                 out[-1]["from_ref"] = True
         else:
             bare.append((d, code, name, sub, no, doc_rep))
@@ -8519,8 +8631,9 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
                 add_hw_items(code, name, SALES_TYPE_SALE, d, no, sub, match[no], 1, doc_rep,
                              linked="تسليم نفس العميل واليوم")
             else:
+                sman, chan = ref_doc(no)
                 add(code, name, "", HW_NO_LINES_DESC, SALES_TYPE_SALE, d, 0.0, sub, no, (None, "estimate"),
-                    doc_rep=doc_rep)
+                    doc_rep=doc_rep, rep_name=sman, chan=chan)
     # 3) مرتجعات المبيعات المسجلة بالنظام
     for d, code, name, sku, desc, qty, sub, ucost, rid in conn.execute(
             "SELECT return_date, party_code, party_name, item_code, item_name, quantity, subtotal, unit_cost, return_id "
@@ -8548,7 +8661,9 @@ def _sales_manager_collect(conn, d_from, d_to, customer=None):
             add_hw_items(code, name, SALES_TYPE_RETURN, d, no, round(sub or 0.0, 2), moves, -1, share=share)
             continue
         desc = "إشعار دائن / خصم لاحق" + (f" على فاتورة {inv_no}" if inv_no else "") + (f" - {reason}" if reason else "")
-        add(code, name, "", desc, SALES_TYPE_CREDIT, d, 0.0, -(sub or 0.0), no, (0.0, "credit"))   # خصم سعر بلا تكلفة
+        sman, chan = ref_doc(no)
+        add(code, name, "", desc, SALES_TYPE_CREDIT, d, 0.0, -(sub or 0.0), no, (0.0, "credit"),   # خصم سعر بلا تكلفة
+            rep_name=sman, chan=chan)
     return out
 
 
@@ -8738,8 +8853,12 @@ def rep_sales_manager(p):
                      "Sales Report المستورد بنفس رقم الفاتورة ونفس العميل وبإجمالي مطابق.")
     alerts = sales_manager_alerts(isolated, sales_ref_status())
     notes = alerts + notes
-    notes += ["Channel / SKU DES / CAT / Main CAT من بيانات العميل والصنف (تُستكمل مع استيراد مرجع Sales Report).",
-              "المندوب حسب فترة إسناده الفعلية للعميل بتاريخ كل حركة."]
+    notes += ["Net Cost لسطور HansaWorld المستوردة: سطر مرجع Sales Manager المطابق (نفس رقم الفاتورة بعد التطبيع ونفس "
+              "الصنف، وبالتاريخ عند التعدد) أولاً ثم السلسلة أعلاه. فواتير النظام الجديدة: تكلفة السطر وقت الصرف كما هي "
+              "(لا تُعاد كتابة أي فاتورة أو قيد سابق).",
+              "Salesman Name / Channel للمستندات المستوردة من مرجع Sales Manager لنفس الفاتورة (بأسماء مناديب النظام حسب "
+              "ربط الأسماء في مركز الاستيراد)، وللفواتير الجديدة حسب فترة إسناد المندوب للعميل بتاريخ الحركة وقناة العميل.",
+              "SKU DES / CAT / Main CAT من بيانات الصنف (تُستكمل مع استيراد مرجع Sales Report)."]
     rep_ = Report("تقرير مدير المبيعات | Sales Manager Report", SALES_MGR_COLUMNS, rows, tuple(total), notes,
                   f"من {a} إلى {b}" + (" | " + " | ".join(flt) if flt else ""), chart=None,
                   highlight=(i_amt, i_gp), ltr=True)
@@ -8839,7 +8958,8 @@ def read_sales_report_reference(src):
                     description=_ref_key(g("PRODUCT DESCRIPTION")) or None, sales_type=_ref_key(g("SALES TYPE")),
                     invoice_date=_ref_date(g("INVOICE DATE")), qty=_ref_num(g("QNT")), price=_ref_num(g("Price")),
                     amount=_ref_num(g("Sales Amount")), net_cost=_ref_num(g("Net Cost")), cogs=_ref_num(g("COGS")),
-                    uom=_ref_key(g("UOM")) or None, src_sheet=ws.title, src_row=i))
+                    uom=_ref_key(g("UOM")) or None, salesman=_ref_key(g("Salesman Name")) or None,
+                    channel=_ref_key(g("Channel")) or None, src_sheet=ws.title, src_row=i))
             for no, lines in sheet.items():
                 out.setdefault(no, lines)
     finally:
@@ -8854,7 +8974,7 @@ def import_sales_report_reference(src, src_name=None, replace=False):
     الأصناف للحقول الفارغة. لا يغيّر أي فاتورة أو قيد أو مخزون."""
     refs, n_read = read_sales_report_reference(src)
     name = src_name or (os.path.basename(src) if isinstance(src, str) else "Sales Report")
-    added = skipped = replaced = lines = 0
+    added = skipped = replaced = lines = enriched = 0
     with db() as conn:
         ensure_sales_ref_table(conn)
         have = {r[0] for r in conn.execute("SELECT DISTINCT invoice_no FROM hw_sales_ref_lines")}
@@ -8862,6 +8982,14 @@ def import_sales_report_reference(src, src_name=None, replace=False):
             if no in have:
                 if not replace:
                     skipped += 1
+                    # الفاتورة المستوردة سابقاً تبقى كما هي؛ يُستكمل فقط المندوب/القناة الفارغان (مرجع أقدم بلا العمودين)
+                    for r in rows:
+                        if r["salesman"] or r["channel"]:
+                            enriched += conn.execute(
+                                "UPDATE hw_sales_ref_lines SET salesman=COALESCE(NULLIF(salesman,''), ?), "
+                                "channel=COALESCE(NULLIF(channel,''), ?) WHERE invoice_no=? AND COALESCE(sku,'')=? "
+                                "AND (COALESCE(salesman,'')='' OR COALESCE(channel,'')='')",
+                                (r["salesman"], r["channel"], no, r["sku"] or "")).rowcount
                     continue
                 conn.execute("DELETE FROM hw_sales_ref_lines WHERE invoice_no=?", (no,))
                 replaced += 1
@@ -8869,16 +8997,17 @@ def import_sales_report_reference(src, src_name=None, replace=False):
                 added += 1
             for r in rows:
                 conn.execute("INSERT INTO hw_sales_ref_lines (invoice_no, customer_code, sku, description, sales_type, "
-                             "invoice_date, qty, price, amount, net_cost, cogs, uom, src_file, src_sheet, src_row) "
-                             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             "invoice_date, qty, price, amount, net_cost, cogs, uom, salesman, channel, src_file, "
+                             "src_sheet, src_row) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                              (no, r["customer_code"], r["sku"], r["description"], r["sales_type"], r["invoice_date"],
-                              r["qty"], r["price"], r["amount"], r["net_cost"], r["cogs"], r["uom"], name,
-                              r["src_sheet"], r["src_row"]))
+                              r["qty"], r["price"], r["amount"], r["net_cost"], r["cogs"], r["uom"], r["salesman"],
+                              r["channel"], name, r["src_sheet"], r["src_row"]))
                 lines += 1
     if hasattr(src, "seek"):
         src.seek(0)
     attrs = import_sales_report_attributes(src)
-    return dict(read=n_read, invoices=len(refs), added=added, skipped=skipped, replaced=replaced, lines=lines, **attrs)
+    return dict(read=n_read, invoices=len(refs), added=added, skipped=skipped, replaced=replaced, lines=lines,
+                enriched=enriched, **attrs)
 
 
 def import_sales_report_attributes(src, overwrite=False):
