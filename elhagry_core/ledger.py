@@ -68,6 +68,7 @@ SRC_LABEL = {
     "sales_invoice": "فاتورة مبيعات", "purchase_invoice": "فاتورة مشتريات", "delivery": "إذن تسليم",
     "receipt": "إذن استلام", "return": "مرتجع", "voucher": "سند", "partner_opening": "رصيد افتتاحي طرف",
     "item_opening": "رصيد افتتاحي صنف", "asset": "إهلاك أصل", "journal": "قيد يومية", "post_discount": "خصم لاحق (قيد آلي)",
+    "hw_ledger_exp": "دفتر أستاذ HansaWorld",
 }
 
 # (الجدول، نوع المصدر، تعبير المعرّف، أعمدة التحديث المؤثرة أو None = كل الأعمدة)

@@ -331,7 +331,8 @@ def test_dashboard_profit_uses_periodic_cogs_for_hansaworld(erp, tmp_path):
     cogs = round(4600 / 1.15 - 65 * 20.5, 2)                         # مشتريات − مخزون ختامي (لا إشعارات موردين)
     assert round(m["sales"], 2) == net_sales
     assert round(m["gross"], 2) == round(net_sales - cogs, 2)
-    assert round(m["expenses"], 2) == 882.5
+    assert round(m["expenses"], 2) == 582.5 and round(m["opex_other"], 2) == 300   # 41125 منفصل عن التشغيلية
+    assert round(m["total_expenses"], 2) == 882.5
     assert round(m["profit"], 2) == round(net_sales - cogs - 882.5, 2)
     txt = F.build_income_report("2025-01-01", "2025-12-31")
     assert "جرد دوري" in txt and f"{m['profit']:,.2f}" in txt

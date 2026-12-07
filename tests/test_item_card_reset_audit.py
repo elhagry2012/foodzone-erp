@@ -56,11 +56,11 @@ def test_dashboard_matches_income_figures(erp, tmp_path):
     m = F.fetch_dashboard_metrics()
     f = F.income_figures(F.DASH_FROM, F.today())
     for k_dash, k_inc in (("sales", "net_sales"), ("cogs", "cogs"), ("gross", "gross"), ("other_income", "total_other"),
-                          ("expenses", "opex"), ("depreciation", "dep"), ("profit", "net_profit")):
+                          ("total_expenses", "opex"), ("depreciation", "dep"), ("profit", "net_profit")):
         assert round(m[k_dash], 2) == round(f[k_inc], 2), k_dash
-    assert round(m["gross"] + m["other_income"] - m["expenses"] - m["depreciation"], 2) == round(m["profit"], 2)
+    assert round(m["gross"] + m["other_income"] - m["expenses"] - m["opex_other"] - m["depreciation"], 2) == round(m["profit"], 2)
     st = H.tb_expense_status()
-    assert st["posted"] and st["posted"][2] == round(m["expenses"], 2) and st["total"] == 882.5
+    assert st["posted"] and st["posted"][2] == round(m["total_expenses"], 2) and st["total"] == 882.5
 
 
 def test_reset_can_clear_audit_log(world):

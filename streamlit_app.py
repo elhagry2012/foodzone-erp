@@ -1176,13 +1176,13 @@ def expense_details_box(d1, d2, key):
     for r in rows:
         by[r[2]] = by.get(r[2], 0.0) + r[3]
     m = st.columns(min(len(by) + 1, 4))
-    m[0].metric("إجمالي المصروفات التشغيلية", money(total))
+    m[0].metric("إجمالي المصروفات (كل المجموعات)", money(total))
     for c, (g, v) in zip(m[1:], sorted(by.items(), key=lambda kv: -kv[1])):
         c.metric(g, money(v))
     table(pd.DataFrame(rows, columns=["الحساب", "اسم الحساب", "المجموعة", "المبلغ (SAR)", "عدد الحركات"]),
           money_cols=["المبلغ (SAR)"], height=min(420, 60 + 35 * len(rows)),
           quick_view=[{"t": "account", "code": r[0], "a": d1, "b": d2} for r in rows], qv_key=f"exp_det_{key}")
-    st.caption("من الدفتر العام (سندات صرف، قيود، فواتير خدمات، وتجميع HansaWorld) — نفس تصنيف قائمة الدخل IFRS. "
+    st.caption("من الدفتر العام (سندات صرف، قيود، فواتير خدمات، ودفتر أستاذ HansaWorld بتاريخ كل حركة) — نفس تصنيف قائمة الدخل IFRS. "
                "👁️ يفتح الحركات التفصيلية للحساب. والحركات على الخزائن والبنوك في التقارير ← «حركات السدادات والمقبوضات».")
 
 
@@ -1214,6 +1214,51 @@ def stagnant_section():
                   quick_view=[{"t": "item", "code": r[0]} for r in rows], qv_key=f"stale_{days}")
 
 
+def dashboard_equations(m):
+    """معادلات اللوحة بأرقامها (ر.س) بلغة الواجهة: كل بطاقة تُحسب من البطاقات الأخرى."""
+    en = LANG() == "en"
+    n = {k: f"{v:,.2f}" for k, v in m.items() if isinstance(v, (int, float))}
+    if en:
+        lines = [f"Gross profit = net sales {n['sales']} − cost of sales {n['cogs']} = {n['gross']}",
+                 f"Operating expenses = selling (43) {n['opex_selling']} + administrative (5) {n['opex_admin']} = {n['expenses']}",
+                 f"Net profit = gross profit {n['gross']} + other income {n['other_income']} − operating expenses "
+                 f"{n['expenses']} − other expenses {n['opex_other']} − depreciation {n['depreciation']} = {n['profit']}"]
+        if abs(m["cogs_41201"]) > 0.005:
+            lines[0] += f" (cost of sales includes account 41201: {n['cogs_41201']})"
+        cash = f"Total cash = cash boxes {n['cash_box']} + banks {n['banks']} = {n['cash_total']}"
+        pos = (f"Net position = total cash {n['cash_total']} + receivables {n['recv']} − payables {n['payb']} = "
+               f"{n['net_position']} (excludes stock and fixed assets)")
+    else:
+        lines = [f"مجمل الربح = صافي المبيعات {n['sales']} − تكلفة المبيعات {n['cogs']} = {n['gross']}",
+                 f"المصروفات التشغيلية = بيعية (43) {n['opex_selling']} + إدارية (5) {n['opex_admin']} = {n['expenses']}",
+                 f"صافي الربح = مجمل الربح {n['gross']} + إيرادات أخرى {n['other_income']} − المصروفات التشغيلية "
+                 f"{n['expenses']} − مصروفات أخرى {n['opex_other']} − الإهلاك {n['depreciation']} = {n['profit']}"]
+        if abs(m["cogs_41201"]) > 0.005:
+            lines[0] += f" (التكلفة تشمل حساب 41201 بمبلغ {n['cogs_41201']})"
+        cash = f"إجمالي النقدية = الصناديق {n['cash_box']} + البنوك {n['banks']} = {n['cash_total']}"
+        pos = (f"صافي المركز = إجمالي النقدية {n['cash_total']} + الذمم المدينة {n['recv']} − الذمم الدائنة {n['payb']} = "
+               f"{n['net_position']} (لا يشمل المخزون والأصول الثابتة)")
+    lines.append(cash)
+    if can_fin("customer") and can_fin("supplier"):
+        lines.append(pos)
+    st.caption("  \n".join(lines))
+
+
+def dashboard_pl_bridge():
+    """مطابقة أرقام النظام مع آخر مرجع P&L (للمقارنة فقط) لنفس فترته، مع سبب كل فرق."""
+    ok, br = run_cached(F.pl_compare.dashboard_bridge)
+    if not ok or not br:
+        st.caption("لم يُستورد مرجع P&L للمقارنة بعد.")
+        return
+    st.caption(f"{br['source']} • {br['period'][0]} → {br['period'][1]} • SAR")
+    esc = __import__("html").escape
+    head = "".join(f'<th style="text-align:start">{esc(L(h))}</th>' for h in ("البند", "مرجع P&L (SAR)", "النظام (SAR)", "الفرق", "السبب"))
+    body = "".join(f"<tr><td>{esc(L(r[0]))}</td>" + "".join(f'<td class="v">{v:,.2f}</td>' for v in r[1:4]) +
+                   f"<td>{esc(L(r[4]))}</td></tr>" for r in br["rows"])
+    st.markdown(f'<div class="fz-fs-wrap"><table class="fz-fs"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>',
+                unsafe_allow_html=True)
+
+
 def page_dashboard():
     header("🏠 لوحة المؤشرات")
     quick = [(k, t) for k, t in (("import", "🔁 رفع ملفات HansaWorld الثمانية"), ("purchase.discount", "🏷️ خصم لاحق من مورد"),
@@ -1232,27 +1277,28 @@ def page_dashboard():
     fin = can_fin("customer") and can_fin("supplier")
     rows = [
         [("صافي المبيعات (قبل الضريبة)", m["sales"]), ("مجمل الربح", m["gross"]), ("صافي الربح", m["profit"]),
-         ("المصروفات التشغيلية", m["expenses"])],
-        [("صافي المشتريات", m["purchases"]), ("قيمة المخزون", m["stock"]), ("الصناديق", m["cash_box"]),
-         ("البنوك", m["banks"])],
+         ("المصروفات التشغيلية (بيعية + إدارية)", m["expenses"])],
+        [("مصروفات أخرى (41125…)", m["opex_other"]), ("مصروف الإهلاك", m["depreciation"]),
+         ("صافي المشتريات", m["purchases"]), ("قيمة المخزون", m["stock"])],
+        [("الصناديق", m["cash_box"]), ("البنوك", m["banks"]), ("إجمالي النقدية (الصناديق + البنوك)", m["cash_total"])],
     ]
     if fin:
         rows.append([("الذمم المدينة (العملاء)", m["recv"]), ("الذمم الدائنة (الموردين)", m["payb"]),
-                     ("صافي المركز", m["net_position"]), ("مصروف الإهلاك", m["depreciation"])])
+                     ("صافي المركز (النقدية + المدينة − الدائنة)", m["net_position"])])
     for r in rows:
         cols = st.columns(len(r))
         for c, (label, v) in zip(cols, r):
             c.metric(label, f"{v:,.2f} ر.س")
     dashboard_bests_cards()
-    st.caption(f"مجمل الربح = صافي المبيعات {m['sales']:,.2f} − تكلفة المبيعات {m['cogs']:,.2f} = {m['gross']:,.2f}   •   "
-               f"صافي الربح = مجمل الربح + إيرادات أخرى {m['other_income']:,.2f} − المصروفات التشغيلية {m['expenses']:,.2f} "
-               f"− الإهلاك {m['depreciation']:,.2f} = {m['profit']:,.2f}   •   المصروفات = بيعية وتسويقية (43) "
-               f"{m['opex_selling']:,.2f} + إدارية وعمومية (5) {m['opex_admin']:,.2f} + أخرى (41125…) {m['opex_other']:,.2f}")
+    dashboard_equations(m)
     for w in m.get("warnings") or []:
         st.warning(w)
     # المحتوى الثقيل داخل المطويات يُحسب فقط عند فتحها (لا مع كل تحديث للصفحة)
-    exp_box = st.expander(f"💸 إجمالي المصروفات التشغيلية {money(m['expenses'])} ر.س — التفاصيل بالحساب (👁️ للحركات)",
-                          key="dash_exp_box", on_change="rerun")
+    bridge_box = st.expander("⚖️ مطابقة لوحة المؤشرات مع مرجع P&L", key="dash_bridge_box", on_change="rerun")
+    if bridge_box.open:
+        with bridge_box:
+            dashboard_pl_bridge()
+    exp_box = st.expander("💸 تفصيل المصروفات التشغيلية والأخرى بالحساب (👁️ للحركات)", key="dash_exp_box", on_change="rerun")
     if exp_box.open:
         with exp_box:
             expense_details_box(F.DASH_FROM, date.today().isoformat(), "dash")
@@ -1281,7 +1327,7 @@ def page_dashboard():
                                "المبيعات": sales, "المشتريات": purch}).set_index("الشهر")
             st.bar_chart(df, color=[RED, GOLD], stack=False)
         with c2:
-            st.markdown("#### المصروفات التشغيلية (السنة الحالية)")
+            st.markdown("#### المصروفات بالبند: تشغيلية وأخرى (السنة الحالية)")
             if ch["exp"]:
                 df = pd.DataFrame([(n or "بنود أخرى", v) for n, v in ch["exp"]], columns=["البند", "المبلغ"]).set_index("البند")
                 st.bar_chart(df, color=RED_DK, horizontal=True)
@@ -2189,7 +2235,7 @@ def page_income():
             html.append(f'<tr class="sec"><td colspan="2">{_esc(line.strip())}</td></tr>')
     html.append("</table></div>")
     st.markdown("".join(html), unsafe_allow_html=True)
-    with st.expander("💸 تفصيل المصروفات التشغيلية بالحساب (👁️ للحركات التفصيلية)"):
+    with st.expander("💸 تفصيل المصروفات التشغيلية والأخرى بالحساب (👁️ للحركات)"):
         expense_details_box(d1, d2, "income")
 
 
@@ -2950,6 +2996,7 @@ def hansa_import_tab():
     st.caption("الترتيب: ميزان المراجعة ← العملاء ← الموردون ← حركات الأصناف ← تسعير الأصناف ← السدادات ← المقبوضات ← "
                "دفتر الأستاذ. كل سند قبض/صرف يُوجَّه لخزينته/بنكه الفعلي من دفتر الأستاذ، وفروق الميزان (مصروفات، "
                "تحويلات، عهد، أصول، ضريبة) تُرحَّل بنداً بنداً مقابل حساب «وسيط ترحيل HansaWorld» خارج النقدية للمراجعة.")
+    st.caption("المصروفات البيعية (43) والإدارية (5) تُرحَّل من دفتر الأستاذ بتاريخ كل حركة الحقيقي، وإعادة الرفع لا تكررها")
     if not can("import"):
         st.info("الاستيراد يحتاج صلاحية «مركز استيراد البيانات».")
         return

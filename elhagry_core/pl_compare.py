@@ -209,6 +209,8 @@ def _section_by_code(code, chart_types):
     c = str(code)
     if chart_types.get(c) == E.TYPE_REV or c[:1] == "3":
         return "revenue"
+    if c == "41125":   # إيجار سيارات: مصروف آخر (مثل لوحة المؤشرات وقوائم IFRS) لا تكلفة مبيعات
+        return "other_exp"
     if c[:2] == "41":
         return "cogs"
     if c[:2] in ("42", "43", "44"):
@@ -529,6 +531,12 @@ def compare_report(ref_id=None):
         lines = [dict(kind=k, section=s, total_key=tk, code=c, name=n, period=p, accum=a) for k, s, tk, c, n, p, a in
                  conn.execute("SELECT kind, section, total_key, account_code, account_name, period_amount, accum_amount "
                               "FROM pl_compare_lines WHERE ref_id=? ORDER BY seq", (ref_id,))]
+        same_note = None
+        accs = [ln for ln in lines if ln["kind"] == "account" and ln["accum"] is not None]
+        if af and (af, at) != (f, t) and accs and all(abs(ln["accum"] - (ln["period"] or 0.0)) <= 0.005 for ln in accs):
+            same_note = (f"عمود Accumulated في الملف يساوي عمود Period في كل البنود، فهو لنفس الفترة {f} → {t} "
+                         f"(لا {af} → {at}) ويُقارن بها.")
+            af, at = f, t
         sys_p = system_pl(conn, f, t)
         sys_a = system_pl(conn, af, at) if af else {}
     has_acc = bool(af)
@@ -596,6 +604,8 @@ def compare_report(ref_id=None):
              "الإيرادات والمصروفات موجبة بطبيعتها؛ صافي الربح الموجب = ربح والسالب = خسارة "
              f"(تصدير Standard ERP يكتب الإيرادات والربح بالسالب — نمط الإشارة المكتشف: {mode}).",
              "النظام = الدفتر العام لنفس الفترة. «في النظام فقط» = حساب له حركة في النظام وليس في تقرير HansaWorld."]
+    if same_note:
+        notes.append(same_note)
     net = hw_p["net_after"]
     notes.append(f"صافي {'الربح' if net >= 0 else 'الخسارة'} حسب HansaWorld للفترة {f} → {t}: {fmt(abs(net))} {CURRENCY}"
                  + (f" • التراكمي {af} → {at}: {'ربح' if hw_a['net_after'] >= 0 else 'خسارة'} {fmt(abs(hw_a['net_after']))} "
@@ -607,6 +617,66 @@ def compare_report(ref_id=None):
                  f"الفترة {f} → {t}" + (f" • التراكمي {af} → {at}" if has_acc else "") + f" • {CURRENCY}")
     rep.row_styles = styles
     return rep
+
+
+def dashboard_bridge():
+    """ربط لوحة المؤشرات بآخر مرجع P&L (للعرض فقط): نفس فترة المرجع من الدفتر العام مقابل p&l.xlsx.
+    يرجع dict(period, source, rows=[(البند، p&l.xlsx، النظام، الفرق، السبب)]) أو None بلا مرجع."""
+    with db() as conn:
+        try:
+            hdr = conn.execute("SELECT ref_id, period_from, period_to, sign_mode, source_name FROM pl_compare_refs "
+                               "ORDER BY period_to DESC, period_from DESC LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            hdr = None
+        if not hdr:
+            return None
+        rid, f, t, mode, src = hdr
+        ref = {"sales": 0.0, "other_rev": 0.0, "cogs": 0.0, "selling": 0.0, "admin": 0.0, "other": 0.0}
+        sysv = dict(ref)
+
+        def bucket(code, typ_rev):
+            c = str(code)
+            if typ_rev:
+                return "sales" if c.startswith(E.HW_SALES_PREFIX) else "other_rev"
+            if c == "41125":
+                return "other"
+            return {"41": "cogs", "43": "selling"}.get(c[:2]) or ("other" if c[:1] == "4" else "admin")
+
+        ref_codes = set()
+        for code, sec, amt in conn.execute("SELECT account_code, section, period_amount FROM pl_compare_lines "
+                                           "WHERE ref_id=? AND kind='account'", (rid,)):
+            nature = SECTION_NATURE.get(sec, "dr")
+            ref[bucket(code, nature == "cr")] += display(amt or 0.0, nature, mode)
+            ref_codes.add(str(code))
+        for code, (_n, typ, amt) in system_pl(conn, f, t).items():
+            sysv[bucket(code, typ == E.TYPE_REV)] += amt
+        tb = dict(conn.execute("SELECT account_code, balance FROM hw_tb_reference WHERE as_of=? AND account_code LIKE '412%'",
+                               (t,)).fetchall())
+    for d in (ref, sysv):
+        d["gross"] = d["sales"] - d["cogs"]
+        d["opex"] = d["selling"] + d["admin"]
+        d["net"] = d["gross"] + d["other_rev"] - d["opex"] - d["other"]
+    miss = round(sum(v or 0.0 for c, v in tb.items() if c not in ref_codes), 2)
+    out = []
+    for key, label in (("sales", "صافي المبيعات"), ("cogs", "تكلفة المبيعات"), ("gross", "مجمل الربح"),
+                       ("other_rev", "إيرادات أخرى"), ("selling", "مصروفات بيعية وتسويقية (43)"),
+                       ("admin", "مصروفات إدارية وعمومية (5)"), ("opex", "المصروفات التشغيلية (بيعية + إدارية)"),
+                       ("other", "مصروفات أخرى (41125…)"), ("net", "صافي الربح")):
+        diff = round(sysv[key] - ref[key], 2)
+        if abs(diff) <= TOL:
+            why = "مطابق"
+        elif key in ("cogs", "gross") and abs(miss) > 0.005 and abs(abs(diff) - abs(miss)) <= 1:
+            why = "حساب 41201 غير موجود في p&l.xlsx"
+        elif key == "other" and "41125" not in ref_codes:
+            why = "حساب 41125 غير موجود في p&l.xlsx"
+        elif key == "net" and abs(miss) > 0.005 and abs(diff + miss + sysv["other"] - ref["other"]) <= 1:
+            why = "مجموع 41201 و41125"
+        elif abs(diff) <= 1:
+            why = "فرق بسيط حتى ريال واحد"
+        else:
+            why = "فرق للمراجعة"
+        out.append((label, round(ref[key], 2), round(sysv[key], 2), diff, why))
+    return dict(period=(f, t), source=src or "P&L", rows=out)
 
 
 def rep_pl_compare(p):

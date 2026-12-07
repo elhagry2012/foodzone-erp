@@ -171,7 +171,8 @@ HIST_LINKS = {"Deld": ("customer", ("INV", "CASH")), "Cust. Ret.": ("customer", 
 STAT_LABELS = dict(
     vouchers_bank_matched="سندات وُجّهت لخزينتها/بنكها الفعلي", vouchers_to_clearing="سندات على حساب الوسيط",
     vouchers_bank_from_mode="سندات بنكها من طريقة الدفع", service_invoices="فواتير خدمات (مصروفات)",
-    bridge_lines="بنود تسوية الميزان مقابل الوسيط",
+    bridge_lines="بنود تسوية الميزان مقابل الوسيط", ledger_expenses="قيود مصروفات دفتر الأستاذ بتاريخها",
+    ledger_expenses_manual="مصروفات بالدفتر مسجلة بالنظام مسبقاً", skip_ledger_expenses="مصروفات دفتر موجودة مسبقاً",
     customers="عملاء", suppliers="موردون", partners_created="شركاء جدد", partners_recoded="شركاء أُعيد ترقيمهم",
     partners_evicted="شركاء قدامى نُقلوا لكود OLD-", items="أصناف", items_created="أصناف جديدة",
     items_stock="أصناف لها رصيد", sales_invoices="فواتير مبيعات", sales_credits="إشعارات دائنة للعملاء",
@@ -1739,6 +1740,13 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
             if cust or supp or cost or tb:
                 sync_hw_closing_stock_entry(conn)
             incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, problems, backup)
+            # مصروفات دفتر الأستاذ بتاريخها الحقيقي — قبل قيد التجميع الذي يحمل الفرق الباقي عن الميزان فقط
+            until = as_of if tb else last_tb
+            if led and until:
+                post_ledger_expenses(conn, led, until, clearing if tb else (_aggregate_counter(conn) or clearing),
+                                     stats, problems)
+                if not tb:
+                    _resync_tb_aggregate(conn)
             bridge_rows = []
             if tb and led:
                 w = stale_pl_reference_warning(conn, as_of)
@@ -1809,6 +1817,7 @@ SUMMARY_ROWS = (   # (البند، مفاتيح المُضاف، مفتاح ال
     ("إشعارات خصم موردين", ("supplier_credits",), "skip_supplier_credits"),
     ("سندات صرف / رد من الموردين", ("payments", "supplier_refunds"), "skip_payments"),
     ("حركات أصناف", ("history_rows",), "skip_history"),
+    ("مصروفات دفتر الأستاذ (بتاريخ الحركة)", ("ledger_expenses",), "skip_ledger_expenses"),
     ("شركاء جدد", ("partners_created",), None),
     ("أصناف جديدة", ("items_created",), None),
 )
@@ -1827,7 +1836,8 @@ def seed_snapshots(conn, prev_cut):
         (v,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
         if (v or 0) > 0.005:
             conn.execute("INSERT INTO hw_stock_snapshots (as_of, value) VALUES (?,?)", (prev_cut, round(v, 2)))
-    if not conn.execute("SELECT 1 FROM hw_tb_snapshots LIMIT 1").fetchone():
+    # بلا مستندات (بعد التصفير) لا توجد فترة سابقة تُثبَّت: الميزان المرجعي الباقي لا يُحسب لقطة
+    if prev_cut and not conn.execute("SELECT 1 FROM hw_tb_snapshots LIMIT 1").fetchone():
         (d,) = conn.execute("SELECT MAX(as_of) FROM hw_tb_reference").fetchone()
         if d:
             conn.execute("INSERT INTO hw_tb_snapshots (as_of, account_code, account_name, balance) "
@@ -2482,6 +2492,7 @@ def import_expense_movements(src, cash_account=None, dry_run=False):
                 "SELECT account_code, account_name, account_type, COALESCE(is_group,0) FROM chart_of_accounts")}
             done = {d for (d,) in conn.execute("SELECT doc_no FROM hw_import_map WHERE role='expense'")}
             seen = defaultdict(int)
+            from_ledger = _movement_pool(conn, (HW_LEDGER_SOURCE,))   # مُرحَّلة من دفتر الأستاذ: لا تُسجَّل مرة ثانية
             for i, r in enumerate(df.to_dict("records"), start=2):
                 code = _txt(r[c["account"]])
                 amt = round(_num(r[c["amount"]]) - (_num(r[c["credit"]]) if c["credit"] else 0.0), 2)
@@ -2510,6 +2521,10 @@ def import_expense_movements(src, cash_account=None, dry_run=False):
                 seen[base] += 1
                 key = base if (doc and seen[base] == 1) else f"{base}#{seen[base]}"
                 if key in done:
+                    stats["skipped_existing"] += 1
+                    continue
+                if from_ledger.get((code, d, amt)):
+                    from_ledger[(code, d, amt)] -= 1
                     stats["skipped_existing"] += 1
                     continue
                 desc = (_txt(r[c["desc"]]) if c["desc"] else None) or f"مصروف {chart[code][0]}"
@@ -2565,7 +2580,7 @@ def rep_hw_expenses(p):
     total = ("الإجمالي", "", "", *[round(sum(r[i] for r in rows), 2) for i in (3, 4, 5)])
     return Report("المصاريف مقابل ميزان HansaWorld المرجعي", cols, rows, total,
                   ["الرصيد المرجعي من ملف ميزان المراجعة التحليلي (لا يُرحَّل كقيد). يتطابق المسجل عند استيراد حركات "
-                   "المصاريف التفصيلية من مركز الاستيراد."], f"حتى {ref[0][3] if ref else ''}")
+                   "المصاريف التفصيلية من مركز الاستيراد، أو برفع دفتر الأستاذ مع الميزان (قيد بتاريخ كل حركة)."], f"حتى {ref[0][3] if ref else ''}")
 
 
 def _register_tb_report():
@@ -2580,6 +2595,123 @@ def _register_tb_report():
 
 
 _register_tb_report()
+
+
+# ============================================================
+# مصروفات دفتر الأستاذ بتاريخها الحقيقي (43xxx البيعية، 5xxxx الإدارية، ومعها 41125 و33xxx) — جزء من الاستيراد نفسه
+# ============================================================
+HW_LEDGER_SOURCE = E.HW_LEDGER_EXP_SOURCE
+HW_LEDGER_LABEL = "دفتر أستاذ HansaWorld"
+LEDGER_ROLE = "ledger"                    # في hw_import_map: مفتاح منع التكرار (رقم الحركة + الحساب)، ويُمسح مع التصفير
+
+
+def ledger_trans_key(trans):
+    """رقم الحركة موحَّداً: إكسيل يحفظ «2026.26000010» رقماً عشرياً فيسقط الصفر الأخير («2026.2600001»)."""
+    prefix, dot, no = str(trans).strip().partition(".")
+    no = no.strip()
+    return f"{prefix}.{no.ljust(8, '0')}" if dot and prefix.isdigit() and no.isdigit() else f"{prefix}{dot}{no}"
+
+
+def _movement_pool(conn, sources):
+    """عدّاد {(الحساب، التاريخ، المبلغ): عدد} لحركات الدفتر العام من مصادر محددة."""
+    from . import ledger as _ledger
+    _ledger.process_gl_queue(conn)
+    ph = ",".join("?" * len(sources))
+    out = defaultdict(int)
+    for acc, d, amt in conn.execute(f"SELECT acc, d, dr - cr FROM ({_ledger._GL_UNION}) WHERE src IN ({ph})", sources):
+        out[(acc, d, round(amt or 0.0, 2))] += 1
+    return out
+
+
+def post_ledger_expenses(conn, led, until, counter, stats, problems):
+    """قيد نظام لكل حركة في دفتر الأستاذ على حسابات المصروفات (والإيرادات الأخرى 33xxx) بتاريخها الحقيقي، مقابل الوسيط.
+    إضافة فقط: حركة سبق ترحيلها (رقمها + الحساب) تُتخطّى، فإعادة الرفع لا تكرر شيئاً. لا يُرحَّل هنا:
+    - فواتير خدمات الموردين (P/INV): مصروفها مُرحَّل من الفاتورة نفسها بتاريخها.
+    - ما بعد تاريخ الميزان (until): يُضاف مع ميزان فترته.
+    - ما سجّله المستخدم بالنظام بسند أو قيد يومية بنفس الحساب والتاريخ والمبلغ (التشغيل المتوازي).
+    قيد التجميع يُبنى بعدها فلا يحمل إلا الفرق الباقي عن الميزان (صفر عند اكتمال الدفتر). يرجع عدد القيود الجديدة."""
+    services = ledger_service_invoices(led)
+    chart = {c: (n, g) for c, n, g in conn.execute(
+        "SELECT account_code, account_name, COALESCE(is_group,0) FROM chart_of_accounts")}
+    done = {(doc, acc): amt for doc, acc, amt in conn.execute(
+        "SELECT doc_no, party_code, amount FROM hw_import_map WHERE role=?", (LEDGER_ROLE,))}
+    groups, undated, unknown = defaultdict(lambda: defaultdict(list)), 0, set()
+    for x in led["lines"]:
+        if not is_tb_aggregate(x["acc"]) or abs(x["debit"] - x["credit"]) <= 0.005:
+            continue
+        prefix, _, no = x["trans"].partition(".")
+        if prefix == "P/INV" and no.strip() in services:
+            continue
+        if not x["date"]:
+            undated += 1
+        elif x["acc"] not in chart or chart[x["acc"]][1]:
+            unknown.add(x["acc"])
+        elif x["date"] <= until:
+            groups[ledger_trans_key(x["trans"])][x["acc"]].append(x)
+    manual = _movement_pool(conn, ("journal", "voucher"))
+    changed, total = [], 0.0
+    days = {t: min(x["date"] for xs in accs.values() for x in xs) for t, accs in groups.items()}   # للحركة تاريخ واحد
+    for trans, accs in sorted(groups.items(), key=lambda kv: (days[kv[0]], kv[0])):
+        day = days[trans]
+        fresh = []
+        for acc, xs in accs.items():
+            net = round(sum(x["debit"] - x["credit"] for x in xs), 2)
+            if (trans, acc) in done:
+                stats["skip_ledger_expenses"] += 1
+                if abs((done[(trans, acc)] or 0.0) - net) > 0.005:
+                    changed.append(f"{trans} / {acc}: {fmt(done[(trans, acc)] or 0.0)} ← {fmt(net)}")
+            elif manual.get((acc, day, net)):
+                manual[(acc, day, net)] -= 1
+                stats["ledger_expenses_manual"] += 1
+            elif abs(net) > 0.005:
+                fresh.append((acc, net, xs))
+        if not fresh:
+            continue
+        text = next((x["text"] for _, _, xs in fresh for x in xs if x["text"]), "") or ""
+        eid = conn.execute("INSERT INTO journal_entries (entry_date, description, source_type, source_id) VALUES (?,?,?,?)",
+                           (day, f"قيد نظام — {HW_LEDGER_LABEL}: حركة {trans}" + (f" — {text}" if text else ""),
+                            HW_LEDGER_SOURCE, None)).lastrowid
+        rows = [(acc, chart[acc][0], x["debit"], x["credit"], (x["text"] or "") + f" ({HW_LEDGER_LABEL} {trans})")
+                for acc, _, xs in fresh for x in xs]
+        net = round(sum(n for _, n, _ in fresh), 2)
+        rows.append((counter, chart.get(counter, (HW_CASH_ACCOUNT,))[0], max(-net, 0.0), max(net, 0.0),
+                     f"مقابل {HW_LEDGER_LABEL} {trans}"))
+        conn.executemany("INSERT INTO journal_lines (entry_id, account_code, account_name, debit, credit, memo) "
+                         "VALUES (?,?,?,?,?,?)", [(eid, *r) for r in rows])
+        for acc, n, _ in fresh:
+            _map(conn, LEDGER_ROLE, "NL", trans, acc, "journal_entries", eid, day, n)
+            total += n if is_tb_expense(acc) else 0.0
+        stats["ledger_expenses"] += 1
+    if stats.get("ledger_expenses"):
+        problems.append(f"مصروفات دفتر الأستاذ: رُحّل {stats['ledger_expenses']} قيد بتاريخ كل حركة الحقيقي "
+                        f"(صافي المصروفات {fmt(total)} ر.س).")
+    if undated:
+        problems.append(f"⚠ دفتر الأستاذ: {undated} سطر مصروف بلا تاريخ صالح — يبقى ضمن قيد التجميع بتاريخ الميزان.")
+    if unknown:
+        problems.append("⚠ دفتر الأستاذ: حسابات مصروفات غير معرّفة أو تجميعية بالدليل (لم تُرحَّل بتاريخها): " +
+                        "، ".join(sorted(unknown)))
+    if changed:
+        problems.append(f"⚠ دفتر الأستاذ: {len(changed)} حركة تغيّر مبلغها في HansaWorld بعد ترحيلها (القيد السابق باقٍ، والفرق "
+                        "في قيد التجميع): " + "، ".join(changed[:5]))
+    return stats.get("ledger_expenses", 0)
+
+
+def _ledger_posted(conn):
+    """(عدد القيود المؤرخة، أول تاريخ، آخر تاريخ، صافي المصروفات فيها)."""
+    n, a, b = conn.execute("SELECT COUNT(*), MIN(entry_date), MAX(entry_date) FROM journal_entries WHERE source_type=?",
+                           (HW_LEDGER_SOURCE,)).fetchone()
+    (amt,) = conn.execute("SELECT COALESCE(SUM(l.debit - l.credit), 0) FROM journal_lines l JOIN journal_entries e "
+                          "ON e.entry_id=l.entry_id JOIN chart_of_accounts a ON a.account_code=l.account_code "
+                          "WHERE e.source_type=? AND a.account_type=?", (HW_LEDGER_SOURCE, E.TYPE_EXP)).fetchone()
+    return n, a, b, round(amt or 0.0, 2)
+
+
+def _aggregate_counter(conn):
+    """الحساب المقابل لقيد التجميع: المستخدم سابقاً، وإلا الوسيط إن وُجدت قيود مؤرخة من الدفتر، وإلا None."""
+    old = _tb_aggregate_entries(conn)
+    if old:
+        return old[0][2] or E.OPENING_ACCOUNT
+    return clearing_account(conn) if _ledger_posted(conn)[0] else None
 
 
 # ============================================================
@@ -2715,7 +2847,7 @@ def post_tb_expense_aggregate(counter=None, as_of=None, dry_run=False, remove=Fa
                 out = dict(entry_id=None, entry_ids=[], total=0.0, other_income=0.0, removed=bool(old),
                            dry_run=dry_run, report=None)
             else:
-                counter = counter or (old[0][2] if old else None) or E.OPENING_ACCOUNT
+                counter = counter or _aggregate_counter(conn) or E.OPENING_ACCOUNT
                 eids, rows = _write_tb_aggregate(conn, counter, as_of)
                 dates = [d for (d,) in conn.execute(
                     f"SELECT entry_date FROM journal_entries WHERE entry_id IN ({','.join('?' * len(eids)) or 'NULL'}) "
@@ -2747,10 +2879,12 @@ def post_tb_expense_aggregate(counter=None, as_of=None, dry_run=False, remove=Fa
 
 
 def _resync_tb_aggregate(conn):
-    """بعد استيراد حركات مصاريف تفصيلية: لو قيد التجميع موجود يُعاد بناؤه حتى لا يتكرر المصروف."""
+    """بعد استيراد حركات مصاريف تفصيلية: لو المصاريف مُرحَّلة (قيد تجميع أو قيود دفتر الأستاذ المؤرخة) يُعاد بناء التجميع
+    حتى لا يتكرر المصروف."""
     old = _tb_aggregate_entries(conn)
-    if old:
-        _write_tb_aggregate(conn, old[0][2] or E.OPENING_ACCOUNT, old[0][1] if len(old) == 1 else None)
+    counter = _aggregate_counter(conn)
+    if counter:
+        _write_tb_aggregate(conn, counter, old[0][1] if len(old) == 1 else None)
         return True
     return False
 
@@ -2830,12 +2964,17 @@ def tb_expense_status():
             groups.append((label, len(rows), round(sum(r[1] or 0.0 for r in rows), 2)))
         entries = _tb_aggregate_entries(conn)
         posted = None
+        n_led, led_a, led_b, led_amt = _ledger_posted(conn)
         if entries:
             ids = [e[0] for e in entries]
             (amt,) = conn.execute(f"SELECT COALESCE(SUM(debit - credit), 0) FROM journal_lines l JOIN chart_of_accounts a "
                                   f"ON a.account_code=l.account_code WHERE l.entry_id IN ({','.join('?' * len(ids))}) "
                                   f"AND a.account_type=?", (*ids, E.TYPE_EXP)).fetchone()
             posted = ("، ".join(str(i) for i in ids), "، ".join(e[1] for e in entries), round(amt or 0.0, 2))
+        if n_led:   # قيود دفتر الأستاذ بتاريخ كل حركة + الفرق الباقي (إن وجد) في قيد التجميع
+            posted = (f"{n_led} قيد من دفتر الأستاذ بتاريخ كل حركة" + (f" + {posted[0]}" if posted else ""),
+                      f"{led_a} → {led_b}" + (f"، {posted[1]}" if posted else ""),
+                      round(led_amt + (posted[2] if posted else 0.0), 2))
         segments = [(sg["d_from"], sg["d_to"], sg["src"], E.hw_segment_totals(sg["amounts"]))
                     for sg in E.hw_ref_segments(conn)]
     return dict(groups=groups, total=round(sum(g[2] for g in groups), 2), other_income=other,

@@ -6563,7 +6563,7 @@ class ElhagryERP(Phase2Mixin):
             title="لوحة المؤشرات والأداء العام",
             subtitle="تراكمي من بداية العمل حتى اليوم • من الفواتير والسندات والقيود الفعلية • المبالغ قبل الضريبة",
             formula="مجمل الربح = صافي المبيعات {} − تكلفة المبيعات {}   •   صافي الربح = مجمل الربح {} + إيرادات أخرى {} "
-                    "− المصروفات التشغيلية {} − الإهلاك {} = {}   (مطابق لقائمة الدخل من بداية العمل حتى اليوم)",
+                    "− المصروفات التشغيلية {} − مصروفات أخرى {} − الإهلاك {} = {}   (مطابق لقائمة الدخل من بداية العمل حتى اليوم)",
             refresh="🔄 تحديث الآن", auto="تحديث تلقائي كل 30 ثانية", updated="آخر تحديث: {}",
             dark="🌙 الوضع الداكن", light="☀️ الوضع الفاتح", lang="English", cur="ر.س",
             g_sales="المبيعات والعملاء", g_purch="المشتريات والمخزون", g_cash="الخزينة والبنوك والنقدية",
@@ -6573,10 +6573,10 @@ class ElhagryERP(Phase2Mixin):
             payb="الذمم الدائنة / أرصدة الموردين", best_supp="أكبر مورد", stock="قيمة المخزون (بالتكلفة)",
             cash_box="رصيد الصناديق (النقدية)", banks="أرصدة البنوك", cash_total="إجمالي النقدية وما في حكمها",
             net_position="صافي المركز (نقدية + مدينون − دائنون)",
-            expenses="المصروفات التشغيلية", depreciation="مصروف الإهلاك", gross="مجمل الربح", profit="صافي الربح",
+            expenses="المصروفات التشغيلية (بيعية + إدارية)", depreciation="مصروف الإهلاك", gross="مجمل الربح", profit="صافي الربح",
             none="لا يوجد", unit="وحدة",
             c_flow="📊 المبيعات مقابل المشتريات (آخر 6 أشهر)", c_cash="🏦 أرصدة الخزينة والبنوك",
-            c_exp="💸 توزيع المصروفات التشغيلية (هذه السنة)", c_expiry="⏳ الصلاحية والركود (بالقيمة)",
+            c_exp="💸 توزيع المصروفات بالبند (هذه السنة)", c_expiry="⏳ الصلاحية والركود (بالقيمة)",
             s_sales="المبيعات", s_purch="المشتريات", other="بنود أخرى",
             x_expired="منتهية الصلاحية", x_near="تنتهي خلال {} يوماً", x_mid="تنتهي خلال 90 يوماً",
             x_stag="راكدة (بلا حركة +{} يوماً)", x_clear="✓ لا توجد أصناف منتهية أو راكدة",
@@ -6584,12 +6584,12 @@ class ElhagryERP(Phase2Mixin):
             a_near="تنتهي خلال {} يوماً: {} دفعة ({} ر.س)", a_stag="أصناف راكدة بلا حركة أكثر من {} يوماً: {}",
             a_more="(اضغط للتفاصيل)", a_ok="✓ لا توجد أصناف منتهية أو قريبة الانتهاء أو راكدة",
             sources="ℹ️ مصادر الأرقام والمطابقة",
-            breakdown="المصروفات التشغيلية = بيعية وتسويقية (43) {} + إدارية وعمومية (5) {} + أخرى (41125 إيجار سيارات…) {}"),
+            breakdown="المصروفات التشغيلية = بيعية وتسويقية (43) {} + إدارية وعمومية (5) {}   •   مصروفات أخرى (41125 إيجار سيارات…) {}"),
         "en": dict(
             title="Performance Dashboard",
             subtitle="Cumulative to date • From actual invoices, vouchers and journals • Amounts before VAT",
             formula="Gross profit = Net sales {} − COGS {}   •   Net profit = Gross {} + Other income {} − OpEx {} "
-                    "− Depreciation {} = {}   (matches the income statement, inception to date)",
+                    "− Other expenses {} − Depreciation {} = {}   (matches the income statement, inception to date)",
             refresh="🔄 Refresh", auto="Auto-refresh every 30 s", updated="Updated: {}",
             dark="🌙 Dark mode", light="☀️ Light mode", lang="العربية", cur="SAR",
             g_sales="Sales & Customers", g_purch="Purchases & Inventory", g_cash="Treasury, Banks & Cash",
@@ -6602,7 +6602,7 @@ class ElhagryERP(Phase2Mixin):
             expenses="Operating Expenses (OpEx)", depreciation="Depreciation Expense", gross="Gross Profit",
             profit="Net Profit", none="None", unit="units",
             c_flow="📊 Sales vs Purchases (last 6 months)", c_cash="🏦 Treasury & Bank Balances",
-            c_exp="💸 Operating Expenses Breakdown (YTD)", c_expiry="⏳ Expiry & Stagnant Stock (value)",
+            c_exp="💸 Expenses Breakdown (YTD)", c_expiry="⏳ Expiry & Stagnant Stock (value)",
             s_sales="Sales", s_purch="Purchases", other="Other items",
             x_expired="Expired", x_near="Expiring ≤ {} days", x_mid="Expiring ≤ 90 days",
             x_stag="Stagnant (no movement > {} days)", x_clear="✓ No expired or stagnant items",
@@ -6610,7 +6610,7 @@ class ElhagryERP(Phase2Mixin):
             a_near="Expiring within {} days: {} batches ({} SAR)", a_stag="Stagnant items (no movement > {} days): {}",
             a_more="(click for details)", a_ok="✓ No expired, near-expiry or stagnant items",
             sources="ℹ️ Number sources & reconciliation",
-            breakdown="OpEx = Selling (43) {} + Administrative (5) {} + Other (41125 car rent…) {}"),
+            breakdown="OpEx = Selling (43) {} + Administrative (5) {}   •   Other expenses (41125 car rent…) {}"),
     }
     DASH_THEMES = {
         "light": dict(bg="#f1f5f9", card="#ffffff", border="#e2e8f0", ink="#0f172a", text="#64748b", label="#334155",
@@ -6846,7 +6846,7 @@ class ElhagryERP(Phase2Mixin):
                 lbl.config(fg=P["neg"] if v < -0.005 else P["ink"])
         if getattr(self, "dash_formula", None) is not None:
             text = self._dt("formula", *(fmt(m.get(k, 0.0)) for k in (
-                "sales", "cogs", "gross", "other_income", "expenses", "depreciation", "profit")))
+                "sales", "cogs", "gross", "other_income", "expenses", "opex_other", "depreciation", "profit")))
             text += "\n" + self._dt("breakdown", *(fmt(m.get(k, 0.0)) for k in ("opex_selling", "opex_admin", "opex_other")))
             for w in m.get("warnings") or []:
                 text += "\n⚠️ " + w

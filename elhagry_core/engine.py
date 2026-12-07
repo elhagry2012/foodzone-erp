@@ -169,6 +169,7 @@ TYPE_ASSET, TYPE_LIAB, TYPE_EQUITY, TYPE_REV, TYPE_EXP = "أصول", "خصوم",
 ACCOUNT_TYPES = [TYPE_ASSET, TYPE_LIAB, TYPE_EQUITY, TYPE_REV, TYPE_EXP]
 # حسابات يحسبها النظام تلقائياً (تكلفة المبيعات، مردودات المشتريات، الإهلاك): لا تُضاف من القيود لقائمة الدخل منعاً للازدواج
 SYSTEM_PL_PREFIXES = ("4111", "412", "42")
+HW_LEDGER_EXP_SOURCE = "hw_ledger_exp"   # قيود مصروفات دفتر أستاذ HansaWorld بتاريخ كل حركة (hansa_import.post_ledger_expenses)
 # أكواد الشركاء القديمة المؤرشفة (OLD-...) بعد إعادة الترقيم بأكواد HansaWorld: تبقى بقاعدة البيانات للمرجعية والمطابقة
 # ولا تظهر في القوائم والتقارير ولا تدخل في ربط العميل بالمورد.
 ARCHIVED_PARTNER_PREFIX = "OLD-"
@@ -2098,7 +2099,8 @@ RESET_TABLES = ("advance_allocations",
                 "returns_invoices", "cash_transactions", "daily_closures", "post_discount_lines",
                 "post_discounts", "journal_lines", "journal_entries",
                 # سجل استيراد HansaWorld (يُعاد الاستيراد بعد التصفير بدون أن يُعتبر مكرراً)
-                "hw_import_map", "hw_item_history")
+                # ولقطات فتراته: بقاؤها بعد التصفير يرفض ميزاناً أقدم ويقسم الفترات على بيانات محذوفة
+                "hw_import_map", "hw_item_history", "hw_tb_snapshots", "hw_stock_snapshots")
 RESET_SEQUENCES = ("sales_invoice", "purchase_invoice", "purchase_discount", "sales_discount")
 # التصفير الكامل (كل شيء): بالإضافة للحركات — الدفتر العام والعملاء والموردون والأصناف والأصول والموازنات ومراجع HansaWorld
 # وسجل التدقيق. يبقى: المستخدمون وأدوارهم (حتى يستمر الدخول)، بيانات الشركة والإعدادات وكلمات المرور، هيكل دليل الحسابات،
@@ -2312,7 +2314,7 @@ def journal_pl(conn, d_from, d_to, by_month=False):
             f"FROM journal_lines l JOIN journal_entries e ON e.entry_id=l.entry_id "
             f"JOIN chart_of_accounts a ON a.account_code=l.account_code "
             f"WHERE e.entry_date BETWEEN ? AND ? AND a.account_type IN (?,?) "
-            f"AND (e.source_type IS NULL OR e.source_type='hw_tb_expenses') GROUP BY 1, 2, 3",
+            f"AND (e.source_type IS NULL OR e.source_type IN ('hw_tb_expenses', '{HW_LEDGER_EXP_SOURCE}')) GROUP BY 1, 2, 3",
             (d_from, d_to, TYPE_EXP, TYPE_REV)):
         if code.startswith(SYSTEM_PL_PREFIXES):
             continue
@@ -2791,7 +2793,7 @@ def build_income_report(d_from, d_to):
         for name, amt in other_income:
             out.append(line(f"+ {name}", amt, 3))
         out += [line("إجمالي الإيرادات الأخرى", total_other), thin]
-    out.append(" المصروفات التشغيلية (سندات الصرف + القيود اليومية):")
+    out.append(" المصروفات (سندات الصرف + القيود + فواتير الخدمات):")
     if expenses:
         for name, amt in expenses:
             out.append(line(f"- {name}", amt, 3))
@@ -2799,10 +2801,14 @@ def build_income_report(d_from, d_to):
         out.append("   - لا توجد مصروفات مسجلة في الفترة")
     og = f["opex_groups"]
     if sum(1 for v in og.values() if abs(v) > 0.005) > 1:
-        out += [line(f"منها {OPEX_GROUP_LABELS[k]}", og[k], 3) for k in ("selling", "admin", "other") if abs(og[k]) > 0.005]
-    out += [line("إجمالي المصروفات التشغيلية", total_exp - dep), thin,
+        out += [line(f"منها {OPEX_GROUP_LABELS[k]}", og[k], 3) for k in ("selling", "admin") if abs(og[k]) > 0.005]
+    out.append(line("المصروفات التشغيلية (بيعية 43 + إدارية 5)", total_exp - dep - og["other"]))
+    if abs(og["other"]) > 0.005:
+        out += [line(OPEX_GROUP_LABELS["other"], og["other"]),
+                line("إجمالي المصروفات (تشغيلية + أخرى)", total_exp - dep)]
+    out += [thin,
             line("مصروف الإهلاك (إهلاك الأصول الثابتة)", dep), thin,
-            line("إجمالي المصروفات (التشغيلية + الإهلاك)", total_exp), sep,
+            line("إجمالي المصروفات شاملة الإهلاك", total_exp), sep,
             line("صافي الربح", net_profit), sep,
             " معلومات إضافية:",
             line("مشتريات الفترة (قبل الضريبة، بعد المرتجعات والخصومات)", f["net_purchases"]),
@@ -6733,6 +6739,9 @@ def journal_entry_source(conn, entry_id):
 
 def _block_system_entry(conn, entry_id):
     src = journal_entry_source(conn, entry_id)
+    if src and src[0] == HW_LEDGER_EXP_SOURCE:
+        raise UserError("هذا قيد نظام من دفتر أستاذ HansaWorld (مصروف بتاريخه الحقيقي) ينشئه الاستيراد.\n"
+                        "للتصحيح سجّل قيد يومية جديداً بالفرق.")
     if src and src[0] in ("hw_tb_expenses", "hw_cogs_closing"):
         what = ("«تجميع فترة من ميزان HansaWorld» لأرصدة المصاريف" if src[0] == "hw_tb_expenses"
                 else "«تسوية تكلفة مبيعات فترة HansaWorld بالمخزون الختامي»")
@@ -7593,6 +7602,8 @@ def rep_monthly_pnl(p):
         oi = defaultdict(float)
         for k, typ, _, _, amt in journal_pl(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True):
             (ex if typ == TYPE_EXP else oi)[k] += amt
+        for k in keys:   # فواتير خدمات الموردين (مثل قائمة الدخل)
+            ex[k] += sum(r[2] or 0.0 for r in service_expense_rows(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d")))
         dsc = discount_totals(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True)
         hw = hw_cogs(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True)
         for k, v in list(dsc.items()):
@@ -7611,10 +7622,10 @@ def rep_monthly_pnl(p):
         profit = gross + other - expenses - dep
         rows.append((k, net, cogs, gross, _pct(gross, net), other, expenses, dep, profit, _pct(profit, net)))
     cols = [("الشهر", "t"), ("صافي المبيعات", "m"), ("تكلفة المبيعات", "m"), ("مجمل الربح", "m"), ("هامش المجمل", "p"),
-            ("إيرادات أخرى", "m"), ("المصروفات التشغيلية", "m"), ("مصروف الإهلاك", "m"), ("صافي الربح", "m"), ("هامش الصافي", "p")]
+            ("إيرادات أخرى", "m"), ("المصروفات (تشغيلية + أخرى)", "m"), ("مصروف الإهلاك", "m"), ("صافي الربح", "m"), ("هامش الصافي", "p")]
     t = [sum(r[i] for r in rows) for i in (1, 2, 3, 5, 6, 7, 8)]
     total = ("الإجمالي", t[0], t[1], t[2], _pct(t[2], t[0]), t[3], t[4], t[5], t[6], _pct(t[6], t[0]))
-    notes = ["تُحسب الأشهر كاملة. المصروفات = سندات الصرف المصنفة «مصروفات عمومية» + القيود اليومية على حسابات المصروفات. "
+    notes = ["تُحسب الأشهر كاملة. المصروفات = سندات الصرف المصنفة «مصروفات عمومية» + القيود على حسابات المصروفات + فواتير الخدمات. "
              "صافي المبيعات بعد المرتجعات والإشعارات الدائنة. الإيرادات الأخرى من القيود اليومية + الخصم المكتسب من الموردين. "
              "الربح = مجمل الربح + الإيرادات الأخرى - المصروفات - الإهلاك."]
     if hw:
@@ -8159,10 +8170,9 @@ def rep_kpi(p):
                       "WHERE h.invoice_date BETWEEN ? AND ?", (a, b))
         (pur,) = one("SELECT SUM(subtotal) FROM purchase_invoices WHERE purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service'",
                      (a, b))
-        (exp,) = one("SELECT SUM(amount) FROM cash_transactions WHERE trans_type='صرف' AND category=? AND trans_date BETWEEN ? AND ?",
-                     (CAT_EXPENSE, a, b))
-        j_exp, other_inc = journal_pl_totals(conn, a, b)
-        exp += j_exp
+        og = expense_groups(conn, a, b)   # نفس مصادر قائمة الدخل (سندات + قيود + فواتير خدمات)
+        exp = sum(og.values())
+        _, other_inc = journal_pl_totals(conn, a, b)
         dsc = discount_totals(conn, a, b)[""]
         hw = hw_cogs(conn, a, b)[""]
         other_inc += dsc["earned"] - hw["credits"]
@@ -8194,7 +8204,8 @@ def rep_kpi(p):
         ("الأداء", "إيرادات أخرى (قيود + خصم مكتسب)", other_inc, R),
         ("الأداء", "خصومات لاحقة ممنوحة للعملاء (إشعارات دائنة)", dsc["sales_sub"], R),
         ("الأداء", "خصومات لاحقة مستلمة من الموردين", dsc["pur_sub"], R),
-        ("الأداء", "المصروفات التشغيلية", exp, R),
+        ("الأداء", "المصروفات التشغيلية (بيعية 43 + إدارية 5)", og["selling"] + og["admin"], R),
+        ("الأداء", "مصروفات أخرى (41125 إيجار سيارات…)", og["other"], R),
         ("الأداء", "مصروف الإهلاك", dep, R),
         ("الأداء", "صافي الربح", profit, R),
         ("الأداء", "هامش صافي الربح", _pct(profit, net_sales), "%"),
@@ -8204,7 +8215,7 @@ def rep_kpi(p):
         ("السيولة والذمم", "الذمم المدينة / أرصدة العملاء", recv, R),
         ("السيولة والذمم", "الذمم الدائنة / أرصدة الموردين", payb, R),
         ("السيولة والذمم", "رصيد الخزينة والبنوك (سندات + قيود)", cash, R),
-        ("السيولة والذمم", "صافي المركز (خزينة + ذمم مدينة - ذمم دائنة)", cash + recv - payb, R),
+        ("السيولة والذمم", "صافي المركز (صناديق + بنوك + ذمم مدينة − ذمم دائنة)", cash + recv - payb, R),
         ("السيولة والذمم", "فترة التحصيل التقريبية (DSO)", dso, "يوم"),
         ("المخزون", "قيمة المخزون الحالية", stock, R),
         ("المخزون", "بضاعة مسلّمة لم تُفوتر", undeliv, R),
@@ -9572,7 +9583,10 @@ DASH_FROM = "1900-01-01"   # بداية «من أول العمل» للوحة ا
 def fetch_dashboard_metrics():
     """مؤشرات اللوحة الرئيسية: تراكمي من بداية العمل حتى اليوم، بدون ضريبة. أرقام الأرباح والمصروفات من income_figures
     (نفس معادلات قائمة الدخل حرفياً) فتتطابق اللوحة مع قائمة الدخل لنفس الفترة:
-    مجمل الربح = صافي المبيعات − تكلفة المبيعات؛ صافي الربح = مجمل الربح + إيرادات أخرى − المصروفات التشغيلية − الإهلاك."""
+    مجمل الربح = صافي المبيعات − تكلفة المبيعات (41110 + 41201)
+    المصروفات التشغيلية (expenses) = بيعية 43 + إدارية 5 فقط، مثل p&l.xlsx؛ والمصروفات الأخرى (41125 …) منفصلة
+    صافي الربح = مجمل الربح + إيرادات أخرى − المصروفات التشغيلية − المصروفات الأخرى − الإهلاك
+    إجمالي النقدية = الصناديق + البنوك؛ صافي المركز = إجمالي النقدية + الذمم المدينة − الذمم الدائنة (بلا مخزون ولا أصول)."""
     to = today()
     f = income_figures(DASH_FROM, to)
     with db() as conn:
@@ -9581,6 +9595,9 @@ def fetch_dashboard_metrics():
         bc = conn.execute("SELECT customer_name, SUM(subtotal) FROM sales_invoices GROUP BY customer_code ORDER BY SUM(subtotal) DESC LIMIT 1").fetchone()
         bs = conn.execute("SELECT supplier_name, SUM(subtotal) FROM purchase_invoices GROUP BY supplier_code ORDER BY SUM(subtotal) DESC LIMIT 1").fetchone()
         bi = conn.execute("SELECT item_name, SUM(quantity) FROM sales_invoice_lines GROUP BY item_code ORDER BY SUM(quantity) DESC LIMIT 1").fetchone()
+        # من تكلفة المبيعات: 41201 (فروق/مردود مشتريات) في دفتر HansaWorld — لا يظهر في p&l.xlsx
+        cogs_41201 = sum(v for sg in hw_ref_segments(conn) for c, (_, v) in sg["amounts"].items() if c.startswith("412")) \
+            if abs(f["hw"]["cogs"]) > 0.005 else 0.0
     net_sales, stock = f["net_sales"], f["stock_value"]
     bals = partner_balances(to)
     cash_box = sum(v for k, v in balances.items() if is_cash_box(k, codes.get(k)))
@@ -9589,7 +9606,8 @@ def fetch_dashboard_metrics():
     payb = -sum(r["balance"] for r in bals if r["balance"] < -0.005)
     return {
         "sales": net_sales, "purchases": f["net_purchases"], "cogs": f["cogs"], "gross": f["gross"],
-        "other_income": f["total_other"], "expenses": f["opex"], "depreciation": f["dep"], "profit": f["net_profit"],
+        "other_income": f["total_other"], "expenses": f["opex"] - f["opex_groups"]["other"],
+        "total_expenses": f["opex"], "cogs_41201": round(cogs_41201, 2), "depreciation": f["dep"], "profit": f["net_profit"],
         "opex_selling": f["opex_groups"]["selling"], "opex_admin": f["opex_groups"]["admin"],
         "opex_other": f["opex_groups"]["other"], "hw_ref_adj": f["hw"]["ref_adj"], "warnings": dashboard_warnings(),
         # المصروفات التشغيلية ومصروف الإهلاك منفصلان
@@ -9610,7 +9628,8 @@ def dashboard_warnings():
     with db() as conn:
         refs = _safe_rows(conn, "SELECT COUNT(*) FROM hw_tb_reference WHERE substr(account_code,1,2)='43' "
                                 "OR substr(account_code,1,1)='5' OR account_code='41125'")
-        posted = _safe_rows(conn, "SELECT COUNT(*) FROM journal_entries WHERE source_type='hw_tb_expenses'")
+        posted = _safe_rows(conn, "SELECT COUNT(*) FROM journal_entries WHERE source_type IN "
+                                  f"('hw_tb_expenses', '{HW_LEDGER_EXP_SOURCE}')")
         docs = _safe_rows(conn, "SELECT COUNT(*) FROM hw_import_map WHERE role IN ('customer','supplier')")
         segs = hw_ref_segments(conn) if docs and docs[0][0] else []
         adj = hw_cogs_ref_adjustments(conn) if segs else []
@@ -9642,21 +9661,24 @@ def dashboard_sources():
         ("تكلفة المبيعات", m["cogs"], "؛ ".join(x for x in (
             f"تكلفة بنود الفواتير الجديدة بالمتوسط المرجح {fmt(f['cogs_lines'])}" if abs(f["cogs_lines"]) > 0.005 else "",
             hw_txt) if x) or "تكلفة بنود الفواتير بالمتوسط المرجح − تكلفة المرتجعات"),
-        ("مجمل الربح", m["gross"], "صافي المبيعات − تكلفة المبيعات"),
+        ("مجمل الربح", m["gross"], "صافي المبيعات − تكلفة المبيعات" + (
+            f" (التكلفة تشمل 41201 بمبلغ {fmt(m['cogs_41201'])} ولا يظهر في p&l.xlsx)" if abs(m["cogs_41201"]) > 0.005 else "")),
         ("إيرادات أخرى", m["other_income"], "القيود اليومية على حسابات الإيرادات (ومنها 33xxx فروق العملة من ميزان HansaWorld) "
                                            "+ الخصم المكتسب من الموردين + فروق أسعار مردودات المشتريات"),
         ("المصروفات التشغيلية", m["expenses"],
-         f"سندات صرف المصروفات + القيود اليومية على حسابات المصروفات (ومنها قيد تجميع ميزان HansaWorld): "
-         f"بيعية وتسويقية (43) {fmt(og['selling'])} + إدارية وعمومية (5) {fmt(og['admin'])} + أخرى (41125 …) {fmt(og['other'])}"),
+         f"بيعية وتسويقية (43) {fmt(og['selling'])} + إدارية وعمومية (5) {fmt(og['admin'])} — سندات الصرف + القيود (ومنها دفتر "
+         "أستاذ HansaWorld بتاريخ كل حركة) + فواتير الخدمات"),
+        ("مصروفات أخرى (41125…)", m["opex_other"], "إيجار سيارات 41125 وما شابهه: في الدفتر العام والميزان، وليست ضمن p&l.xlsx"),
         ("مصروف الإهلاك", m["depreciation"], "إهلاك الأصول الثابتة بالقسط الثابت من تاريخ الشراء حتى اليوم (fixed_assets)"),
-        ("صافي الربح", m["profit"], "مجمل الربح + إيرادات أخرى − المصروفات التشغيلية − الإهلاك"),
+        ("صافي الربح", m["profit"], "مجمل الربح + إيرادات أخرى − المصروفات التشغيلية − مصروفات أخرى − الإهلاك"),
         ("صافي المشتريات", m["purchases"], "فواتير الشراء قبل الضريبة − مرتجعات المشتريات − إشعارات خصم الموردين"),
         ("قيمة المخزون", m["stock"], "Σ (الرصيد الحالي × متوسط التكلفة) لكل صنف (inventory)"),
         ("الصناديق", m["cash_box"], "أرصدة حسابات النقدية: الرصيد الافتتاحي + المقبوضات − المدفوعات"),
         ("البنوك", m["banks"], "أرصدة الحسابات البنكية: الرصيد الافتتاحي + المقبوضات − المدفوعات"),
+        ("إجمالي النقدية", m["cash_total"], "الصناديق + البنوك (الرصيد البنكي السالب يُخصم)"),
         ("الذمم المدينة", m["recv"], "مجموع الأرصدة المدينة للعملاء (كشف حساب كل طرف حتى اليوم)"),
         ("الذمم الدائنة", m["payb"], "مجموع الأرصدة الدائنة للموردين (كشف حساب كل طرف حتى اليوم)"),
-        ("صافي المركز", m["net_position"], "النقدية والبنوك + الذمم المدينة − الذمم الدائنة"),
+        ("صافي المركز", m["net_position"], "الصناديق + البنوك + الذمم المدينة − الذمم الدائنة (لا يشمل المخزون ولا الأصول الثابتة)"),
     ]
     notes = ["كل الأرقام تراكمية من بداية العمل حتى اليوم وقبل الضريبة، ومن نفس دالة قائمة الدخل (income_figures) "
              "فتتطابق اللوحة مع قائمة الدخل لنفس الفترة."] + m["warnings"]
