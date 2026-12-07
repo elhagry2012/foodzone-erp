@@ -1000,5 +1000,22 @@
 "صافي المركز (صناديق + بنوك + ذمم مدينة − ذمم دائنة)": "Net position (cash boxes + banks + receivables − payables)",
 "المصروفات البيعية (43) والإدارية (5) تُرحَّل من دفتر الأستاذ بتاريخ كل حركة الحقيقي، وإعادة الرفع لا تكررها": "Selling (43) and administrative (5) expenses are posted from the ledger on each transaction's real date; uploading again does not duplicate them",
 "دفتر أستاذ HansaWorld": "HansaWorld ledger",
-"مصروفات دفتر الأستاذ (بتاريخ الحركة)": "Ledger expenses (on their real dates)"
+"مصروفات دفتر الأستاذ (بتاريخ الحركة)": "Ledger expenses (on their real dates)",
+"لا توجد أخطاء مسجلة": "No errors recorded",
+"بحث (الخطأ أو الصفحة أو المستخدم أو الرقم المرجعي)": "Search (error, page, user or reference)",
+"تنزيل الأخطاء المعروضة": "Download the errors shown",
+"مسح السجل": "Clear the log",
+"تأكيد المسح": "Confirm clear",
+"يُمسح سجل الأخطاء كله، ولا تتأثر أي بيانات محاسبية": "The whole error log is cleared; accounting data is not affected",
+"يُعرض أحدث 50 خطأ؛ الباقي في ملف التنزيل": "The latest 50 errors are shown; the rest are in the download",
+"7 أيام": "7 days",
+"تعذّر عرض جزء من هذه الصفحة. التفاصيل في صفحة App Error. الرقم المرجعي": "Part of this page could not be shown. Details are on the App Error page. Reference",
+"تم تحديث البرنامج أثناء تشغيله. أغلق نافذة البرنامج السوداء ثم شغّل Elhagry System.bat من جديد، ولا تحفظ أو تستورد بيانات قبل ذلك": "The program was updated while running. Close its black window, then start Elhagry System.bat again, and do not save or import data before that",
+"قبل التصحيح (SAR)": "Before correction (SAR)",
+"بعد التصحيح (SAR)": "After correction (SAR)",
+"الفرق عن المرجع": "Difference from reference",
+"تكلفة المبيعات 41110": "Cost of sales 41110",
+"مردود مشتريات 41201": "Purchase returns 41201",
+"إجمالي تكلفة المبيعات": "Total cost of sales",
+"اليوم": "Today"
 }

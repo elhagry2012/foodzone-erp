@@ -17,6 +17,7 @@ import io
 import os
 import re
 import sqlite3
+import logging
 import tempfile
 import time
 from datetime import date, datetime, timedelta
@@ -24,6 +25,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 import streamlit as st
 from PIL import Image
+from streamlit.logger import get_logger
 
 
 def _secrets_to_env():
@@ -54,6 +56,32 @@ def LANG():
 def L(text):
     """ترجمة نص للغة الواجهة (للنصوص المركبة يدوياً في HTML)."""
     return I.tr(text, LANG())
+
+
+class _AppErrorHandler(logging.Handler):
+    """أعطال خارج main() (أزرار on_click، النوافذ، الأجزاء المستقلة) يلتقطها Streamlit ويخفي تفاصيلها: تُنسخ لسجل الأخطاء."""
+
+    def emit(self, record):
+        if record.exc_info and record.exc_info[1] is not None:
+            F.log_error(record.exc_info[1], "streamlit")
+
+
+_st_log = get_logger("streamlit.error_util")
+for _h in [h for h in _st_log.handlers if type(h).__name__ == "_AppErrorHandler"]:
+    _st_log.removeHandler(_h)
+_st_log.addHandler(_AppErrorHandler(logging.ERROR))
+
+
+def core_outdated():
+    """ملفات المحرك تغيّرت بعد تشغيل البرنامج: الواجهة الجديدة تعمل مع محرك قديم في الذاكرة حتى يُعاد التشغيل."""
+    loaded = getattr(F, "LOADED_AT", None)
+    if loaded is None:
+        return True
+    folder = os.path.dirname(F.__file__)
+    try:
+        return any(e.stat().st_mtime > loaded for e in os.scandir(folder) if e.name.endswith(".py"))
+    except OSError:
+        return False
 
 
 I.install(st, LANG)
@@ -1218,13 +1246,29 @@ def dashboard_equations(m):
     """معادلات اللوحة بأرقامها (ر.س) بلغة الواجهة: كل بطاقة تُحسب من البطاقات الأخرى."""
     en = LANG() == "en"
     n = {k: f"{v:,.2f}" for k, v in m.items() if isinstance(v, (int, float))}
+    hw = m.get("hw_cogs") or {}
+    cogs = []   # تفصيل التكلفة: صافي المشتريات ± المخزون ± فروق الدفتر (بعد تصحيح المردودات)
+    if abs(hw.get("cogs", 0.0)) > 0.005:
+        adj = hw["ref_adj"] - hw["returns_fix"]
+        cogs = [("purchases", "المشتريات", hw["purchases"], ""), ("purchase returns and supplier credit notes",
+                "مردودات المشتريات وإشعارات الموردين", hw["credits"], " − ")]
+        cogs += [("opening stock", "مخزون أول المدة", hw["opening"], " + ")] if hw["opening"] > 0.005 else []
+        cogs += [("closing stock", "المخزون الختامي", hw["closing"], " − "),
+                 ("HansaWorld ledger differences", "فروق دفتر HansaWorld", abs(adj), " + " if adj >= 0 else " − ")]
+        if abs(m["cogs_lines"]) > 0.005:
+            cogs.append(("new invoices at average cost", "فواتير جديدة بالمتوسط المرجح", m["cogs_lines"], " + "))
+    cogs = "".join(f"{sign}{e if en else a} {v:,.2f}" for e, a, v, sign in cogs)
+    fix = abs(m.get("returns_fix", 0.0)) > 0.005
     if en:
         lines = [f"Gross profit = net sales {n['sales']} − cost of sales {n['cogs']} = {n['gross']}",
                  f"Operating expenses = selling (43) {n['opex_selling']} + administrative (5) {n['opex_admin']} = {n['expenses']}",
                  f"Net profit = gross profit {n['gross']} + other income {n['other_income']} − operating expenses "
                  f"{n['expenses']} − other expenses {n['opex_other']} − depreciation {n['depreciation']} = {n['profit']}"]
-        if abs(m["cogs_41201"]) > 0.005:
-            lines[0] += f" (cost of sales includes account 41201: {n['cogs_41201']})"
+        if cogs:
+            lines.insert(0, f"Cost of sales = {cogs} = {n['cogs']}")
+        if fix:
+            lines.insert(1, f"Purchase returns: supplier credit notes of {n['returns_fix']} that HansaWorld posted to 22380 "
+                            f"instead of 41201 reduce the cost; 41201 after correction = {n['cogs_41201']}")
         cash = f"Total cash = cash boxes {n['cash_box']} + banks {n['banks']} = {n['cash_total']}"
         pos = (f"Net position = total cash {n['cash_total']} + receivables {n['recv']} − payables {n['payb']} = "
                f"{n['net_position']} (excludes stock and fixed assets)")
@@ -1233,8 +1277,11 @@ def dashboard_equations(m):
                  f"المصروفات التشغيلية = بيعية (43) {n['opex_selling']} + إدارية (5) {n['opex_admin']} = {n['expenses']}",
                  f"صافي الربح = مجمل الربح {n['gross']} + إيرادات أخرى {n['other_income']} − المصروفات التشغيلية "
                  f"{n['expenses']} − مصروفات أخرى {n['opex_other']} − الإهلاك {n['depreciation']} = {n['profit']}"]
-        if abs(m["cogs_41201"]) > 0.005:
-            lines[0] += f" (التكلفة تشمل حساب 41201 بمبلغ {n['cogs_41201']})"
+        if cogs:
+            lines.insert(0, f"تكلفة المبيعات = {cogs} = {n['cogs']}")
+        if fix:
+            lines.insert(1, f"مردود المشتريات: إشعارات موردين بمبلغ {n['returns_fix']} سجّلها HansaWorld على 22380 بدل 41201 "
+                            f"خُصمت من التكلفة؛ رصيد 41201 بعد التصحيح = {n['cogs_41201']}")
         cash = f"إجمالي النقدية = الصناديق {n['cash_box']} + البنوك {n['banks']} = {n['cash_total']}"
         pos = (f"صافي المركز = إجمالي النقدية {n['cash_total']} + الذمم المدينة {n['recv']} − الذمم الدائنة {n['payb']} = "
                f"{n['net_position']} (لا يشمل المخزون والأصول الثابتة)")
@@ -1252,9 +1299,10 @@ def dashboard_pl_bridge():
         return
     st.caption(f"{br['source']} • {br['period'][0]} → {br['period'][1]} • SAR")
     esc = __import__("html").escape
-    head = "".join(f'<th style="text-align:start">{esc(L(h))}</th>' for h in ("البند", "مرجع P&L (SAR)", "النظام (SAR)", "الفرق", "السبب"))
-    body = "".join(f"<tr><td>{esc(L(r[0]))}</td>" + "".join(f'<td class="v">{v:,.2f}</td>' for v in r[1:4]) +
-                   f"<td>{esc(L(r[4]))}</td></tr>" for r in br["rows"])
+    head = "".join(f'<th style="text-align:start">{esc(L(h))}</th>' for h in ("البند", "مرجع P&L (SAR)", "قبل التصحيح (SAR)",
+                                                                              "بعد التصحيح (SAR)", "الفرق عن المرجع", "السبب"))
+    body = "".join(f"<tr><td>{esc(L(r[0]))}</td>" + "".join(f'<td class="v">{v:,.2f}</td>' for v in r[1:5]) +
+                   f"<td>{esc(L(r[5]))}</td></tr>" for r in br["rows"])
     st.markdown(f'<div class="fz-fs-wrap"><table class="fz-fs"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>',
                 unsafe_allow_html=True)
 
@@ -1276,10 +1324,11 @@ def page_dashboard():
         return
     fin = can_fin("customer") and can_fin("supplier")
     rows = [
-        [("صافي المبيعات (قبل الضريبة)", m["sales"]), ("مجمل الربح", m["gross"]), ("صافي الربح", m["profit"]),
-         ("المصروفات التشغيلية (بيعية + إدارية)", m["expenses"])],
-        [("مصروفات أخرى (41125…)", m["opex_other"]), ("مصروف الإهلاك", m["depreciation"]),
-         ("صافي المشتريات", m["purchases"]), ("قيمة المخزون", m["stock"])],
+        [("صافي المبيعات (قبل الضريبة)", m["sales"]), ("تكلفة المبيعات", m["cogs"]), ("مجمل الربح", m["gross"]),
+         ("إيرادات أخرى", m["other_income"])],
+        [("المصروفات التشغيلية (بيعية + إدارية)", m["expenses"]), ("مصروفات أخرى (41125…)", m["opex_other"]),
+         ("مصروف الإهلاك", m["depreciation"]), ("صافي الربح", m["profit"])],
+        [("صافي المشتريات", m["purchases"]), ("قيمة المخزون", m["stock"])],
         [("الصناديق", m["cash_box"]), ("البنوك", m["banks"]), ("إجمالي النقدية (الصناديق + البنوك)", m["cash_total"])],
     ]
     if fin:
@@ -3872,6 +3921,43 @@ def page_audit():
     render_report(rep, f"audit_{d1}_{d2}", height=520)
 
 
+def _clear_errors():
+    ok, n = run_safe(F.clear_error_log)
+    if ok:
+        flash(f"تم مسح سجل الأخطاء ({n}).")
+
+
+def page_app_errors():
+    """أعطال البرنامج من logs/app_errors.log داخل مجلد الشركة: عرض وتصفية ونسخ وتنزيل ومسح (المسح للمدير)."""
+    header("🐞 App Error")
+    ok, rows = run_safe(F.read_error_log)
+    if not ok:
+        return
+    if not rows:
+        st.success("لا توجد أخطاء مسجلة.")
+        return
+    c1, c2 = st.columns([1, 2])
+    days = c1.segmented_control("الفترة", ["اليوم", "7 أيام", "الكل"], default="الكل", required=True, key="err_days")
+    q = c2.text_input("بحث (الخطأ أو الصفحة أو المستخدم أو الرقم المرجعي)", key="err_q").strip().lower()
+    since = {"اليوم": date.today(), "7 أيام": date.today() - timedelta(days=7)}.get(days)
+    hits = [r for r in rows if (not since or r["time"][:10] >= since.isoformat())
+            and (not q or q in " ".join(r.values()).lower())]
+    st.caption(f"{len(hits):,} / {len(rows):,}")
+    text = "\n\n".join(f"[{r['time']}] REF {r['ref']} {r['where']} user={r['user']}\n{r['trace']}" for r in hits)
+    with st.container(horizontal=True):
+        st.download_button("⬇️ تنزيل الأخطاء المعروضة", text, "app_errors.txt", "text/plain", key="err_dl", disabled=not hits)
+        if U()["is_admin"]:
+            with st.popover("🗑️ مسح السجل"):
+                st.caption("يُمسح سجل الأخطاء كله، ولا تتأثر أي بيانات محاسبية.")
+                st.button("تأكيد المسح", key="err_clear", type="primary", on_click=_clear_errors)
+    for r in hits[:50]:
+        with st.expander(f"{r['time']} | {r['where'] or '-'} | {r['error'][:140]}".replace("[", "(").replace("]", ")")):
+            st.caption(f"REF {r['ref']} | {r['user']}")
+            st.code(r["trace"], language="text")   # زر النسخ أعلى المربع
+    if len(hits) > 50:
+        st.caption("يُعرض أحدث 50 خطأ؛ الباقي في ملف التنزيل.")
+
+
 # ============================================================
 # 💰 الخزينة والبنوك والسداد (مع «سداد هذه الفاتورة» الجاهز)
 # ============================================================
@@ -5232,13 +5318,15 @@ PAGES = [
     ("company", "⚙️ الإعدادات", page_settings),
     ("users", "👤 المستخدمون والصلاحيات", page_users),
     ("audit", "🛡️ سجل التدقيق والرقابة", page_audit),
+    ("app_errors", "🐞 App Error", page_app_errors),
 ]
-PAGE_PERM = {"ifrs": "ledger"}   # صفحات تستخدم صلاحية صفحة أخرى (القوائم المالية = صلاحية الدفتر العام)
+# صفحات تستخدم صلاحية صفحة أخرى (القوائم المالية = صلاحية الدفتر العام، وسجل الأخطاء = صلاحية سجل التدقيق)
+PAGE_PERM = {"ifrs": "ledger", "app_errors": "audit"}
 NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخزون", ["import", "customers", "suppliers", "reps", "inventory"]),
               ("العمليات", ["sales", "purchase", "cash"]),
               ("الحسابات", ["statement", "discounts", "income", "reports", "journal", "ledger", "ifrs", "coa"]),
               ("التخطيط", ["planning"]),
-              ("الإدارة", ["company", "users", "audit"])]
+              ("الإدارة", ["company", "users", "audit", "app_errors"])]
 
 
 def current_ui():
@@ -5380,10 +5468,17 @@ def main():
             st.session_state.clear()
             st.rerun()
         st.caption(f"© {F.BRAND_FULL} • {UI_VERSION}")
+    if core_outdated():
+        st.warning("تم تحديث البرنامج أثناء تشغيله. أغلق نافذة البرنامج السوداء ثم شغّل Elhagry System.bat من جديد، "
+                   "ولا تحفظ أو تستورد بيانات قبل ذلك.")
     if current:
         allowed[current][1]()
     if _chain().get("open"):      # المعاينة السريعة تبقى مفتوحة عبر التحديثات حتى يغلقها المستخدم
         quick_view_dialog()
 
 
-main()
+try:
+    main()
+except Exception as _e:   # عطل أثناء رسم صفحة: التتبع الكامل في logs/app_errors.log وصفحة App Error، ورسالة مفهومة هنا
+    st.error(f"{L('تعذّر عرض جزء من هذه الصفحة. التفاصيل في صفحة App Error. الرقم المرجعي')}: "
+             f"{F.log_error(_e, 'page:' + str(st.session_state.get('nav')))}")

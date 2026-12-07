@@ -113,6 +113,18 @@ CREATE TABLE IF NOT EXISTS hw_stock_snapshots (
     value REAL NOT NULL DEFAULT 0,
     imported_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+-- تكلفة المبيعات اليومية من دفتر الأستاذ مع كل ميزان (kind=cogs)، وإشعارات مردود المشتريات المسجلة على 22380 بدل 41201
+-- (kind=fix، موجب = تخفيض التكلفة)، وعلامة أن الدفتر فُحص (kind=mark)
+CREATE TABLE IF NOT EXISTS hw_ledger_cogs (
+    as_of TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    day TEXT NOT NULL,
+    account_code TEXT NOT NULL,
+    trans TEXT NOT NULL DEFAULT '',
+    amount REAL NOT NULL DEFAULT 0,
+    note TEXT,
+    PRIMARY KEY (as_of, kind, day, account_code, trans)
+);
 -- قوائم دخل HansaWorld لفترات جزئية (مثل 2026-01-01 → 2026-11-19): تقسم فترة الميزان إلى فترات مرجعية.
 -- amount مدين موجب (الإيرادات سالبة) كما في تقرير Profit & Loss.
 CREATE TABLE IF NOT EXISTS hw_pl_reference (
@@ -1737,6 +1749,8 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                     (val,) = conn.execute("SELECT COALESCE(SUM(opening_qty * opening_cost), 0) FROM inventory").fetchone()
                     conn.execute("INSERT OR REPLACE INTO hw_stock_snapshots (as_of, value) VALUES (?,?)",
                                  (cut, round(val or 0.0, 2)))
+            if tb and led:
+                save_ledger_cogs(conn, led, as_of, problems)
             if cust or supp or cost or tb:
                 sync_hw_closing_stock_entry(conn)
             incremental_notes(conn, prev_cut, prev_map, cust, supp, hist, cost, stats, problems, backup)
@@ -1968,6 +1982,81 @@ def ledger_service_invoices(ledger):
     return out
 
 
+HW_ACCRUED_PURCHASES = "22380"            # مشتريات مستحقة (بضاعة مستلمة غير مفوترة)
+
+
+def returns_misposted(led, until):
+    """إشعارات موردين (P/INV) سُجلت دائنةً على 22380 رغم أن مردود بضاعتها (RETPU) مدين على 41201 بلا إشعار يقفله.
+    يُشترط مردود بنفس المبلغ لم يقفله إشعار آخر، فلا يُمس إشعار فرق سعر بلا مردود.
+    يرجع (fixes [(الحركة، التاريخ، المبلغ، البيان)]، corrections: قيود صحّحت الخطأ في HansaWorld من 22380 إلى 41201،
+    review: إشعارات على 22380 بلا مردود مطابق)."""
+    net, day = defaultdict(lambda: defaultdict(float)), {}
+    for x in led["lines"]:
+        if x["date"] and x["date"] <= until:
+            t = ledger_trans_key(x["trans"])
+            group = "412" if x["acc"].startswith("412") else ("221" if x["acc"].startswith("221") else x["acc"])
+            net[t][group] += x["debit"] - x["credit"]
+            day[t] = min(day.get(t, x["date"]), x["date"])
+    returns = [[round(a["412"], 2), day[t], t] for t, a in net.items() if t.startswith("RETPU.") and a.get("412", 0) > 0.005]
+
+    def take(amount, d):
+        same = [r for r in returns if abs(r[0] - amount) <= 0.011]
+        if not same:
+            return None
+        best = min(same, key=lambda r: abs((date.fromisoformat(r[1]) - date.fromisoformat(d)).days))
+        returns.remove(best)
+        return best[2]
+
+    notes = sorted((day[t], t) for t in net if t.startswith("P/INV."))
+    for d, t in notes:
+        if net[t].get("412", 0) < -0.005:
+            take(round(-net[t]["412"], 2), d)
+    fixes, review = [], []
+    for d, t in notes:
+        amount = round(-net[t].get(HW_ACCRUED_PURCHASES, 0), 2)
+        if amount > 0.005 and net[t].get("221", 0) > 0.005:
+            ret = take(amount, d)
+            if ret:
+                fixes.append((t, d, amount, f"إشعار {t} لمردود {ret}"))
+            else:
+                review.append((t, amount))
+    corrections = [(t, day[t], round(min(-a["412"], a[HW_ACCRUED_PURCHASES]), 2), f"قيد تصحيح في HansaWorld {t}")
+                   for t, a in net.items() if not t.startswith(("P/INV.", "RETPU.", "GREC."))
+                   and a.get("412", 0) < -0.005 and a.get(HW_ACCRUED_PURCHASES, 0) > 0.005]
+    return fixes, sorted(corrections, key=lambda r: r[1]), review
+
+
+def save_ledger_cogs(conn, led, as_of, problems):
+    """يحفظ مع الميزان: تكلفة المبيعات اليومية من الدفتر، وحالة إشعارات المردود المسجلة على 22380 (engine.hw_returns_fix).
+    إعادة رفع نفس التاريخ تستبدل حالته فقط. دفتر جزئي: ما قبل أول تاريخ فيه يبقى من الحالة السابقة."""
+    first = min((x["date"] for x in led["lines"] if x["date"]), default=as_of)
+    old = conn.execute("SELECT trans, day, amount, note FROM hw_ledger_cogs WHERE kind='fix' AND day<? AND as_of="
+                       "(SELECT MAX(as_of) FROM hw_ledger_cogs WHERE as_of<?)", (first, as_of)).fetchall()
+    daily = defaultdict(float)
+    for x in led["lines"]:
+        if x["date"] and x["date"] <= as_of and x["acc"].startswith(E.HW_COGS_PREFIXES):
+            daily[(x["date"], x["acc"])] += x["debit"] - x["credit"]
+    fixes, corrections, review = returns_misposted(led, as_of)
+    rows = {r[0]: r for r in (*old, *fixes)}
+    left = round(sum(r[2] for r in rows.values()), 2)
+    for t, d, amount, note in corrections:      # صُحّح في HansaWorld: لا يُصحَّح مرتين
+        amount = min(amount, left)
+        if amount > 0.005:
+            rows[t] = (t, d, -amount, note)
+            left = round(left - amount, 2)
+    conn.execute("DELETE FROM hw_ledger_cogs WHERE as_of=?", (as_of,))
+    sql = "INSERT INTO hw_ledger_cogs (as_of, kind, day, account_code, trans, amount, note) VALUES (?,?,?,?,?,?,?)"
+    conn.execute(sql, (as_of, "mark", as_of, "", "", 0.0, None))
+    conn.executemany(sql, [(as_of, "cogs", d, acc, "", round(v, 2), None) for (d, acc), v in daily.items() if abs(v) > 0.005])
+    conn.executemany(sql, [(as_of, "fix", d, "41201", t, amount, note) for t, d, amount, note in rows.values()])
+    if left > 0.005:
+        problems.append(f"مردود مشتريات: {len(fixes) + len(old)} إشعار مورد سجّله HansaWorld على {HW_ACCRUED_PURCHASES} بدل 41201؛ "
+                        f"خُفّضت تكلفة المبيعات بمبلغ {fmt(left)} ر.س. يُلغى هذا التصحيح تلقائياً بعد تصحيحه في HansaWorld.")
+    if review:
+        problems.append(f"⚠ إشعارات موردين على {HW_ACCRUED_PURCHASES} بلا مردود بضاعة مطابق (لم تُصحَّح، للمراجعة): " +
+                        "، ".join(f"{t} {fmt(a)}" for t, a in review[:10]))
+
+
 def bridge_excluded(code, clearing):
     """سبب استبعاد الحساب من قيد التسويات (أرصدته من المستندات أو قيود تسوية أخرى) أو None."""
     c = str(code)
@@ -2004,6 +2093,11 @@ def write_tb_bridge(conn, tb, as_of, clearing):
     sys_bal = {acc: round(v or 0.0, 2) for acc, v in conn.execute(
         f"SELECT acc, SUM(dr - cr) FROM ({_ledger._GL_UNION}) WHERE d <= ? OR src IN ('item_opening', 'partner_opening') "
         f"GROUP BY acc", (as_of,))}
+    # تصحيح إشعارات المردود على 22380 فرق مقصود عن ميزان HansaWorld: لا يعكسه قيد التسويات
+    for acc, v in conn.execute("SELECT l.account_code, SUM(l.debit - l.credit) FROM journal_lines l JOIN journal_entries e "
+                               "ON e.entry_id=l.entry_id WHERE e.source_type=? AND l.account_code=? AND e.entry_date<=? "
+                               "GROUP BY 1", (HW_CLOSING_SOURCE, HW_ACCRUED_PURCHASES, as_of)).fetchall():
+        sys_bal[acc] = round(sys_bal.get(acc, 0.0) - (v or 0.0), 2)
     chart = {c: (n, g) for c, n, g in conn.execute(
         "SELECT account_code, account_name, COALESCE(is_group,0) FROM chart_of_accounts")}
     cname = chart.get(clearing, (HW_CASH_ACCOUNT, 0))[0]
@@ -2069,7 +2163,7 @@ BREAKDOWN_GROUPS = [   # (الشرط، التصنيف للمراجعة)
     (lambda c: c.startswith("113"), "المخزون: ملف التكلفة مقابل دفتر HansaWorld (فرق معروف في HansaWorld)"),
     (lambda c: c.startswith("31"), "المبيعات والخصم المسموح به: النظام يُظهر الإشعارات الدائنة خصماً وHansaWorld يخصمها "
                                    "من المبيعات"),
-    (lambda c: c.startswith("41"), "تكلفة المبيعات ومردودات المشتريات والخصم المكتسب (تصنيف مختلف بنفس الصافي)"),
+    (lambda c: c.startswith("41") or c == HW_ACCRUED_PURCHASES, "تكلفة المبيعات ومردودات المشتريات والخصم المكتسب (تصنيف مختلف بنفس الصافي)"),
 ]
 
 
@@ -2901,7 +2995,9 @@ def sync_hw_closing_stock_entry(conn):
     قيود النظام هنا (تُعاد بنائها مع كل استيراد) تجعل ربح الدفتر العام = قائمة الدخل ولوحة المؤشرات:
       1) طرح المخزون الختامي من تكلفة المبيعات في تاريخ الترحيل: من ح/ الوسيط الافتتاحي إلى ح/ تكلفة المبيعات.
       2) لكل فترة مرجعية من HansaWorld (الميزان/قوائم الدخل): تسوية التكلفة لتساوي دفتر HansaWorld (41110 + 41201)
-         في آخر يوم من الفترة (engine.hw_cogs_ref_adjustments) — نفس الأرقام التي تحسبها قائمة الدخل.
+         في آخر يوم من كل شهر (أو الفترة) — نصيب 41201 على حسابه والباقي على 41110.
+      3) إشعارات مردود المشتريات المسجلة في HansaWorld على 22380: من ح/ 22380 إلى ح/ 41201 بتاريخ كل إشعار.
+      نفس الأرقام التي تحسبها قائمة الدخل (engine.hw_cogs).
     يرجع رقم قيد المخزون الختامي (أو None)."""
     from . import ledger
     cutover = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')").fetchone()[0]
@@ -2911,20 +3007,25 @@ def sync_hw_closing_stock_entry(conn):
     if not cutover:
         return None
     A = ledger.gl_accounts(conn)
-    cogs, opening = A["gl_acc_cogs"], A["gl_acc_opening"]
-    names = {c: n for c, n in conn.execute("SELECT account_code, account_name FROM chart_of_accounts WHERE account_code IN (?,?)",
-                                           (cogs, opening))}
-    if len(names) < 2:
+    cogs, opening, ret = A["gl_acc_cogs"], A["gl_acc_opening"], A["gl_acc_pret_diff"]
+    names = {c: n for c, n in conn.execute("SELECT account_code, account_name FROM chart_of_accounts WHERE account_code IN "
+                                           "(?,?,?,?) AND COALESCE(is_group,0)=0",
+                                           (cogs, opening, ret, HW_ACCRUED_PURCHASES))}
+    if cogs not in names or opening not in names:
         return None
+    ret = ret if ret in names else cogs
+    accrued = HW_ACCRUED_PURCHASES if HW_ACCRUED_PURCHASES in names else opening
 
-    def post(day, desc, amount, memo_open, memo_cogs):
-        """amount موجب = تخفيض تكلفة المبيعات (من ح/ الوسيط إلى ح/ التكلفة)، وسالب = زيادتها."""
+    def post(day, desc, amount, memo_open, memo_cogs, counter=opening, returns=0.0):
+        """amount موجب = تخفيض تكلفة المبيعات (من ح/ المقابل إلى ح/ التكلفة)، وسالب = زيادتها. returns: نصيب 41201 منه."""
         eid = conn.execute("INSERT INTO journal_entries (entry_date, description, source_type, source_id) VALUES (?,?,?,0)",
                            (day, desc, HW_CLOSING_SOURCE)).lastrowid
         conn.execute("INSERT INTO journal_lines (entry_id, account_code, account_name, debit, credit, memo) VALUES (?,?,?,?,?,?)",
-                     (eid, opening, names[opening], max(amount, 0.0), max(-amount, 0.0), memo_open))
-        conn.execute("INSERT INTO journal_lines (entry_id, account_code, account_name, debit, credit, memo) VALUES (?,?,?,?,?,?)",
-                     (eid, cogs, names[cogs], max(-amount, 0.0), max(amount, 0.0), memo_cogs))
+                     (eid, counter, names[counter], max(amount, 0.0), max(-amount, 0.0), memo_open))
+        for acc, v in ((cogs, round(amount - returns, 2)), (ret, round(returns, 2))):
+            if abs(v) > 0.005:
+                conn.execute("INSERT INTO journal_lines (entry_id, account_code, account_name, debit, credit, memo) "
+                             "VALUES (?,?,?,?,?,?)", (eid, acc, names[acc], max(-v, 0.0), max(v, 0.0), memo_cogs))
         return eid
 
     eid = None
@@ -2936,14 +3037,19 @@ def sync_hw_closing_stock_entry(conn):
         else:
             post(day, f"قيد نظام — مخزون أول المدة لفترة HansaWorld التالية في {day} (= المخزون الختامي للفترة السابقة)",
                  -value, "عكس المخزون الختامي للفترة السابقة", "مخزون أول المدة يُضاف لتكلفة مبيعات الفترة (جرد دوري)")
-    for a in E.hw_cogs_ref_adjustments(conn):
-        if abs(a["adj"]) <= 0.005:
+    adjs = E.hw_cogs_ref_adjustments(conn)
+    for a in adjs:
+        if abs(a["adj"]) <= 0.005 and abs(a["ref_returns"]) <= 0.005:
             continue
         sg = a["seg"]
-        post(a["date"], f"قيد نظام — تسوية تكلفة مبيعات HansaWorld للفترة {sg['d_from']} → {sg['d_to']} لتساوي دفترها "
+        post(a["date"], f"قيد نظام — تسوية تكلفة مبيعات HansaWorld للفترة {sg['d_from']} → {sg['d_to']} حتى {a['date']} لتساوي دفترها "
                         f"(41110 + 41201): {fmt(a['ref'])} − جرد دوري {fmt(a['periodic'])}", -a["adj"],
              "مقابل تسوية تكلفة المبيعات لدفتر HansaWorld",
-             f"تسوية تكلفة المبيعات لدفتر HansaWorld ({sg['d_from']} → {sg['d_to']})")
+             f"تسوية تكلفة المبيعات لدفتر HansaWorld ({sg['d_from']} → {sg['d_to']})", returns=-a["ref_returns"])
+    for x in E.hw_returns_fix(conn, adjs):
+        post(x["date"], f"قيد نظام — تصحيح مردود مشتريات: {x['note']} (مسجل في HansaWorld على {HW_ACCRUED_PURCHASES} بدل 41201)",
+             x["amount"], "إلغاء التزام غير حقيقي في المشتريات المستحقة", "إقفال مردود المشتريات بإشعار المورد",
+             counter=accrued, returns=x["amount"])
     return eid
 
 
@@ -3149,6 +3255,9 @@ def _resync_after_reference(conn, problems):
         problems.append(f"أُعيد بناء قيود «{TB_EXP_LABEL}» لكل فترة مرجعية.")
 
 
+_ADJ_SUMS = ("purchases", "credits", "opening", "closing", "periodic", "ref", "adj")
+
+
 def hw_pl_compare_rows():
     """[(الفترة، البند، HansaWorld، النظام، الفرق، الحالة)] لكل فترة مرجعية + الإجمالي التراكمي، وملاحظات."""
     with db() as conn:
@@ -3181,8 +3290,12 @@ def hw_pl_compare_rows():
         sales_diff = round(f["net_sales"] - t["sales"], 2)
         for name, hwv, sysv in items:
             diff = round(sysv - hwv, 2)
+            fix = round(f["hw"]["returns_fix"], 2)
             if abs(diff) <= 0.01:
                 st = "✅ مطابق"
+            elif abs(fix) > 0.005 and (name.startswith("تكلفة") and abs(diff + fix) <= 0.01 or
+                                       name in ("مجمل الربح", "صافي الربح") and abs(diff - sales_diff - fix) <= 0.01):
+                st = "ℹ️ تصحيح مردودات مسجلة على 22380"
             elif name.startswith("المبيعات") and abs(diff) <= max(1.0, abs(hwv) * 0.0001):
                 st = "ℹ️ فرق دفتر HansaWorld عن ملف العملاء"
             elif name in ("مجمل الربح", "صافي الربح") and abs(diff - sales_diff) <= 0.01:
@@ -3194,11 +3307,17 @@ def hw_pl_compare_rows():
             rows.append((label, name, round(hwv, 2), round(sysv, 2), diff, st))
     if not segs:
         notes.append("لا توجد مراجع: استورد «ميزان المراجعة التحليلي» من HansaWorld (وقوائم الدخل لفترات إن وجدت).")
-    for a in adjs:
+    by_seg = {}
+    for a in adjs:   # تسويات الأشهر مجمّعة لكل فترة مرجعية
+        t = by_seg.setdefault(a["seg_no"], dict(a, **{k: 0.0 for k in _ADJ_SUMS}))
+        for k in _ADJ_SUMS:
+            t[k] = round(t[k] + a[k], 2)
+        t["date"] = a["date"]
+    for a in by_seg.values():
         sg = a["seg"]
         notes.append(f"تكلفة {sg['d_from']} → {sg['d_to']}: جرد دوري = مشتريات {fmt(a['purchases'])} − إشعارات موردين "
                      f"{fmt(a['credits'])} − مخزون ختامي {fmt(a['closing'])} = {fmt(a['periodic'])}؛ دفتر HansaWorld "
-                     f"{fmt(a['ref'])} ← تسوية {fmt(a['adj'])} بتاريخ {a['date']}.")
+                     f"{fmt(a['ref'])} ← تسوية {fmt(a['adj'])} حتى {a['date']}.")
     if adjs:
         notes.append("سبب التسوية: فواتير HansaWorld بلا بنود أصناف فتُحسب تكلفتها بالجرد الدوري، وهو لا يعرف مخزون بداية "
                      "الفترات الوسيطة ولا البضاعة المستلمة غير المفوترة (22380) ولا فروق مردودات المشتريات (41201)؛ "

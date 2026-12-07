@@ -130,6 +130,47 @@ BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
 LOG_DIR = os.path.join(DATA_DIR, 'logs')   # داخل مجلد الشركة (clients/ في .gitignore): لا يُرفع لـ GitHub
 
 
+LOADED_AT = datetime.now().timestamp()   # وقت تحميل المحرك: تقارنه الواجهة بتاريخ ملفاته لاكتشاف تحديث بلا إعادة تشغيل
+ERROR_LOG_MAX = 2_000_000                # أكبر حجم لسجل الأخطاء؛ بعده يبقى النصف الأحدث
+_ERROR_HEAD = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] REF (\w+) ?(.*?) ?user=(.*)$", re.M)
+
+
+def error_log_path():
+    return os.path.join(LOG_DIR, "app_errors.log")
+
+
+def read_error_log():
+    """أخطاء البرنامج المسجلة، الأحدث أولاً: [dict(time, ref, where, user, error, trace)]."""
+    try:
+        with open(error_log_path(), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return []
+    heads = list(_ERROR_HEAD.finditer(text))
+    out = []
+    for h, nxt in zip(heads, heads[1:] + [None]):
+        trace = text[h.end():nxt.start() if nxt else len(text)].strip()
+        # سطر الخطأ = آخر سطر غير مزاح في التتبع (رسالة الخطأ قد تمتد لأكثر من سطر)
+        flat = [x for x in trace.splitlines() if x and not x[0].isspace()]
+        out.append(dict(time=h[1], ref=h[2], where=h[3], user=h[4].strip(), error=flat[-1] if flat else "", trace=trace))
+    return out[::-1]
+
+
+def clear_error_log():
+    """يفرّغ سجل أخطاء البرنامج (للمدير فقط) ويسجل العملية في سجل التدقيق. يرجع عدد الأخطاء الممسوحة."""
+    from . import audit as _audit
+    u = _CURRENT_PERMS.get()
+    if u is not None and not u.get("is_admin"):
+        raise UserError("مسح سجل الأخطاء متاح لمدير النظام فقط.")
+    n = len(read_error_log())
+    with db() as conn:
+        _audit.audit_event(conn, _audit.ACT_EVENT, "مسح سجل أخطاء البرنامج", "app_errors.log", new={"errors": n})
+    os.makedirs(LOG_DIR, exist_ok=True)
+    with open(error_log_path(), "w", encoding="utf-8"):
+        pass
+    return n
+
+
 def log_error(exc, where=""):
     """يسجل تفاصيل عطل غير متوقع (النوع والرسالة والتتبع) في ملف محلي ويرجع رقماً مرجعياً قصيراً يُعرض للمستخدم
     بدل التفاصيل (التي قد تكشف أسماء جداول أو مسارات أو بيانات). لا يرمي أي خطأ أبداً."""
@@ -138,7 +179,13 @@ def log_error(exc, where=""):
     ref = uuid.uuid4().hex[:8].upper()
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        with open(os.path.join(LOG_DIR, "app_errors.log"), "a", encoding="utf-8") as f:
+        path = error_log_path()
+        if os.path.exists(path) and os.path.getsize(path) > ERROR_LOG_MAX:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                keep = f.read()[-ERROR_LOG_MAX // 4:]
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(keep)
+        with open(path, "a", encoding="utf-8") as f:
             f.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] REF {ref} {where} user={current_user_name()}\n")
             f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
     except Exception:  # noqa: BLE001
@@ -2100,7 +2147,8 @@ RESET_TABLES = ("advance_allocations",
                 "post_discounts", "journal_lines", "journal_entries",
                 # سجل استيراد HansaWorld (يُعاد الاستيراد بعد التصفير بدون أن يُعتبر مكرراً)
                 # ولقطات فتراته: بقاؤها بعد التصفير يرفض ميزاناً أقدم ويقسم الفترات على بيانات محذوفة
-                "hw_import_map", "hw_item_history", "hw_tb_snapshots", "hw_stock_snapshots")
+                "hw_import_map", "hw_item_history", "hw_tb_snapshots", "hw_stock_snapshots",
+                "hw_ledger_cogs")
 RESET_SEQUENCES = ("sales_invoice", "purchase_invoice", "purchase_discount", "sales_discount")
 # التصفير الكامل (كل شيء): بالإضافة للحركات — الدفتر العام والعملاء والموردون والأصناف والأصول والموازنات ومراجع HansaWorld
 # وسجل التدقيق. يبقى: المستخدمون وأدوارهم (حتى يستمر الدخول)، بيانات الشركة والإعدادات وكلمات المرور، هيكل دليل الحسابات،
@@ -2688,7 +2736,8 @@ def income_figures(d_from, d_to, dep_to=None):
         صافي المبيعات = المبيعات قبل الضريبة − مرتجعات المبيعات − الإشعارات الدائنة للعملاء
         تكلفة المبيعات = تكلفة بنود الفواتير الجديدة (متوسط مرجح) − تكلفة المرتجعات + تكلفة فترة HansaWorld (جرد دوري)
         مجمل الربح = صافي المبيعات − تكلفة المبيعات
-        فترة HansaWorld: تُسوّى تكلفتها لتساوي دفتر HansaWorld (41110 + 41201) لكل فترة مرجعية (الميزان/قوائم الدخل)
+        فترة HansaWorld: تُسوّى تكلفتها لتساوي دفتر HansaWorld (41110 + 41201) شهراً بشهر، ثم يُخصم منها ما سُجّل خطأً
+        على 22380 من إشعارات مردود المشتريات (hw_returns_fix): المردود يخفض صافي المشتريات ولا يبقى تكلفة
         المصروفات التشغيلية = سندات صرف المصروفات + القيود اليومية على حسابات المصروفات (ومنها قيد تجميع أرصدة الميزان)
             مصنفة: بيعية وتسويقية (43) / إدارية وعمومية (5) / أخرى (41125 إيجار السيارات …)
         صافي الربح = مجمل الربح + الإيرادات الأخرى − المصروفات التشغيلية − الإهلاك.
@@ -2777,10 +2826,13 @@ def build_income_report(d_from, d_to):
            *([line("(-) خصومات لاحقة للعملاء (إشعارات دائنة)", dsc["sales_sub"])] if dsc["sales_sub"] > 0.005 else []),
            line("صافي المبيعات", net_sales), thin,
            *([line("مشتريات فترة HansaWorld (قبل الضريبة)", hw["purchases"], 3),
-              line("(-) إشعارات خصم الموردين المستوردة", hw["credits"], 3),
+              line("(-) مردودات المشتريات وإشعارات الموردين", hw["credits"], 3),
+              line("= صافي المشتريات", hw["purchases"] - hw["credits"], 3),
               *([line("(+) مخزون أول المدة (لقطة الفترة السابقة)", hw["opening"], 3)] if hw["opening"] > 0.005 else []),
               line("(-) المخزون الختامي في تاريخ الترحيل", hw["closing"], 3),
               *([line("± تسوية لدفتر HansaWorld (41110 + 41201)", hw["ref_adj"], 3)] if abs(hw["ref_adj"]) > 0.005 else []),
+              *([line("(-) تصحيح مردودات مسجلة على 22380 بدل 41201", hw["returns_fix"], 3)]
+                if abs(hw["returns_fix"]) > 0.005 else []),
               line("= تكلفة مبيعات فترة HansaWorld (جرد دوري" + (" مُسوّى لدفترها)" if abs(hw["ref_adj"]) > 0.005 else ")"),
                    hw["cogs"], 3)]
              if abs(hw["purchases"]) + abs(hw["closing"]) + abs(hw["ref_adj"]) > 0.005 else []),
@@ -5280,7 +5332,8 @@ def hw_cogs(conn, d_from, d_to, by_month=False):
     ويُطرح في الفترة/الشهر الذي يقع فيه تاريخ الترحيل. إشعارات الموردين المستوردة تدخل هنا (تسوية مشتريات) فتُستبعد من
     «الخصم المكتسب» في الإيرادات الأخرى حتى لا تُحسب مرتين.
     يرجع {مفتاح الشهر أو '': dict(purchases, credits, closing, cogs)} — فارغ لو لم يُستورد شيء من HansaWorld."""
-    out = defaultdict(lambda: dict(purchases=0.0, credits=0.0, opening=0.0, closing=0.0, ref_adj=0.0, cogs=0.0))
+    out = defaultdict(lambda: dict(purchases=0.0, credits=0.0, opening=0.0, closing=0.0, ref_adj=0.0, returns_fix=0.0,
+                                   cogs=0.0))
     try:
         cutover = conn.execute("SELECT MAX(doc_date) FROM hw_import_map WHERE role IN ('customer','supplier')").fetchone()[0]
     except sqlite3.OperationalError:
@@ -5299,11 +5352,15 @@ def hw_cogs(conn, d_from, d_to, by_month=False):
     for d, v, kind in hw_stock_events(conn):   # مخزون ختامي لكل لقطة، ومخزون أول المدة للفترة التالية لها
         if d_from <= d <= d_to:
             out[d[:7] if by_month else ""][kind] += v
-    for a in hw_cogs_ref_adjustments(conn):
+    adjs = hw_cogs_ref_adjustments(conn)
+    for a in adjs:
         if d_from <= a["date"] <= d_to and abs(a["adj"]) > 0.005:
             out[a["date"][:7] if by_month else ""]["ref_adj"] += a["adj"]
+    for x in hw_returns_fix(conn, adjs):
+        if d_from <= x["date"] <= d_to:
+            out[x["date"][:7] if by_month else ""]["returns_fix"] += x["amount"]
     for o in out.values():
-        o["cogs"] = round(o["purchases"] - o["credits"] + o["opening"] - o["closing"] + o["ref_adj"], 2)
+        o["cogs"] = round(o["purchases"] - o["credits"] + o["opening"] - o["closing"] + o["ref_adj"] - o["returns_fix"], 2)
     return out
 
 
@@ -5378,7 +5435,8 @@ def hw_ref_segments(conn):
         for c, (n, b) in prev.items():
             if c not in accounts:
                 delta[c] = (n, round(-b, 2))
-        out += _tb_interval_segments(d_from, as_of, delta, {k: v for k, v in pl.items() if owner[k] == i})
+        out += [dict(sg, as_of=as_of) for sg in
+                _tb_interval_segments(d_from, as_of, delta, {k: v for k, v in pl.items() if owner[k] == i})]
         prev, prev_to = accounts, as_of
     return sorted(out, key=lambda x: x["d_from"])
 
@@ -5450,6 +5508,8 @@ def hw_cogs_ref_adjustments(conn):
     التسوية = تكلفة الدفتر للفترة − تكلفة الجرد الدوري للفترة (مشتريات − إشعارات موردين − المخزون الختامي إن وقع فيها)،
     وتُسجَّل في آخر يوم من الفترة. سببها: الجرد الدوري لا يعرف مخزون بداية الفترة الوسيطة (مثل 2026-01-01)
     ولا البضاعة المستلمة غير المفوترة (مشتريات مستحقة 22380) ولا فروق مردودات المشتريات.
+    مع دفتر الأستاذ (hw_ledger_cogs): تسوية لكل شهر بتكلفته الفعلية في الدفتر (مبدأ المقابلة) بدل تسوية واحدة آخر الفترة؛
+    ومجموع الأشهر = تكلفة الميزان دائماً (أي باقٍ يُحمَّل على آخر شهر). ref_returns = نصيب 41201 من ref.
     يرجع [] لو الميزان لا يحتوي حسابات تكلفة المبيعات أو كان تاريخ الترحيل بعد آخر فترة مرجعية."""
     segs = hw_ref_segments(conn)
     if not segs or not any(c.startswith(HW_COGS_PREFIXES) for sg in segs for c in sg["amounts"]):
@@ -5462,8 +5522,7 @@ def hw_cogs_ref_adjustments(conn):
         return []   # قاعدة قبل لقطات المخزون: المخزون الختامي بعد آخر ميزان (السلوك السابق)
     events = hw_stock_events(conn)
     out = []
-    for i, sg in enumerate(segs):
-        a, b = ("0000-01-01" if i == 0 else sg["d_from"]), sg["d_to"]
+    for i, sg, a, b, main, returns in _hw_cogs_pieces(conn, segs):
         (pur,) = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM purchase_invoices WHERE source_type=? "
                               "AND purchase_date BETWEEN ? AND ? AND COALESCE(invoice_kind,'')<>'service'",
                               (HW_SOURCE, a, b)).fetchone()
@@ -5472,11 +5531,71 @@ def hw_cogs_ref_adjustments(conn):
                              "AND target='post_discounts')", (a, b)).fetchone()
         cl = sum(v for d, v, k in events if k == "closing" and a <= d <= b)
         op = sum(v for d, v, k in events if k == "opening" and a <= d <= b)
-        ref = round(sum(amt for c, (_, amt) in sg["amounts"].items() if c.startswith(HW_COGS_PREFIXES)), 2)
+        ref = round(main + returns, 2)
         periodic = round(pur - cr + op - cl, 2)
-        out.append(dict(seg=sg, date=b, ref=ref, periodic=periodic, purchases=round(pur, 2), credits=round(cr, 2),
-                        closing=round(cl, 2), adj=round(ref - periodic, 2)))
+        out.append(dict(seg=sg, seg_no=i, date=b, ref=ref, ref_returns=returns, periodic=periodic, purchases=round(pur, 2),
+                        credits=round(cr, 2), opening=round(op, 2), closing=round(cl, 2), adj=round(ref - periodic, 2)))
     return out
+
+
+def _hw_cogs_pieces(conn, segs):
+    """(رقم الفترة، الفترة، من، إلى، تكلفة 41110، 41201) لكل شهر في كل فترة مرجعية لها دفتر أستاذ، وإلا الفترة كلها."""
+    for i, sg in enumerate(segs):
+        a, b = ("0000-01-01" if i == 0 else sg["d_from"]), sg["d_to"]
+        left = [0.0, 0.0]
+        for c, (_, amt) in sg["amounts"].items():
+            if c.startswith(HW_COGS_PREFIXES):
+                left[c.startswith("412")] += amt
+        daily = [r for r in _safe_rows(conn, "SELECT day, account_code, amount FROM hw_ledger_cogs WHERE as_of=? AND "
+                                             "kind='cogs' AND day BETWEEN ? AND ?", (sg["as_of"], a, b))
+                 if r[1] in sg["amounts"]]
+        ends = [b]
+        if daily:
+            first = min(sg["d_from"], min(r[0] for r in daily))
+            ends = [e for e in (month_end(k).strftime("%Y-%m-%d") for k in month_keys(first, b)) if e < b] + [b]
+        for e in ends:
+            part = [0.0, 0.0]
+            for d, c, amt in daily:
+                if a <= d <= e:
+                    part[c.startswith("412")] += amt
+            if e == b:
+                part = left
+            left = [x - y for x, y in zip(left, part)]
+            yield i, sg, a, e, round(part[0], 2), round(part[1], 2)
+            a = _shift_day(e, 1)
+
+
+def hw_returns_fix(conn, adjs=None):
+    """تصحيح إشعارات مردود المشتريات التي سجلها HansaWorld دائنةً على 22380 (مشتريات مستحقة) بدل 41201.
+    المردود للمورد: من ح/ 41201 إلى ح/ المخزون، ثم إشعاره: من ح/ المورد إلى ح/ 41201 فيُقفل. الإشعار المسجل على 22380 يترك
+    41201 مديناً (تكلفة غير حقيقية) و22380 دائناً (التزام غير حقيقي) بنفس المبلغ.
+    الحالة تُحفظ مع كل ميزان (hansa_import.save_ledger_cogs)؛ وهنا فرق كل ميزان عن سابقه، فإن صُحّح الخطأ في HansaWorld
+    يُلغى التصحيح تلقائياً بتاريخه ولا يتكرر. amount موجب = تخفيض التكلفة. يرجع [dict(date, trans, amount, note)]."""
+    if not (hw_cogs_ref_adjustments(conn) if adjs is None else adjs):
+        return []
+    segs = hw_ref_segments(conn)
+    out, prev, prev_to = [], {}, ""
+    for as_of, _ in hw_tb_snapshots(conn):
+        rows = _safe_rows(conn, "SELECT kind, trans, day, amount, note FROM hw_ledger_cogs WHERE as_of=? AND kind<>'cogs'",
+                          (as_of,))
+        if rows:   # ميزان بلا دفتر أستاذ: تبقى آخر حالة معروفة
+            cur = {t: (d, amt, note) for kind, t, d, amt, note in rows if kind == "fix"}
+            for t in sorted(set(cur) | set(prev)):
+                amount = round(cur.get(t, (0, 0.0))[1] - prev.get(t, (0, 0.0))[1], 2)
+                if abs(amount) <= 0.005:
+                    continue
+                day = cur[t][0] if t in cur else as_of
+                if day <= prev_to:
+                    day = as_of          # فترة سابقة مقفلة: الفرق في الفترة الجديدة التي يحمله ميزانها
+                mine = [s for s in segs if s["as_of"] == as_of]
+                held = [s for s in mine if any(c.startswith("412") for c in s["amounts"])]
+                if held and not any(s["d_from"] <= day <= s["d_to"] for s in held) and \
+                        any(s["d_from"] <= day <= s["d_to"] for s in mine):
+                    day = held[0]["d_to"]   # قائمة دخل بلا 41201: التصحيح في الفترة التي تحمل 41201 فعلاً
+                out.append(dict(date=day, trans=t, amount=amount, note=(cur.get(t) or prev[t])[2]))
+            prev = cur
+        prev_to = as_of
+    return sorted(out, key=lambda x: (x["date"], x["trans"]))
 
 
 # ============================================================
@@ -7602,10 +7721,12 @@ def rep_monthly_pnl(p):
         oi = defaultdict(float)
         for k, typ, _, _, amt in journal_pl(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True):
             (ex if typ == TYPE_EXP else oi)[k] += amt
+        oth = {k: expense_groups(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d"))["other"] for k in keys}
         for k in keys:   # فواتير خدمات الموردين (مثل قائمة الدخل)
             ex[k] += sum(r[2] or 0.0 for r in service_expense_rows(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d")))
         dsc = discount_totals(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True)
         hw = hw_cogs(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True)
+        dated = _safe_rows(conn, "SELECT 1 FROM hw_ledger_cogs WHERE kind='cogs' LIMIT 1")
         for k, v in list(dsc.items()):
             oi[k] += v["earned"]
         for k, v in list(hw.items()):
@@ -7620,21 +7741,25 @@ def rep_monthly_pnl(p):
         dep = _depreciation_in_month(assets, k)
         expenses, other = ex.get(k, 0), oi.get(k, 0)
         profit = gross + other - expenses - dep
-        rows.append((k, net, cogs, gross, _pct(gross, net), other, expenses, dep, profit, _pct(profit, net)))
+        rows.append((k, net, cogs, gross, _pct(gross, net), other, expenses - oth[k], oth[k], dep, profit, _pct(profit, net)))
     cols = [("الشهر", "t"), ("صافي المبيعات", "m"), ("تكلفة المبيعات", "m"), ("مجمل الربح", "m"), ("هامش المجمل", "p"),
-            ("إيرادات أخرى", "m"), ("المصروفات (تشغيلية + أخرى)", "m"), ("مصروف الإهلاك", "m"), ("صافي الربح", "m"), ("هامش الصافي", "p")]
-    t = [sum(r[i] for r in rows) for i in (1, 2, 3, 5, 6, 7, 8)]
-    total = ("الإجمالي", t[0], t[1], t[2], _pct(t[2], t[0]), t[3], t[4], t[5], t[6], _pct(t[6], t[0]))
+            ("إيرادات أخرى", "m"), ("المصروفات التشغيلية (بيعية + إدارية)", "m"), ("مصروفات أخرى (41125…)", "m"),
+            ("مصروف الإهلاك", "m"), ("صافي الربح", "m"), ("هامش الصافي", "p")]
+    t = [sum(r[i] for r in rows) for i in (1, 2, 3, 5, 6, 7, 8, 9)]
+    total = ("الإجمالي", t[0], t[1], t[2], _pct(t[2], t[0]), t[3], t[4], t[5], t[6], t[7], _pct(t[7], t[0]))
     notes = ["تُحسب الأشهر كاملة. المصروفات = سندات الصرف المصنفة «مصروفات عمومية» + القيود على حسابات المصروفات + فواتير الخدمات. "
              "صافي المبيعات بعد المرتجعات والإشعارات الدائنة. الإيرادات الأخرى من القيود اليومية + الخصم المكتسب من الموردين. "
-             "الربح = مجمل الربح + الإيرادات الأخرى - المصروفات - الإهلاك."]
-    if hw:
+             "الربح = مجمل الربح + الإيرادات الأخرى - المصروفات التشغيلية - المصروفات الأخرى - الإهلاك."]
+    if hw and dated:
+        notes.append("فترة HansaWorld المستوردة: تكلفة كل شهر من دفتر الأستاذ (41110 + 41201) بتاريخ حركاتها، بعد تصحيح إشعارات "
+                     "مردود المشتريات المسجلة على 22380.")
+    elif hw:
         notes.append("فترة HansaWorld المستوردة: تكلفة المبيعات بالجرد الدوري = المشتريات − إشعارات خصم الموردين، ويُطرح "
-                     "المخزون الختامي في شهر الترحيل (لا توجد أرصدة مخزون شهرية في الملفات، فتوزيع التكلفة على الأشهر تقريبي).")
-    loss = [r[0] for r in rows if r[8] < 0]
+                     "المخزون الختامي في شهر الترحيل (لم يُستورد دفتر الأستاذ، فتوزيع التكلفة على الأشهر تقريبي).")
+    loss = [r[0] for r in rows if r[9] < 0]
     if loss:
         notes.append("أشهر بخسارة: " + "، ".join(loss))
-    return Report("قائمة الدخل الشهرية", cols, rows, total, notes, f"من {k1} إلى {k2}", chart=(0, 8))
+    return Report("قائمة الدخل الشهرية", cols, rows, total, notes, f"من {k1} إلى {k2}", chart=(0, 9))
 
 
 def rep_collection(p):
@@ -8199,6 +8324,7 @@ def rep_kpi(p):
     R = "ر.س"
     rows = [
         ("الأداء", "صافي المبيعات (قبل الضريبة)", net_sales, R),
+        ("الأداء", "تكلفة المبيعات", cogs - r_cost, R),
         ("الأداء", "مجمل الربح", gross, R),
         ("الأداء", "هامش مجمل الربح", _pct(gross, net_sales), "%"),
         ("الأداء", "إيرادات أخرى (قيود + خصم مكتسب)", other_inc, R),
@@ -9595,7 +9721,7 @@ def fetch_dashboard_metrics():
         bc = conn.execute("SELECT customer_name, SUM(subtotal) FROM sales_invoices GROUP BY customer_code ORDER BY SUM(subtotal) DESC LIMIT 1").fetchone()
         bs = conn.execute("SELECT supplier_name, SUM(subtotal) FROM purchase_invoices GROUP BY supplier_code ORDER BY SUM(subtotal) DESC LIMIT 1").fetchone()
         bi = conn.execute("SELECT item_name, SUM(quantity) FROM sales_invoice_lines GROUP BY item_code ORDER BY SUM(quantity) DESC LIMIT 1").fetchone()
-        # من تكلفة المبيعات: 41201 (فروق/مردود مشتريات) في دفتر HansaWorld — لا يظهر في p&l.xlsx
+        # من تكلفة المبيعات: 41201 (مردود مشتريات) بعد تصحيح إشعاراته المسجلة على 22380 — لا يظهر في p&l.xlsx
         cogs_41201 = sum(v for sg in hw_ref_segments(conn) for c, (_, v) in sg["amounts"].items() if c.startswith("412")) \
             if abs(f["hw"]["cogs"]) > 0.005 else 0.0
     net_sales, stock = f["net_sales"], f["stock_value"]
@@ -9607,7 +9733,8 @@ def fetch_dashboard_metrics():
     return {
         "sales": net_sales, "purchases": f["net_purchases"], "cogs": f["cogs"], "gross": f["gross"],
         "other_income": f["total_other"], "expenses": f["opex"] - f["opex_groups"]["other"],
-        "total_expenses": f["opex"], "cogs_41201": round(cogs_41201, 2), "depreciation": f["dep"], "profit": f["net_profit"],
+        "total_expenses": f["opex"], "cogs_41201": round(cogs_41201 - f["hw"]["returns_fix"], 2), "returns_fix": round(f["hw"]["returns_fix"], 2),
+        "hw_cogs": dict(f["hw"]), "cogs_lines": f["cogs_lines"], "depreciation": f["dep"], "profit": f["net_profit"],
         "opex_selling": f["opex_groups"]["selling"], "opex_admin": f["opex_groups"]["admin"],
         "opex_other": f["opex_groups"]["other"], "hw_ref_adj": f["hw"]["ref_adj"], "warnings": dashboard_warnings(),
         # المصروفات التشغيلية ومصروف الإهلاك منفصلان
@@ -9653,6 +9780,8 @@ def dashboard_sources():
                   (f"+ مخزون أول المدة {fmt(hw['opening'])} " if hw["opening"] > 0.005 else "") +
                   f"− مخزون ختامي {fmt(hw['closing'])}" +
                   (f" ± تسوية لدفتر HansaWorld (41110+41201) {fmt(hw['ref_adj'])}" if abs(hw["ref_adj"]) > 0.005 else "") +
+                  (f" − تصحيح مردودات مسجلة على 22380 بدل 41201 {fmt(hw['returns_fix'])}"
+                   if abs(hw["returns_fix"]) > 0.005 else "") +
                   f" = {fmt(hw['cogs'])}")
     og = f["opex_groups"]
     rows = [

@@ -621,7 +621,8 @@ def compare_report(ref_id=None):
 
 def dashboard_bridge():
     """ربط لوحة المؤشرات بآخر مرجع P&L (للعرض فقط): نفس فترة المرجع من الدفتر العام مقابل p&l.xlsx.
-    يرجع dict(period, source, rows=[(البند، p&l.xlsx، النظام، الفرق، السبب)]) أو None بلا مرجع."""
+    «قبل التصحيح» = المعادلة السابقة (41201 كما في دفتر HansaWorld، بلا تصحيح إشعارات المردود المسجلة على 22380).
+    يرجع dict(period, source, rows=[(البند، p&l.xlsx، قبل التصحيح، النظام، الفرق، السبب)]) أو None بلا مرجع."""
     with db() as conn:
         try:
             hdr = conn.execute("SELECT ref_id, period_from, period_to, sign_mode, source_name FROM pl_compare_refs "
@@ -631,7 +632,7 @@ def dashboard_bridge():
         if not hdr:
             return None
         rid, f, t, mode, src = hdr
-        ref = {"sales": 0.0, "other_rev": 0.0, "cogs": 0.0, "selling": 0.0, "admin": 0.0, "other": 0.0}
+        ref = {"sales": 0.0, "other_rev": 0.0, "main": 0.0, "returns": 0.0, "selling": 0.0, "admin": 0.0, "other": 0.0}
         sysv = dict(ref)
 
         def bucket(code, typ_rev):
@@ -640,7 +641,9 @@ def dashboard_bridge():
                 return "sales" if c.startswith(E.HW_SALES_PREFIX) else "other_rev"
             if c == "41125":
                 return "other"
-            return {"41": "cogs", "43": "selling"}.get(c[:2]) or ("other" if c[:1] == "4" else "admin")
+            if c.startswith("412"):
+                return "returns"
+            return {"41": "main", "43": "selling"}.get(c[:2]) or ("other" if c[:1] == "4" else "admin")
 
         ref_codes = set()
         for code, sec, amt in conn.execute("SELECT account_code, section, period_amount FROM pl_compare_lines "
@@ -650,22 +653,24 @@ def dashboard_bridge():
             ref_codes.add(str(code))
         for code, (_n, typ, amt) in system_pl(conn, f, t).items():
             sysv[bucket(code, typ == E.TYPE_REV)] += amt
-        tb = dict(conn.execute("SELECT account_code, balance FROM hw_tb_reference WHERE as_of=? AND account_code LIKE '412%'",
-                               (t,)).fetchall())
-    for d in (ref, sysv):
+        fix = sum(x["amount"] for x in E.hw_returns_fix(conn) if f <= x["date"] <= t)
+    before = dict(sysv, returns=sysv["returns"] + fix)
+    for d in (ref, before, sysv):
+        d["cogs"] = d["main"] + d["returns"]
         d["gross"] = d["sales"] - d["cogs"]
         d["opex"] = d["selling"] + d["admin"]
         d["net"] = d["gross"] + d["other_rev"] - d["opex"] - d["other"]
-    miss = round(sum(v or 0.0 for c, v in tb.items() if c not in ref_codes), 2)
+    miss = 0.0 if any(c.startswith("412") for c in ref_codes) else round(sysv["returns"], 2)
     out = []
-    for key, label in (("sales", "صافي المبيعات"), ("cogs", "تكلفة المبيعات"), ("gross", "مجمل الربح"),
+    for key, label in (("sales", "صافي المبيعات"), ("main", "تكلفة المبيعات 41110"), ("returns", "مردود مشتريات 41201"),
+                       ("cogs", "إجمالي تكلفة المبيعات"), ("gross", "مجمل الربح"),
                        ("other_rev", "إيرادات أخرى"), ("selling", "مصروفات بيعية وتسويقية (43)"),
                        ("admin", "مصروفات إدارية وعمومية (5)"), ("opex", "المصروفات التشغيلية (بيعية + إدارية)"),
                        ("other", "مصروفات أخرى (41125…)"), ("net", "صافي الربح")):
         diff = round(sysv[key] - ref[key], 2)
         if abs(diff) <= TOL:
             why = "مطابق"
-        elif key in ("cogs", "gross") and abs(miss) > 0.005 and abs(abs(diff) - abs(miss)) <= 1:
+        elif key in ("returns", "cogs", "gross") and abs(miss) > 0.005 and abs(abs(diff) - abs(miss)) <= 1:
             why = "حساب 41201 غير موجود في p&l.xlsx"
         elif key == "other" and "41125" not in ref_codes:
             why = "حساب 41125 غير موجود في p&l.xlsx"
@@ -675,7 +680,7 @@ def dashboard_bridge():
             why = "فرق بسيط حتى ريال واحد"
         else:
             why = "فرق للمراجعة"
-        out.append((label, round(ref[key], 2), round(sysv[key], 2), diff, why))
+        out.append((label, round(ref[key], 2), round(before[key], 2), round(sysv[key], 2), diff, why))
     return dict(period=(f, t), source=src or "P&L", rows=out)
 
 
