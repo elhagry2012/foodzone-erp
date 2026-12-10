@@ -974,6 +974,10 @@ def sync_items(conn, hist, costs, stats, problems):
             else:   # صنف بلا رصيد في ملف التكلفة ← رصيده صفر في HansaWorld
                 conn.execute("UPDATE inventory SET opening_qty=0 WHERE item_code=?", (code,))
         stats["items_stock"] = sum(1 for c in cost.values() if c["qty"] > 0)
+        n_adj = conn.execute("SELECT COUNT(*) FROM stock_count_lines WHERE ABS(diff) > 0.0005").fetchone()[0]
+        if n_adj:
+            problems.append(f"توجد {n_adj} تسوية جردية مسجلة بالنظام تُضاف إلى رصيد ملف التكلفة الجديد. لو كان الملف يشمل نتيجة "
+                            "نفس الجرد فألغِ التسوية من المخزون ← التسوية الجردية حتى لا تُحسب مرتين.")
     E.recalc_items(conn, list(items), allow_negative=True)
     stats["items"] = len(items)
     stats["items_created"] = created
@@ -1761,6 +1765,9 @@ def run_hansa_import(customers=None, suppliers=None, history=None, costs=None, c
                                      stats, problems)
                 if not tb:
                     _resync_tb_aggregate(conn)
+                # أصول الدفتر بتاريخ كل حركة (وبلا ميزان: ما يغطيه قيد التسويات الحالي فقط)
+                from .assets import post_ledger_assets
+                post_ledger_assets(conn, led, until, clearing, stats, problems, strict=not tb)
             bridge_rows = []
             if tb and led:
                 w = stale_pl_reference_warning(conn, as_of)
@@ -2072,6 +2079,10 @@ def bridge_excluded(code, clearing):
         return "المبيعات: من فواتير العملاء"
     if c in ("41110", "41201"):
         return "تكلفة المبيعات: تسوية تلقائية لدفتر HansaWorld"
+    if c.startswith("42"):
+        return "مصروف الإهلاك: يحسبه النظام من سجل الأصول"
+    if c.startswith(("222", "2230")):
+        return "مجمع الإهلاك: يحسبه النظام من سجل الأصول"
     if is_tb_aggregate(c):
         return "مصروفات/إيرادات أخرى: قيد تجميع الفترات (مقابل الوسيط)"
     return None

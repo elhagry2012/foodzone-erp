@@ -443,7 +443,7 @@ def voucher_allocations(trans_id):
 # 📑 تقرير الفواتير المفتوحة (غير المسددة / المسددة جزئياً) + تقرير الدفعات المقدمة
 # ============================================================
 OPEN_INV_COLUMNS = [("رقم الفاتورة", "t"), ("التاريخ", "t"), ("الكود", "t"), ("الطرف", "t"), ("الإجمالي", "m"),
-                    ("مسدد بسندات", "m"), ("تسوية دفعات مقدمة", "m"), ("خصومات لاحقة", "m"), ("المتبقي", "m"),
+                    ("مسدد بسندات", "m"), ("تسوية دفعات مقدمة", "m"), ("خصومات ومرتجعات", "m"), ("المتبقي", "m"),
                     ("الحالة", "t"), ("العمر (يوم)", "i"), ("دفعات متاحة للطرف", "m")]
 
 
@@ -458,7 +458,7 @@ def open_invoices_rows(kind, d_to=None, party_code=None):
            f"h.total_amount, "
            f"(SELECT COALESCE(SUM(amount),0) FROM cash_transactions WHERE alloc_type=? AND alloc_id=h.{c['iid']}), "
            f"(SELECT COALESCE(SUM(amount),0) FROM advance_allocations WHERE kind=? AND invoice_id=h.{c['iid']}), "
-           f"(SELECT COALESCE(SUM(total_amount),0) FROM post_discounts WHERE kind=? AND invoice_id=h.{c['iid']}) "
+           f"(SELECT COALESCE(SUM(total_amount),0) FROM v_invoice_credits WHERE kind=? AND invoice_id=h.{c['iid']}) "
            f"FROM {c['inv']} h WHERE h.status='مفتوحة' AND h.{c['idate']}<=?")
     args = [kind, kind, kind, d_to]
     if party_code:
@@ -523,7 +523,13 @@ _register_reports()
 
 
 def open_invoice_drill(key, row):
-    """سطر تقرير الفواتير المفتوحة ← (النوع، المعرّف الداخلي) لفتح تفاصيل الفاتورة."""
+    """سطر تقرير الفواتير المفتوحة ← (النوع، المعرّف الداخلي) لفتح تفاصيل الفاتورة (أو السند للدفعة غير المربوطة)."""
+    if key == "open_all":
+        if str(row[1]).startswith("سند-"):
+            return ("cash", int(str(row[1]).split("-")[1]))
+        kind = "sales" if row[0] == "عميل" else "purchase"
+        inv_id = E.find_invoice_id(kind, row[1])
+        return (kind, inv_id) if inv_id else None
     kind = "sales" if key == "open_inv_c" else "purchase"
     inv_id = E.find_invoice_id(kind, row[0])
     return (kind, inv_id) if inv_id else None

@@ -41,6 +41,7 @@ from elhagry_desktop.phase2 import Phase2Mixin  # noqa: E402
 from elhagry_core.controls import user_role_id, party_advance_available  # noqa: E402
 from elhagry_core import controls as _controls  # noqa: E402
 from elhagry_core import hansa_import as _hansa  # noqa: E402
+from elhagry_core import assets as _assets  # noqa: E402
 from elhagry_core.engine import voucher_rep_info  # noqa: E402
 from elhagry_core.engine import (  # noqa: E402  — واجهة برمجة المحرك المستخدمة في الشاشات
     ACCOUNT_TYPES, ACTIVE_PARTNER_SQL, ALL_PERMISSION_KEYS, ATTACH_DOCS, ATTACH_EXTS, BANK_ACCOUNTS, BRAND_AR, BRAND_EN, BRAND_FULL,
@@ -52,7 +53,7 @@ from elhagry_core.engine import (  # noqa: E402  — واجهة برمجة ال�
     PARTY_REPORTS, PT_MODES, REPORT_CATALOG, REPORT_GROUP_OF, REPORT_INDEX, ROLE_LABEL, Report, SALES_RETURN,
     SEQUENCE_DEFS, STALE_DAYS_DEFAULT, SUB_PARENT, SUB_PERMISSIONS, SUMMARY_HEADERS, SUMMARY_SCOPES, TYPE_ASSET,
     TYPE_EXP, UserError, _block_system_entry, _cur, _pct, _simple_report_pdf, account_statement, account_tree_rows,
-    accumulated_depreciation, active_admin_count, add_attachment, all_unbilled, attachment_counts, authenticate,
+    active_admin_count, add_attachment, all_unbilled, attachment_counts, authenticate,
     auto_backup_daily, backup_database, balance_text, build_balances_summary_pdf, build_fulfilment_pdf,
     build_income_report, build_invoice_pdf, build_item_card_pdf, build_order_pdf, build_post_discount_pdf,
     build_report_pdf, build_sales_invoice_pdf, build_statement_pdf, cancel_order, cash_account_names, cash_accounts,
@@ -1753,7 +1754,7 @@ class ElhagryERP(Phase2Mixin):
         snb = ttk.Notebook(sbox)
         snb.pack(fill="x")
         self.u_sub_checks = {}
-        titles = {"sales": "🧾 المبيعات", "purchase": "🛒 المشتريات", "cash": "💰 الخزينة والبنوك", "reports": "📊 التقارير"}
+        titles = {"dashboard": "🏠 لوحة المؤشرات", "sales": "🧾 المبيعات", "purchase": "🛒 المشتريات", "cash": "💰 الخزينة والبنوك", "reports": "📊 التقارير"}
         sub_tabs = {}
         for parent in reversed(list(SUB_PERMISSIONS)):
             sub_tabs[parent] = tk.Frame(snb, padx=6, pady=4)
@@ -1889,7 +1890,8 @@ class ElhagryERP(Phase2Mixin):
                 self.u_perm_vars[k].set(1)
         elif auto_fill and on and not any(self.u_perm_vars[k].get() for k in subs):
             for k in subs:
-                self.u_perm_vars[k].set(1)
+                if not k.endswith(".discount_cancel"):   # صلاحية حساسة: تُمنح باختيارها صراحةً
+                    self.u_perm_vars[k].set(1)
 
     def users_set_all(self, value):
         for v in self.u_perm_vars.values():
@@ -1959,6 +1961,8 @@ class ElhagryERP(Phase2Mixin):
             pw, pw2 = self.u_pass_e.get(), self.u_pass2_e.get()
             is_admin, active = int(self.u_admin_var.get()), int(self.u_active_var.get())
             perms = [k for k in ALL_PERMISSION_KEYS if k in self.u_perm_vars and self.u_perm_vars[k].get()]
+            if not is_admin and "dashboard" in perms and not any(p.startswith("dashboard.") for p in perms):
+                raise UserError("اختر بطاقة واحدة على الأقل للوحة المؤشرات، أو ألغِ صلاحية اللوحة نفسها.")
             uid = self.u_editing_id
             msg = save_user_account(uid, uname, full, pw, pw2, is_admin, active, perms, self.user["user_id"],
                                     role_id=self.users_selected_role_id())
@@ -2721,9 +2725,7 @@ class ElhagryERP(Phase2Mixin):
             elif cat == CAT_EMPLOYEE:
                 pairs = [(f"{c} - {n}", (c, n)) for c, n in employee_accounts(conn)]
             else:
-                pairs = [(f"{c} - {n}", (None, n)) for c, n in
-                         conn.execute("SELECT asset_code, asset_name FROM fixed_assets ORDER BY asset_code")]
-                pairs.append(("أصول ثابتة - أخرى", (None, "أصول ثابتة - أخرى")))
+                pairs = [(f"{c} - {n}", (c, n)) for c, n in _assets.asset_accounts(conn)]   # السند يضيف الأصل للسجل تلقائياً
         self.party_name_cb.set_items(pairs)
         self.party_name_cb.set('')
         self.refresh_open_invoices()
@@ -2736,14 +2738,14 @@ class ElhagryERP(Phase2Mixin):
             with db() as conn:
                 if self.c_type.get().startswith("قبض"):
                     for i, d, tot, paid, no in conn.execute(
-                            "SELECT invoice_id, invoice_date, total_amount - COALESCE((SELECT SUM(total_amount) FROM post_discounts "
+                            "SELECT invoice_id, invoice_date, total_amount - COALESCE((SELECT SUM(total_amount) FROM v_invoice_credits "
                             "WHERE kind='sales' AND invoice_id=sales_invoices.invoice_id),0), paid_amount, "
                             "COALESCE(invoice_no, invoice_id) FROM sales_invoices "
                             "WHERE customer_code=? AND status='مفتوحة' ORDER BY invoice_id", (party[0],)):
                         pairs.append((f"مبيعات {no} ({d}) - متبقي: {tot - paid:,.2f}", ("sales", i)))
                 else:
                     for i, d, tot, paid, no in conn.execute(
-                            "SELECT purchase_id, purchase_date, total_amount - COALESCE((SELECT SUM(total_amount) FROM post_discounts "
+                            "SELECT purchase_id, purchase_date, total_amount - COALESCE((SELECT SUM(total_amount) FROM v_invoice_credits "
                             "WHERE kind='purchase' AND invoice_id=purchase_invoices.purchase_id),0), paid_amount, "
                             "COALESCE(invoice_no, purchase_id) FROM purchase_invoices "
                             "WHERE supplier_code=? AND status='مفتوحة' ORDER BY purchase_id", (party[0],)):
@@ -2926,10 +2928,7 @@ class ElhagryERP(Phase2Mixin):
             life = int(life_f)
             monthly = (cost - salvage) / (life * 12)
             with db() as conn:
-                nxt = conn.execute("SELECT COALESCE(MAX(asset_id),0)+1 FROM fixed_assets").fetchone()[0]
-                conn.execute("INSERT INTO fixed_assets (asset_code, asset_name, purchase_date, purchase_cost, salvage_value, "
-                             "useful_life_years, monthly_depreciation) VALUES (?,?,?,?,?,?,?)",
-                             (f"AST-{nxt:03d}", name, p_date, cost, salvage, life, monthly))
+                _assets._insert(conn, name, p_date, p_date, cost, salvage, life, None, None)
             messagebox.showinfo("نجاح", f"تم تسجيل الأصل، الإهلاك الشهري: {fmt(monthly)}")
             self.ast_name_e.delete(0, tk.END)
             self.ast_cost_e.delete(0, tk.END)
@@ -2939,14 +2938,10 @@ class ElhagryERP(Phase2Mixin):
 
     def load_assets(self):
         clear_tree(self.ast_tree)
-        now = date.today()
-        with db() as conn:
-            for code, name, p_date, cost, salv, life, monthly in conn.execute(
-                    "SELECT asset_code, asset_name, purchase_date, purchase_cost, salvage_value, useful_life_years, "
-                    "monthly_depreciation FROM fixed_assets ORDER BY asset_id"):
-                acc = accumulated_depreciation(cost, salv, life, p_date, now)
-                self.ast_tree.insert("", "end", iid=code, values=(code, name, p_date, fmt(cost), fmt(salv), life,
-                                                                  fmt(monthly), fmt(acc), fmt(cost - acc)))
+        for a in _assets.list_assets():
+            self.ast_tree.insert("", "end", iid=a["code"], values=(
+                a["code"], a["name"], a["date"], fmt(a["cost"]), fmt(a["salvage"]), a["life"], fmt(a["monthly"]), fmt(a["dep"]),
+                fmt(a["nbv"])))
 
     # ---------------------------------------------------------- كشف الحساب
     def setup_statement_tab(self, frame):
@@ -6830,6 +6825,9 @@ class ElhagryERP(Phase2Mixin):
         cur = self._dt("cur")
         for key, lbl in self.dash_labels.items():
             v = m.get(key, 0)
+            if not self.can(f"dashboard.{_engine.DASH_METRIC_CARD.get(key, 'profit')}"):   # بطاقة غير مسموحة لهذا المستخدم
+                lbl.config(text="—", fg=P["text"])
+                continue
             if isinstance(v, tuple) or v is None:  # (الاسم، القيمة) لأفضل عميل/مورد/صنف
                 if not v:
                     lbl.config(text=self._dt("none"), fg=P["text"])
@@ -6844,7 +6842,10 @@ class ElhagryERP(Phase2Mixin):
                 lbl.config(fg=P["pos"] if v >= 0 else P["neg"])
             else:
                 lbl.config(fg=P["neg"] if v < -0.005 else P["ink"])
-        if getattr(self, "dash_formula", None) is not None:
+        if getattr(self, "dash_formula", None) is not None and not all(
+                self.can(k) for k in ("dashboard.sales", "dashboard.gross", "dashboard.expenses", "dashboard.profit")):
+            self.dash_formula.config(text="")
+        elif getattr(self, "dash_formula", None) is not None:
             text = self._dt("formula", *(fmt(m.get(k, 0.0)) for k in (
                 "sales", "cogs", "gross", "other_income", "expenses", "opex_other", "depreciation", "profit")))
             text += "\n" + self._dt("breakdown", *(fmt(m.get(k, 0.0)) for k in ("opex_selling", "opex_admin", "opex_other")))
@@ -6858,8 +6859,12 @@ class ElhagryERP(Phase2Mixin):
                 (self._dt("x_mid"), ex["mid_value"], "#f59e0b"),
                 (self._dt("x_stag", ex["stale_days"]), ex["stagnant_value"], "#8b5cf6")]
         for key in self.dash_charts:
-            self.draw_dashboard_chart(key)
-        if ex is None:
+            card = {"flow": "sales", "exp": "expenses", "expiry": "stock"}.get(key, "cash")
+            if self.can("dashboard.charts") and self.can(f"dashboard.{card}"):
+                self.draw_dashboard_chart(key)
+            else:
+                self.dash_chart_data[key] = None
+        if ex is None or not self.can("dashboard.stock"):
             return
         parts = []
         if ex["expired"]:

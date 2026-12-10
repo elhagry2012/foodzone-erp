@@ -25,7 +25,7 @@ from .controls import *  # noqa: F401,F403
 from .ifrs import (ifrs_statements, statement_report, ifrs_map, STATEMENTS, STATEMENT_INFO,  # noqa: F401
                    IFRS_MAP_SETTING)   # القوائم المالية الخمس (IFRS / IAS)
 from . import ifrs  # noqa: F401
-from .services import (expense_accounts, create_service_order, service_orders, service_lines,  # noqa: F401
+from .services import (expense_accounts, service_accounts, create_service_order, service_orders, service_lines,  # noqa: F401
                        save_service_invoice, SERVICE, SERVICE_SOURCE)   # فواتير الخدمات من الموردين
 from . import services  # noqa: F401
 from .debts import party_debts, rep_party_debts, PTYPES  # noqa: F401   تقرير مديونية العملاء والموردين
@@ -36,6 +36,13 @@ from . import hansa_import  # noqa: F401   (مستورد HansaWorld: جداول 
 from .pl_compare import (preview_pl_reference, import_pl_reference_compare, list_pl_compare_refs,  # noqa: F401
                          remove_pl_compare_ref, compare_report as pl_compare_report)   # مرجع P&L للمقارنة فقط
 from . import pl_compare  # noqa: F401
+from .operations import *  # noqa: F401,F403   (التعديل المباشر، المرتجعات، الجرد، إغلاق الخزينة، إلغاء الإشعارات)
+from . import operations  # noqa: F401
+from .assets import (add_asset, asset_accounts, asset_plan, asset_reconciliation, asset_source,  # noqa: F401
+                     bridge_asset_balances, default_life, depreciation_schedule, find_ledger_file, get_asset, list_assets,
+                     pull_hw_assets, run_depreciation, set_asset_status, update_asset,
+                     cap_threshold, set_cap_threshold)   # الأصول الثابتة والإهلاك
+from . import assets  # noqa: F401
 from .audit import *  # noqa: F401,F403   (آخر وحدة: مشغلات التدقيق تُنشأ بعد كل الجداول)
 from . import audit, ledger, credit, planning, controls  # noqa: F401
 

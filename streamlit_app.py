@@ -703,10 +703,15 @@ def flash(msg, kind="success"):
 def show_flash():
     for kind, msg in st.session_state.pop("_flash", []):
         getattr(st, kind)(msg)
+        if _chain().get("open"):   # الرسالة خلف النافذة العائمة: تظهر أيضاً كإشعار فوقها
+            st.toast(msg)
 
 
 def run_safe(fn, *args, **kwargs):
     """ينفذ عملية ويعرض أخطاء المستخدم كتنبيه مفهوم، وأي عطل غير متوقع كرسالة عامة دون كشف التفاصيل."""
+    u = U()
+    if u:   # النافذة العائمة تُحدَّث وحدها بلا main(): المستخدم وصلاحياته تُثبَّت قبل كل عملية
+        F.set_current_user(u["username"], "web", u)
     try:
         return True, fn(*args, **kwargs)
     except F.UserError as e:
@@ -805,7 +810,7 @@ def _cards_html(df, money_cols, qty_cols, pct_cols, numeric, highlight=frozenset
 
 
 def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True, select_key=None, multi=False,
-          cards=None, highlight=(), quick_view=None, qv_key=None, limit=ROWS_LIMIT):
+          cards=None, highlight=(), quick_view=None, qv_key=None, limit=ROWS_LIMIT, col_px=None):
     """جدول تفاعلي موحد لكل البرنامج:
     - المحاذاة: العنوان والبيانات بنفس المحاذاة (يمين للعربي) فتقع القيم تحت عناوينها مباشرة.
     - النصوص الطويلة (البند، اسم الحساب، الملاحظات...): أعمدة عريضة + التفاف النص داخل الخلية بدون قص.
@@ -814,6 +819,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
     select_key: تفعيل اختيار صف (يرجع أرقام الصفوف المختارة).
     quick_view: قائمة «خطوة معاينة» لكل صف (نفس ترتيب df) ← عمود 👁️ أول الجدول؛ النقر على العين يفتح المعاينة
     السريعة العائمة لهذا الصف دون مغادرة الصفحة (qv_key مفتاح ثابت للجدول عند عدم وجود select_key)."""
+    col_px = {L(k): v for k, v in (col_px or {}).items()}   # عرض ثابت (بكسل) لأعمدة محددة حتى يظهر الجدول كله بلا تثبيت
     if df is None or df.empty:
         _drop_stale_selection(select_key or (qv_key if quick_view is not None else None), 0)
         st.caption("لا توجد بيانات.")
@@ -825,7 +831,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
                                                      for grp in (money_cols, qty_cols, pct_cols, highlight))
         numeric_en = set(money_cols) | set(qty_cols) | set(pct_cols)
         for c in df.columns:
-            if c not in numeric_en and df[c].dtype == object:
+            if c not in numeric_en and (df[c].dtype == object or pd.api.types.is_string_dtype(df[c])):   # pandas 3: النص str
                 df[c] = df[c].map(lambda v: L(v) if isinstance(v, str) else v)
     # جدول كبير: أول limit سطر مبدئياً (الفهارس المختارة كما هي لأن العرض من البداية) مع زر «عرض كل الصفوف»
     win_key = select_key or qv_key or f"t{st.session_state.get('_tbl_seq', 0) + 1}"
@@ -846,7 +852,7 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
     for c in df.columns:   # أعمدة الأرقام رقمية فعلاً (الفراغ يظهر فارغاً لا «None»)، والنصوص بلا «None»
         if c in numeric:
             df[c] = pd.to_numeric(df[c], errors="coerce")
-        elif df[c].dtype == object:
+        elif df[c].dtype == object or pd.api.types.is_string_dtype(df[c]):
             df[c] = df[c].map(lambda v: "" if v is None or (isinstance(v, float) and pd.isna(v)) else v)
     raw = df
     if reverse and LANG() != "en":   # RTL: أول عمود منطقي يميناً؛ في الإنجليزية يبقى يساراً كترتيبه الطبيعي
@@ -884,16 +890,18 @@ def table(df, money_cols=(), qty_cols=(), pct_cols=(), height=None, reverse=True
                 widths[c] = None
             wrap = wrap or longest > WRAP_AT
         est = {"large": 400, "medium": 200}.get(widths[c]) or (max(longest, len(str(c))) * 8 + 26)
-        widths[c] = (widths[c], est)
+        widths[c] = (col_px[c], col_px[c]) if c in col_px else (widths[c], est)
     # تثبيت عمودي الكود والاسم فقط عندما لا يتسع الجدول للشاشة (حتى يبقيا ظاهرين أثناء التمرير بين الأرقام)
     pin = set()
-    if main is not None and sum(e for _, e in widths.values()) > 980:
+    if not col_px and main is not None and sum(e for _, e in widths.values()) > 980:
         pin.add(main)
         first = raw.columns[0]
         if first in text_cols and first != main and int(raw[first].astype(str).str.len().max() or 0) <= 14:
             pin.add(first)
     for c in df.columns:
         align = "left" if LANG() == "en" and not _is_num_col(df, c, numeric) else "right"
+        if align == "left" and df[c].astype(str).str.contains("[؀-ۿ]", regex=True).any():
+            align = None   # نص عربي داخل الواجهة الإنجليزية: المحاذاة اليسرى الصريحة تقص بدايته
         config[c] = st.column_config.Column(width=widths[c][0], alignment=align, pinned=True if c in pin else None)
     if eye_key:
         config[EYE_COL] = st.column_config.TextColumn(EYE_COL, width=48, pinned=True, alignment="center",
@@ -1192,7 +1200,21 @@ def dashboard_bests_cards():
     st.markdown(f'<div class="fz-best-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
-def expense_details_box(d1, d2, key):
+EXPENSE_CARDS = (("admin", "عمومية وإدارية"), ("selling", "بيعية وتسويقية"), ("other", "مصروفات أخرى"),
+                 ("depreciation", "مصروف الإهلاك"), ("finance_costs", "تكاليف تمويل"), ("zakat", "زكاة وضريبة دخل"))
+
+
+def expense_cards(groups):
+    """صف واحد ثابت الترتيب بتصنيف قائمة الدخل IFRS: الإجمالي ثم عمومية وإدارية، بيعية وتسويقية، أخرى، الإهلاك
+    (وتكاليف التمويل والزكاة إن وُجدت). الإجمالي = مجموع البطاقات نفسها فلا يختلف عنها."""
+    cards = [(label, groups.get(k, 0.0)) for k, label in EXPENSE_CARDS
+             if k in ("admin", "selling", "other", "depreciation") or abs(groups.get(k, 0.0)) > 0.005]
+    total = round(sum(v for _, v in cards), 2)
+    for col, (label, v) in zip(st.columns(len(cards) + 1), [("إجمالي المصروفات (كل المجموعات)", total)] + cards):
+        col.metric(label, money(v))
+
+
+def expense_details_box(d1, d2, key, cards=True):
     ok, res = run_cached(F.insights.expense_details, d1, d2)
     if not ok:
         return
@@ -1200,13 +1222,14 @@ def expense_details_box(d1, d2, key):
     if not rows:
         st.caption("لا توجد مصروفات تشغيلية مسجلة في الفترة.")
         return
-    by = {}
-    for r in rows:
-        by[r[2]] = by.get(r[2], 0.0) + r[3]
-    m = st.columns(min(len(by) + 1, 4))
-    m[0].metric("إجمالي المصروفات (كل المجموعات)", money(total))
-    for c, (g, v) in zip(m[1:], sorted(by.items(), key=lambda kv: -kv[1])):
-        c.metric(g, money(v))
+    if cards:
+        cat = {v: k for k, v in F.insights.OPEX_LABEL.items()}
+        alias = {"other_expenses": "other"}
+        by = {}
+        for r in rows:
+            k = alias.get(cat.get(r[2]), cat.get(r[2]))
+            by[k] = by.get(k, 0.0) + r[3]
+        expense_cards(by)
     table(pd.DataFrame(rows, columns=["الحساب", "اسم الحساب", "المجموعة", "المبلغ (SAR)", "عدد الحركات"]),
           money_cols=["المبلغ (SAR)"], height=min(420, 60 + 35 * len(rows)),
           quick_view=[{"t": "account", "code": r[0], "a": d1, "b": d2} for r in rows], qv_key=f"exp_det_{key}")
@@ -1257,6 +1280,9 @@ def dashboard_equations(m):
                  ("HansaWorld ledger differences", "فروق دفتر HansaWorld", abs(adj), " + " if adj >= 0 else " − ")]
         if abs(m["cogs_lines"]) > 0.005:
             cogs.append(("new invoices at average cost", "فواتير جديدة بالمتوسط المرجح", m["cogs_lines"], " + "))
+    if cogs and abs(m.get("cos_exp", 0.0)) > 0.005:
+        cogs.append(("expenses on cost-of-sales accounts (41123 …)", "مصروفات على حسابات تكلفة المبيعات (41123 …)",
+                     m["cos_exp"], " + "))
     cogs = "".join(f"{sign}{e if en else a} {v:,.2f}" for e, a, v, sign in cogs)
     fix = abs(m.get("returns_fix", 0.0)) > 0.005
     if en:
@@ -1285,8 +1311,11 @@ def dashboard_equations(m):
         cash = f"إجمالي النقدية = الصناديق {n['cash_box']} + البنوك {n['banks']} = {n['cash_total']}"
         pos = (f"صافي المركز = إجمالي النقدية {n['cash_total']} + الذمم المدينة {n['recv']} − الذمم الدائنة {n['payb']} = "
                f"{n['net_position']} (لا يشمل المخزون والأصول الثابتة)")
-    lines.append(cash)
-    if can_fin("customer") and can_fin("supplier"):
+    if not dash_card("sales", "gross", "expenses", "profit"):
+        lines = []
+    if dash_card("cash"):
+        lines.append(cash)
+    if dash_card("cash", "receivables", "payables") and can_fin("customer") and can_fin("supplier"):
         lines.append(pos)
     st.caption("  \n".join(lines))
 
@@ -1307,89 +1336,134 @@ def dashboard_pl_bridge():
                 unsafe_allow_html=True)
 
 
+def dash_card(*cards):
+    """كل البطاقات المذكورة مسموحة لهذا المستخدم في لوحة المؤشرات؟"""
+    return all(can(f"dashboard.{c}") for c in cards)
+
+
+def _dash_row(title, cards):
+    """قسم في اللوحة: عنوان واحد وبطاقات متساوية. cards = [(مسموح، العنوان، القيمة، شرح)]."""
+    cards = [c[1:] for c in cards if c[0]]
+    if not cards:
+        return
+    st.markdown(f"#### {title}")
+    for col, (label, v, tip) in zip(st.columns(4), cards):   # عرض ثابت حتى لو أُخفيت بطاقات
+        col.metric(label, money(v), help=tip)
+
+
 def page_dashboard():
     header("🏠 لوحة المؤشرات")
     quick = [(k, t) for k, t in (("import", "🔁 رفع ملفات HansaWorld الثمانية"), ("purchase.discount", "🏷️ خصم لاحق من مورد"),
                                   ("sales.discount", "🏷️ إشعار دائن لعميل"), ("discounts", "📒 سجل الخصومات اللاحقة"))
              if can(k)]
-    if quick:
-        cols = st.columns(len(quick))
-        for c, (k, t) in zip(cols, quick):
-            if k.endswith(".discount"):
-                c.button(t, key=f"quick_{k}", width="stretch", on_click=go_discount, args=(k.split(".")[0],))
-            else:
-                c.button(t, key=f"quick_{k}", width="stretch", on_click=go_to, args=(k,))
     ok, m = run_cached(F.fetch_dashboard_metrics)
     if not ok:
         return
-    fin = can_fin("customer") and can_fin("supplier")
-    rows = [
-        [("صافي المبيعات (قبل الضريبة)", m["sales"]), ("تكلفة المبيعات", m["cogs"]), ("مجمل الربح", m["gross"]),
-         ("إيرادات أخرى", m["other_income"])],
-        [("المصروفات التشغيلية (بيعية + إدارية)", m["expenses"]), ("مصروفات أخرى (41125…)", m["opex_other"]),
-         ("مصروف الإهلاك", m["depreciation"]), ("صافي الربح", m["profit"])],
-        [("صافي المشتريات", m["purchases"]), ("قيمة المخزون", m["stock"])],
-        [("الصناديق", m["cash_box"]), ("البنوك", m["banks"]), ("إجمالي النقدية (الصناديق + البنوك)", m["cash_total"])],
-    ]
-    if fin:
-        rows.append([("الذمم المدينة (العملاء)", m["recv"]), ("الذمم الدائنة (الموردين)", m["payb"]),
-                     ("صافي المركز (النقدية + المدينة − الدائنة)", m["net_position"])])
-    for r in rows:
-        cols = st.columns(len(r))
-        for c, (label, v) in zip(cols, r):
-            c.metric(label, f"{v:,.2f} ر.س")
-    dashboard_bests_cards()
-    dashboard_equations(m)
-    for w in m.get("warnings") or []:
-        st.warning(w)
-    # المحتوى الثقيل داخل المطويات يُحسب فقط عند فتحها (لا مع كل تحديث للصفحة)
-    bridge_box = st.expander("⚖️ مطابقة لوحة المؤشرات مع مرجع P&L", key="dash_bridge_box", on_change="rerun")
-    if bridge_box.open:
-        with bridge_box:
-            dashboard_pl_bridge()
-    exp_box = st.expander("💸 تفصيل المصروفات التشغيلية والأخرى بالحساب (👁️ للحركات)", key="dash_exp_box", on_change="rerun")
-    if exp_box.open:
-        with exp_box:
-            expense_details_box(F.DASH_FROM, date.today().isoformat(), "dash")
-    stagnant_section()
-    src_box = st.expander("ℹ️ مصادر الأرقام ومطابقة قائمة الدخل مع HansaWorld", key="dash_src_box", on_change="rerun")
-    for key in (("dash_src", "hw_pl") if src_box.open else ()):
-        with src_box:
-            if key not in F.REPORT_INDEX:
-                continue
-            ok_r, rep = run_cached(F.REPORT_INDEX[key][1], {})
-            if not ok_r:
-                continue
-            st.markdown(f"#### {rep.title}")
-            df = pd.DataFrame(rep.rows, columns=[c for c, _ in rep.columns])
-            table(df, money_cols=[c for c, k in rep.columns if k == "m"], reverse=False)
-            for n in rep.notes:
-                st.caption(n)
-
-    ok, ch = run_cached(F.fetch_dashboard_charts, 6)
-    if ok:
-        keys, sales, purch = ch["flow"]
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("#### المبيعات مقابل المشتريات (آخر 6 أشهر)")
-            df = pd.DataFrame({"الشهر": [F.AR_MONTHS[int(k[5:7]) - 1] + " " + k[:4] for k in keys],
-                               "المبيعات": sales, "المشتريات": purch}).set_index("الشهر")
-            st.bar_chart(df, color=[RED, GOLD], stack=False)
-        with c2:
-            st.markdown("#### المصروفات بالبند: تشغيلية وأخرى (السنة الحالية)")
-            if ch["exp"]:
-                df = pd.DataFrame([(n or "بنود أخرى", v) for n, v in ch["exp"]], columns=["البند", "المبلغ"]).set_index("البند")
-                st.bar_chart(df, color=RED_DK, horizontal=True)
-            else:
-                st.caption("لا توجد مصروفات مسجلة هذه السنة.")
-        if ch["cash"]:
-            st.markdown("#### أرصدة الخزينة والبنوك")
-            table(pd.DataFrame(ch["cash"], columns=["الحساب", "الرصيد"]), money_cols=["الرصيد"])
-    if can("expiry"):
+    n = {k: f"{v:,.2f}" for k, v in m.items() if isinstance(v, (int, float))}
+    total_exp = round(m["expenses"] + m["opex_other"] + m["depreciation"], 2)
+    profit_all = dash_card("sales", "gross", "expenses", "profit")
+    _dash_row("💹 الأرباح (ر.س)", [
+        (dash_card("sales"), "صافي المبيعات (قبل الضريبة)", m["sales"], "بعد المرتجعات والإشعارات الدائنة."),
+        (dash_card("gross"), "مجمل الربح", m["gross"], "صافي المبيعات − تكلفة المبيعات."),
+        (dash_card("expenses"), "إجمالي المصروفات", total_exp, "كل المصروفات في رقم واحد: بيعية وإدارية وأخرى والإهلاك."),
+        (dash_card("profit"), "صافي الربح", m["profit"], "نفس رقم قائمة الدخل للفترة نفسها.")])
+    if profit_all:
+        st.caption(f"{L('صافي الربح')} {n['profit']} = {L('مجمل الربح')} {n['gross']} + {L('إيرادات أخرى')} {n['other_income']} − "
+                   f"{L('إجمالي المصروفات')} {total_exp:,.2f}")
+        for w in m.get("warnings") or []:
+            st.warning(w)
+    _dash_row("💧 السيولة والمستحقات (ر.س)", [
+        (dash_card("cash"), "الصناديق", m["cash_box"], "النقدية في الصناديق الآن."),
+        (dash_card("cash"), "البنوك", m["banks"], "مجموع أرصدة البنوك الآن."),
+        (dash_card("receivables") and can_fin("customer"), "لنا عند العملاء", m["recv"], "الذمم المدينة."),
+        (dash_card("payables") and can_fin("supplier"), "علينا للموردين", m["payb"], "الذمم الدائنة.")])
+    _dash_row("📦 المخزون والمشتريات (ر.س)", [
+        (dash_card("stock"), "قيمة المخزون", m["stock"], "الرصيد الحالي × متوسط التكلفة."),
+        (dash_card("stock"), "صافي المشتريات", m["purchases"], "بعد المرتجعات وخصومات الموردين، قبل الضريبة.")])
+    if dash_card("bests"):
+        dashboard_bests_cards()
+    if not any(can(k) for k, _ in F.DASH_CARDS):
+        st.info("لم تُحدد لك بطاقات في لوحة المؤشرات. راجع مدير النظام.")
+    if quick:
+        with st.expander("⚡ إجراءات سريعة"):
+            for c, (k, t) in zip(st.columns(len(quick)), quick):
+                if k.endswith(".discount"):
+                    c.button(t, key=f"quick_{k}", width="stretch", on_click=go_discount, args=(k.split(".")[0],))
+                else:
+                    c.button(t, key=f"quick_{k}", width="stretch", on_click=go_to, args=(k,))
+    # التفاصيل داخل مطويات تُحسب عند فتحها فقط
+    if dash_card("expenses"):
+        box = lazy_expander("💸 تفصيل المصروفات بالحساب", "dash_exp_box")
+        if box.open:
+            with box:
+                # صف واحد بتصنيف قائمة الدخل IFRS: الإجمالي = عمومية + بيعية + أخرى + الإهلاك (نفس بطاقة «إجمالي المصروفات»)
+                expense_cards({"admin": m["opex_admin"], "selling": m["opex_selling"],
+                               "other": m["opex_other"], "depreciation": m["depreciation"]})
+                expense_details_box(F.DASH_FROM, date.today().isoformat(), "dash", cards=False)
+    if dash_card("stock"):
+        box = lazy_expander("🧊 الأصناف الراكدة", "dash_stale_box")
+        if box.open:
+            with box:
+                stagnant_section()
+    if dash_card("charts"):
+        box = lazy_expander("📈 الرسوم البيانية", "dash_charts_box")
+        if box.open:
+            with box:
+                dashboard_charts()
+    if profit_all or dash_card("cash"):
+        box = lazy_expander("🧮 كيف حُسبت الأرقام؟", "dash_eq_box")
+        if box.open:
+            with box:
+                dashboard_equations(m)
+    if profit_all:
+        box = lazy_expander("⚖️ مطابقة لوحة المؤشرات مع مرجع P&L", "dash_bridge_box")
+        if box.open:
+            with box:
+                dashboard_pl_bridge()
+    if all(can(k) for k, _ in F.DASH_CARDS) and can_fin("customer") and can_fin("supplier"):
+        box = lazy_expander("ℹ️ مصادر الأرقام ومطابقة قائمة الدخل مع HansaWorld", "dash_src_box")
+        for key in (("dash_src", "hw_pl") if box.open else ()):
+            with box:
+                if key not in F.REPORT_INDEX:
+                    continue
+                ok_r, rep = run_cached(F.REPORT_INDEX[key][1], {})
+                if not ok_r:
+                    continue
+                st.markdown(f"#### {rep.title}")
+                df = pd.DataFrame(rep.rows, columns=[c for c, _ in rep.columns])
+                table(df, money_cols=[c for c, k in rep.columns if k == "m"], reverse=False)
+                for note in rep.notes:
+                    st.caption(note)
+    if can("expiry") and dash_card("stock"):
         ok, ex = run_safe(F.fetch_expiry_summary)
         if ok and (ex["expired"] or ex["near"]):
             st.warning(f"⏳ تنبيه الصلاحية: {len(ex['expired'])} دفعة منتهية (قيمة {money(ex['expired_value'])}) "
                        f"و {len(ex['near'])} دفعة تنتهي خلال {ex['alert_days']} يوماً (قيمة {money(ex['near_value'])}).")
+
+
+def dashboard_charts():
+    ok, ch = run_cached(F.fetch_dashboard_charts, 6)
+    if not ok:
+        return
+    keys, sales, purch = ch["flow"]
+    c1, c2 = st.columns(2)
+    if dash_card("sales"):
+        with c1:
+            st.markdown("#### المبيعات مقابل المشتريات (آخر 6 أشهر)")
+            df = pd.DataFrame({"الشهر": [F.AR_MONTHS[int(k[5:7]) - 1] + " " + k[:4] for k in keys],
+                               "المبيعات": sales, "المشتريات": purch}).set_index("الشهر")
+            st.bar_chart(df, color=[RED, GOLD], stack=False, alt=L("المبيعات مقابل المشتريات (آخر 6 أشهر)"))
+    if dash_card("expenses"):
+        with c2:
+            st.markdown("#### المصروفات بالبند: تشغيلية وأخرى (السنة الحالية)")
+            if ch["exp"]:
+                df = pd.DataFrame([(x or "بنود أخرى", v) for x, v in ch["exp"]], columns=["البند", "المبلغ"]).set_index("البند")
+                st.bar_chart(df, color=RED_DK, horizontal=True, alt=L("المصروفات بالبند: تشغيلية وأخرى (السنة الحالية)"))
+            else:
+                st.caption("لا توجد مصروفات مسجلة هذه السنة.")
+    if ch["cash"] and dash_card("cash"):
+        st.markdown("#### أرصدة الخزينة والبنوك")
+        table(pd.DataFrame(ch["cash"], columns=["الحساب", "الرصيد"]), money_cols=["الرصيد"])
 
 
 # ============================================================
@@ -1403,20 +1477,20 @@ def invoices_table(kind):
         rows = conn.execute(
             f"SELECT h.{c['iid']}, COALESCE(h.invoice_no, h.{c['iid']}), h.{c['idate']}, h.{c['pcode']}, h.{c['pname']}, "
             f"h.subtotal, h.vat_amount, h.total_amount, h.paid_amount, "
-            f"COALESCE((SELECT SUM(total_amount) FROM post_discounts d WHERE d.kind=? AND d.invoice_id=h.{c['iid']}),0), "
+            f"COALESCE((SELECT SUM(total_amount) FROM v_invoice_credits d WHERE d.kind=? AND d.invoice_id=h.{c['iid']}),0), "
             f"h.status, COALESCE(h.source_type,'مباشر'), h.created_by FROM {c['inv']} h WHERE h.{c['idate']} BETWEEN ? AND ? "
             f"ORDER BY h.{c['idate']} DESC, h.{c['iid']} DESC", (kind, d1, d2)).fetchall()
-    att = F.attachment_counts("purchase") if not sales else {}
+    att = F.attachment_counts(kind)
     data = [(r[1], r[2], f"{r[3]} - {r[4]}", r[5], r[6], r[7], r[8], r[9], max(r[7] - r[8] - r[9], 0), r[10], r[11],
-             F.created_by_label(r[12])) + (() if sales else (f"📎 {att[r[0]]}" if att.get(r[0]) else "-",)) for r in rows]
+             F.created_by_label(r[12]), f"📎 {att[r[0]]}" if att.get(r[0]) else "-") for r in rows]
     cols = ["رقم الفاتورة", "التاريخ", "العميل" if sales else "المورد", "قبل الضريبة", "الضريبة", "الإجمالي", "المسدد",
-            "خصومات لاحقة", "المتبقي", "الحالة", "المصدر", "أنشأها"] + ([] if sales else ["المرفقات"])
+            "خصومات ومرتجعات", "المتبقي", "الحالة", "المصدر", "أنشأها", "المرفقات"]
     df = pd.DataFrame(data, columns=cols)
     if not can_fin("customer" if sales else "supplier") and not df.empty:
-        df = df.drop(columns=["المسدد", "خصومات لاحقة", "المتبقي"])
+        df = df.drop(columns=["المسدد", "خصومات ومرتجعات", "المتبقي"])
     st.caption("🖱️ اختر أي فاتورة من الجدول لعرض تفاصيلها وبنودها أسفل الجدول مباشرة (والنقر على عنوان العمود يرتّب الجدول).")
     st.caption("👁️ انقر العين بجانب أي فاتورة للمعاينة السريعة (البنود، الأذون والأمر المرتبط، السداد والطباعة).")
-    sel = table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي", "المسدد", "خصومات لاحقة", "المتبقي"],
+    sel = table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي", "المسدد", "خصومات ومرتجعات", "المتبقي"],
                 select_key=f"inv_tbl_{kind}", quick_view=[{"t": "invoice", "k": kind, "id": r[0]} for r in rows])
     if rows:
         st.caption(f"عدد الفواتير: {len(rows)}   |   الإجمالي: {money(sum(r[7] for r in rows))} ر.س")
@@ -1463,7 +1537,7 @@ def invoice_body(kind, inv_id, on_pay=None):
     pre = F.invoice_payment_prefill(kind, inv_id)
     if pre["remaining"] > 0.005:
         if fin:
-            st.info(f"المتبقي على الفاتورة بعد المسدد والخصومات اللاحقة: {money(pre['remaining'])} ر.س")
+            st.info(f"المتبقي على الفاتورة بعد المسدد والخصومات والمرتجعات: {money(pre['remaining'])} ر.س")
         if can("cash") and can("cash.receipt" if sales else "cash.payment"):
             st.button(f"💳 سداد هذه الفاتورة ({money(pre['remaining'])} ر.س)", type="primary", width="stretch",
                       key=f"dlg_pay_{kind}_{inv_id}", on_click=on_pay or go_pay_invoice, args=(kind, inv_id))
@@ -1476,28 +1550,545 @@ def invoice_body(kind, inv_id, on_pay=None):
     with b2:
         download_on_demand("PDF", f"inv_{kind}_{inv_id}", F.build_invoice_pdf, ".pdf", "application/pdf",
                            f"invoice_{h[0]}.pdf", kind, inv_id)
+    invoice_actions(kind, inv_id, "ws" if on_pay else "pg")
+    attachments_box(kind, inv_id, "ws" if on_pay else "pg")
+
+
+# ============================================================
+# ✏️ التعديل المباشر بنفس رقم المستند (حساب المدير الرئيسي فقط) والمرتجعات وإلغاء الإشعارات
+# ctx يميز مكان العرض (الصفحة / النافذة) حتى لا تتكرر مفاتيح العناصر
+# ============================================================
+def is_editor():
+    """لا تظهر أدوات التعديل المباشر إلا لحساب المدير الرئيسي، والمحرك يرفضها لغيره أيضاً."""
+    u = U()
+    return bool(u) and F.is_direct_editor(u)
+
+
+def _nz(v, default=None):
+    """خلية جدول قابل للتعديل: None و NaN و NaT = القيمة الافتراضية."""
+    return default if v is None or pd.isna(v) else v
+
+
+def _iso_cell(v):
+    v = _nz(v)
+    return None if v is None else pd.Timestamp(v).date().isoformat()
+
+
+def _done(msg, *keys):
+    """رسالة نجاح ثم تحديث الشاشة كاملة (الأرصدة والجداول خلف النافذة أيضاً)."""
+    for k in keys:
+        st.session_state.pop(k, None)
+    flash(msg)
+    st.rerun()
+
+
+def lazy_expander(label, key):
+    """مطوية يُحسب محتواها عند فتحها فقط."""
+    return st.expander(label, key=key, on_change="rerun")
+
+
+def grid_editor(df, column_config, **kw):
+    """جدول إدخال موحد: أول عمود يميناً في العربية، والخلايا الفارغة بلا كلمة None."""
+    order = [c for c in df.columns if column_config.get(c, "") is not None]
+    return st.data_editor(df, column_config=column_config, hide_index=True, width="stretch", placeholder="",
+                          column_order=order if LANG() == "en" else order[::-1], **kw)
+
+
+def lines_editor(lines, key, price_label, discount=False, dates=False, fixed_items=False):
+    """محرر بنود مستند: يرجع [dict(line_id, code, name, unit, qty, price, discount, production, expiry)]."""
+    cat = _items_catalog()
+    opts = {f"{c} - {v[0]}": c for c, v in cat.items()}
+    for x in lines:
+        opts.setdefault(f"{x['code']} - {x['name']}", x["code"])
+    labels = {c: t for t, c in opts.items()}
+    df = pd.DataFrame([dict(line_id=x["line_id"], item=labels[x["code"]], qty=float(x["qty"]), price=float(x["price"]),
+                            discount=float(x.get("discount") or 0.0),
+                            production=pd.to_datetime(x.get("production") or None, errors="coerce"),
+                            expiry=pd.to_datetime(x.get("expiry") or None, errors="coerce")) for x in lines])
+    for c in ("production", "expiry"):
+        df[c] = pd.to_datetime(df[c])
+    cfg = {"line_id": None,
+           "item": st.column_config.SelectboxColumn(L("الصنف"), options=list(opts), required=True, width="large",
+                                                    disabled=fixed_items),
+           "qty": st.column_config.NumberColumn(L("الكمية"), min_value=0.0, format="%.3f", required=True),
+           "price": st.column_config.NumberColumn(L(price_label), min_value=0.0, format="%.4f", required=True),
+           "discount": st.column_config.NumberColumn(L("الخصم"), min_value=0.0, format="%.2f") if discount else None,
+           "production": st.column_config.DateColumn(L("تاريخ الإنتاج"), format="YYYY-MM-DD") if dates else None,
+           "expiry": st.column_config.DateColumn(L("تاريخ الانتهاء"), format="YYYY-MM-DD") if dates else None}
+    ed = grid_editor(df, key=key, num_rows="delete" if fixed_items else "dynamic",
+                        column_config=cfg, alt=L("بنود المستند"))
+    out = []
+    for r in ed.to_dict("records"):
+        code = opts.get(_nz(r["item"], ""))
+        if not code:
+            continue
+        lid = _nz(r["line_id"])
+        src = next((x for x in lines if lid is not None and x["line_id"] == int(lid)), None)
+        same = src if src and src["code"] == code else None
+        out.append(dict(line_id=int(lid) if lid is not None else None, code=code,
+                        name=same["name"] if same else cat[code][0], unit=same["unit"] if same else cat[code][1],
+                        qty=float(_nz(r["qty"], 0.0)), price=float(_nz(r["price"], 0.0)),
+                        discount=float(_nz(r["discount"], 0.0)), production=_iso_cell(r["production"]),
+                        expiry=_iso_cell(r["expiry"])))
+    sub = round(sum(round(x["qty"] * x["price"], 2) - x["discount"] for x in out), 2)
+    st.caption(f"{L('قبل الضريبة')}: {money(sub)} {L('ر.س')}")
+    return out
+
+
+def _party_picker(kind, cur, key):
+    """اختيار الطرف مع إبقاء الطرف الحالي في القائمة حتى لو أُوقف."""
+    parts = dict(partners("customer" if kind == "sales" else "supplier"))
+    parts.setdefault(cur[0], cur[1])
+    codes = list(parts)
+    code = st.selectbox("العميل" if kind == "sales" else "المورد", codes, index=codes.index(cur[0]), key=key,
+                        format_func=lambda c: f"{c} - {parts[c]}")
+    return (code, cur[1] if code == cur[0] else parts[code])
+
+
+def voucher_edit_form(tid, ctx):
+    with F.db() as conn:
+        v = conn.execute("SELECT trans_type, trans_date, account_bank, category, party_code, party_name, amount, "
+                         "COALESCE(description,''), COALESCE(alloc_type,''), alloc_id FROM cash_transactions WHERE trans_id=?",
+                         (tid,)).fetchone()
+        banks = F.cash_account_names(conn)
+        n_links = conn.execute("SELECT COUNT(*) FROM advance_allocations WHERE trans_id=?", (tid,)).fetchone()[0]
+    if not v:
+        return
+    k = f"{ctx}_ve_{tid}"
+    c1, c2, c3 = st.columns(3)
+    types = ["قبض", "صرف"]
+    t_type = c1.selectbox("نوع السند", types, index=types.index(v[0]) if v[0] in types else 0, key=f"{k}_t")
+    banks = banks if v[2] in banks else [v[2], *banks]
+    bank = c2.selectbox("الخزينة / البنك", banks, index=banks.index(v[2]), key=f"{k}_b")
+    work = date.fromisoformat(F.cash_work_date())
+    cur_d = date.fromisoformat(v[1])
+    d = c3.date_input("التاريخ", cur_d, key=f"{k}_d", format="YYYY-MM-DD", max_value=max(work, cur_d))
+    c1, c2 = st.columns(2)
+    cats = list(dict.fromkeys([F.CAT_PARTNER, F.CAT_EXPENSE, F.CAT_ASSET, F.CAT_EMPLOYEE, v[3]]))
+    cat = c1.selectbox("التصنيف", cats, index=cats.index(v[3]), key=f"{k}_c")
+    parties = dict(_voucher_parties(cat))
+    cur = (v[4], v[5])
+    if cat == v[3] and _match_party(parties, cur) is None:
+        parties = {cur: f"{v[4] or ''} {v[5] or ''}".strip() or "-", **parties}
+    plist = list(parties)
+    hit = _match_party(parties, cur) if cat == v[3] else None
+    party = c2.selectbox("الطرف / الحساب", plist, index=plist.index(hit) if hit in plist else None, key=f"{k}_p_{cat}",
+                         format_func=parties.get, placeholder="ابحث بالاسم أو الكود")
+    alloc = "keep"
+    if cat == F.CAT_PARTNER and party and party[0]:
+        invs = _open_invoices("sales" if t_type == "قبض" else "purchase", party[0])
+        linked = n_links or v[8]
+        choices = ["keep", None, *invs]
+        alloc = st.selectbox("ربط السند بالفواتير", choices, key=f"{k}_a_{t_type}_{party[0]}",
+                             format_func=lambda o: ("إبقاء الربط الحالي" if linked else "بدون ربط (كما هو)") if o == "keep" else
+                             "بدون فاتورة محددة (دفعة على الحساب)" if o is None else invs[o][0])
+    c1, c2 = st.columns([1, 2])
+    amount = c1.number_input("المبلغ", min_value=0.0, value=float(v[6]), step=100.0, format="%.2f", key=f"{k}_m")
+    desc = c2.text_input("البيان", v[7], key=f"{k}_n")
+    if st.button("💾 حفظ التعديل بنفس رقم السند", type="primary", key=f"{k}_go", disabled=not party):
+        ok, left = run_safe(F.edit_voucher, tid, t_type, d.isoformat(), bank, cat, party, amount, desc, alloc)
+        if ok:
+            _done(f"تم تعديل السند رقم {tid} وإعادة ترحيل أثره." + (f" تحت الحساب: {money(left)} ر.س" if left > 0.005 else ""))
+
+
+def journal_edit_form(eid, ctx):
+    with F.db() as conn:
+        h = conn.execute("SELECT entry_date, COALESCE(description,'') FROM journal_entries WHERE entry_id=?", (eid,)).fetchone()
+        rows = conn.execute("SELECT account_code, account_name, debit, credit, COALESCE(memo,'') FROM journal_lines "
+                            "WHERE entry_id=? ORDER BY line_id", (eid,)).fetchall()
+        accs = conn.execute("SELECT account_code, account_name FROM chart_of_accounts WHERE COALESCE(is_group,0)=0 "
+                            "ORDER BY account_code").fetchall()
+    k = f"{ctx}_je_{eid}"
+    names = dict(accs)
+    for r in rows:
+        names.setdefault(r[0], r[1])
+    opts = {f"{c} - {n}": c for c, n in names.items()}
+    c1, c2 = st.columns([1, 2])
+    d = c1.date_input("التاريخ", date.fromisoformat(h[0]), key=f"{k}_d", format="YYYY-MM-DD")
+    desc = c2.text_input("البيان", h[1], key=f"{k}_n")
+    df = pd.DataFrame([dict(acc=f"{r[0]} - {names[r[0]]}", debit=float(r[2] or 0), credit=float(r[3] or 0), memo=r[4])
+                       for r in rows])
+    ed = grid_editor(df, key=f"{k}_ed", num_rows="dynamic", alt=L("بنود القيد"),
+                        column_config={
+                            "acc": st.column_config.SelectboxColumn(L("الحساب"), options=list(opts), required=True, width="large"),
+                            "debit": st.column_config.NumberColumn(L("مدين"), min_value=0.0, format="%.2f"),
+                            "credit": st.column_config.NumberColumn(L("دائن"), min_value=0.0, format="%.2f"),
+                            "memo": st.column_config.TextColumn(L("البيان"))})
+    lines = []
+    for r in ed.to_dict("records"):
+        code = opts.get(_nz(r["acc"], ""))
+        if code:
+            lines.append((code, names[code], round(float(_nz(r["debit"], 0.0)), 2), round(float(_nz(r["credit"], 0.0)), 2),
+                          _nz(r["memo"], "")))
+    diff = round(sum(x[2] for x in lines) - sum(x[3] for x in lines), 2)
+    st.caption(f"{L('إجمالي المدين')}: {money(sum(x[2] for x in lines))}   |   {L('الفرق')}: {money(diff)}")
+    if st.button("💾 حفظ التعديل بنفس رقم القيد", type="primary", key=f"{k}_go", disabled=abs(diff) > 0.005):
+        ok, _ = run_safe(F.save_journal, d.isoformat(), desc, lines, eid)
+        if ok:
+            _done(f"تم تعديل القيد رقم {eid} وإعادة ترحيل أثره.", f"{k}_ed")
+
+
+def invoice_edit_form(kind, inv_id, ctx):
+    ok, res = run_safe(F.load_invoice, kind, inv_id)
+    if not ok:
+        return
+    sales, lines = kind == "sales", res[1]
+    c = F.FLOW[kind]
+    with F.db() as conn:
+        ref_col = "''" if sales else "COALESCE(supplier_ref,'')"
+        h = conn.execute(f"SELECT {c['idate']}, {c['pcode']}, {c['pname']}, COALESCE(notes,''), {ref_col}, subtotal, vat_amount "
+                         f"FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()
+    k = f"{ctx}_ie_{kind}_{inv_id}"
+    c1, c2 = st.columns([1, 2])
+    d = c1.date_input("تاريخ الفاتورة", date.fromisoformat(h[0]), key=f"{k}_d", format="YYYY-MM-DD")
+    with c2:
+        party = _party_picker(kind, (h[1], h[2]), f"{k}_p")
+    c1, c2 = st.columns(2)
+    notes = c1.text_input("ملاحظات", h[3], key=f"{k}_n")
+    head = dict(date=d.isoformat(), party=party, notes=notes)
     if not sales:
-        attachments_box("purchase", inv_id)
+        head["supplier_ref"] = c2.text_input("رقم فاتورة المورد", h[4], key=f"{k}_r")
+    svc = [] if sales or lines else F.service_lines(purchase_id=inv_id)
+    if lines:
+        new = lines_editor(lines, f"{k}_ed", "السعر" if sales else "التكلفة", discount=sales, dates=not sales)
+        call = (F.update_invoice, kind, inv_id, head, new)
+    elif svc:
+        new = _service_lines_editor(f"{k}_svc", svc)
+        call = (F.update_service_invoice, inv_id, head, new)
+    else:
+        st.caption("فاتورة مستوردة بالإجمالي (بلا بنود أصناف في النظام): تُعدَّل قيمتها وضريبتها.")
+        c1, c2 = st.columns(2)
+        sub = c1.number_input("قبل الضريبة", min_value=0.0, value=float(h[5]), format="%.2f", key=f"{k}_s")
+        vat = c2.number_input("الضريبة", min_value=0.0, value=float(h[6]), format="%.2f", key=f"{k}_v")
+        call = (F.edit_invoice_totals, kind, inv_id, head, sub, vat)
+    if st.button("💾 حفظ التعديل بنفس رقم الفاتورة", type="primary", key=f"{k}_go"):
+        ok, total = run_safe(*call)
+        if ok:
+            _done(f"تم تعديل الفاتورة {F.invoice_number(kind, inv_id)}. الإجمالي الجديد: {money(total)} ر.س", f"{k}_ed", f"{k}_svc")
 
 
-def attachments_box(doc_type, doc_id):
-    """مرفقات المستند: عرض الصور مباشرة، تنزيل الملفات، ورفع ملفات جديدة."""
+def order_edit_form(kind, oid, ctx):
+    ok, res = run_safe(F.load_order, kind, oid)
+    if not ok:
+        return
+    h, lines = res
+    if not lines:
+        st.caption("أمر خدمة: يُعدَّل من فاتورة الخدمة.")
+        return
+    k = f"{ctx}_oe_{kind}_{oid}"
+    c1, c2, c3 = st.columns([1, 1, 2])
+    d = c1.date_input("تاريخ الأمر", date.fromisoformat(h["date"]), key=f"{k}_d", format="YYYY-MM-DD")
+    exp = c2.date_input("موعد التنفيذ المتوقع", date.fromisoformat(h["expected"]) if h["expected"] else None, key=f"{k}_x",
+                        format="YYYY-MM-DD")
+    with c3:
+        party = _party_picker(kind, h["party"], f"{k}_p")
+    c1, c2 = st.columns(2)
+    reps = [""] + F.rep_names(include=h["rep"] or None)
+    rep = c1.selectbox("المندوب" if kind == "sales" else "المسؤول", reps, index=reps.index(h["rep"]) if h["rep"] in reps else 0,
+                       key=f"{k}_rep", format_func=lambda x: x or "—")
+    notes = c2.text_input("ملاحظات", h["notes"], key=f"{k}_n")
+    new = lines_editor(lines, f"{k}_ed", "السعر" if kind == "sales" else "التكلفة", discount=kind == "sales")
+    if st.button("💾 حفظ التعديل بنفس رقم الأمر", type="primary", key=f"{k}_go"):
+        ok, _ = run_safe(F.update_order, kind, oid, dict(date=d.isoformat(), expected=exp.isoformat() if exp else None,
+                                                         party=party, rep=rep, notes=notes), new)
+        if ok:
+            _done(f"تم تعديل الأمر رقم {oid}.", f"{k}_ed")
+
+
+def fulfil_edit_form(kind, fid, ctx):
+    ok, res = run_safe(F.load_fulfilment, kind, fid)
+    if not ok:
+        return
+    h, lines = res
+    if h["invoice_id"]:
+        st.caption("الإذن مفوتر: عدّل الفاتورة ويتعدل الإذن معها.")
+        return
+    k = f"{ctx}_fe_{kind}_{fid}"
+    c1, c2 = st.columns(2)
+    d = c1.date_input("التاريخ", date.fromisoformat(h["date"]), key=f"{k}_d", format="YYYY-MM-DD")
+    notes = c2.text_input("ملاحظات", h["notes"], key=f"{k}_n")
+    new = lines_editor(lines, f"{k}_ed", "السعر" if kind == "sales" else "التكلفة", discount=kind == "sales",
+                       dates=kind != "sales", fixed_items=True)
+    if st.button("💾 حفظ التعديل بنفس رقم الإذن", type="primary", key=f"{k}_go"):
+        ok, _ = run_safe(F.update_fulfilment, kind, fid, d.isoformat(), notes, new)
+        if ok:
+            _done(f"تم تعديل الإذن رقم {fid} وتحديث المخزن.", f"{k}_ed")
+
+
+def return_form(kind, inv_id, ctx, return_no=None):
+    """مرتجع من فاتورة: كاملة أو جزء أو بند/كمية محددة. return_no: تعديل سند قائم بنفس رقمه."""
+    ok, data = run_safe(F.returnable_lines, kind, inv_id, return_no)
+    if not ok:
+        return
+    rows = data["rows"]
+    if not rows:
+        st.info("لا توجد بنود أصناف مسجلة لهذه الفاتورة، فلا يمكن عمل مرتجع أصناف منها. للتخفيض المالي استخدم إشعار الخصم.")
+        return
+    if not any(r["remaining"] > 0.0005 for r in rows):
+        st.success("تم إرجاع كل أصناف هذه الفاتورة.")
+        return
+    cur = F.load_return_group(return_no) if return_no else None
+    k = f"{ctx}_rt_{kind}_{inv_id}_{return_no or 'new'}"
+    state = f"{k}_plan"
+    plan, ver = st.session_state.get(state) or ({r[7]: r[3] for r in cur["rows"]} if cur else {}, 0)
+    if data["source"]:
+        st.caption(f"{L('بنود الفاتورة من')}: {data['source']}")
+    with st.container(horizontal=True):
+        if st.button("↩️ إرجاع الفاتورة كاملة", key=f"{k}_all"):
+            plan, ver = {r["key"]: r["remaining"] for r in rows if r["ok"]}, ver + 1
+        if st.button("مسح الكميات", key=f"{k}_none", type="tertiary"):
+            plan, ver = {}, ver + 1
+    st.session_state[state] = (plan, ver)
+    df = pd.DataFrame([dict(key=r["key"], code=r["sku"], name=r["name"], unit=r["unit"], qty=r["qty"], returned=r["returned"],
+                            remaining=r["remaining"], value=r["value"], back=float(plan.get(r["key"], 0.0))) for r in rows])
+    num = st.column_config.NumberColumn
+    ed = grid_editor(df, key=f"{k}_ed_{ver}", alt=L("بنود المرتجع"),
+                        disabled=["code", "name", "unit", "qty", "returned", "remaining", "value"],
+                        column_config={"key": None, "code": L("الكود"), "name": L("الصنف"), "unit": L("الوحدة"),
+                                       "qty": num(L("كمية الفاتورة"), format="%.3f"),
+                                       "returned": num(L("سبق إرجاعه"), format="%.3f"),
+                                       "remaining": num(L("المتاح للإرجاع"), format="%.3f"),
+                                       "value": num(L("قيمته قبل الضريبة"), format="%.2f"),
+                                       "back": num(L("الكمية المرتجعة"), min_value=0.0, format="%.3f")})
+    picked, sub, vat = {}, 0.0, 0.0
+    by = {r["key"]: r for r in rows}
+    for r in ed.to_dict("records"):
+        q, x = float(_nz(r["back"], 0.0)), by[r["key"]]
+        if q > 0:
+            picked[r["key"]] = q
+            share = min(q / x["remaining"], 1.0) if x["remaining"] > 0 else 0.0
+            sub, vat = sub + x["value"] * share, vat + x["vat"] * share
+    c1, c2 = st.columns([1, 2])
+    d = c1.date_input("تاريخ المرتجع", date.fromisoformat(cur["date"]) if cur else date.today(), key=f"{k}_d",
+                      format="YYYY-MM-DD", max_value=date.today())
+    notes = c2.text_input("ملاحظات", cur["notes"] if cur else "", key=f"{k}_n")
+    st.caption(f"{L('قبل الضريبة')}: {money(sub)}   |   {L('الضريبة')}: {money(vat)}   |   {L('الإجمالي')}: "
+               f"{money(sub + vat)} {L('ر.س')}")
+    if st.button("💾 حفظ المرتجع وترحيله", type="primary", key=f"{k}_go", disabled=not picked):
+        ok, res = run_safe(F.save_invoice_return, kind, inv_id, d.isoformat(), picked, notes, return_no)
+        if ok:
+            _done(f"تم حفظ المرتجع رقم {res[0]} بإجمالي {money(res[1])} ر.س" +
+                  (f" — تحول {money(res[2])} من المسدد إلى دفعة تحت الحساب." if res[2] > 0.005 else ""), state, f"ret_inv_{kind}")
+
+
+def return_delete_box(return_no, ctx):
+    if not can("modify"):
+        return
+    with st.popover("🗑️ حذف المرتجع"):
+        st.caption("يعود المخزون ورصيد الطرف والفاتورة كما كانت قبل المرتجع.")
+        if st.button("تأكيد الحذف", type="primary", key=f"{ctx}_rdel_{return_no}"):
+            ok, _ = run_safe(F.delete_return_group, return_no)
+            if ok:
+                _done(f"تم حذف المرتجع رقم {return_no}.")
+
+
+def discount_cancel_box(did, kind, ctx):
+    """إلغاء إشعار خصم مع السبب (المدير أو من مُنح صلاحية الإلغاء صراحة)."""
+    if not F.can_cancel_discount(kind, U()):
+        st.caption("إلغاء الإشعار متاح للمدير ولمن لديه صلاحية «إلغاء إشعار».")
+        return
+    with st.popover("🚫 إلغاء الإشعار"):
+        st.caption("يُزال أثره من رصيد الطرف وكشف الحساب والفاتورة والضريبة والقيد، ويُحفظ في سجل الإشعارات الملغاة.")
+        reason = st.text_input("سبب الإلغاء", key=f"{ctx}_dcr_{did}", placeholder="مثال: مرفوض من المدير")
+        if st.button("تأكيد إلغاء الإشعار", type="primary", key=f"{ctx}_dcx_{did}"):
+            ok, res = run_safe(F.cancel_post_discount, did, reason)
+            if ok:
+                _done(f"تم إلغاء الإشعار {'، '.join(str(x) for x in res[0])} بإجمالي {money(res[1])} ر.س", f"disc_mode_{kind}",
+                      "dr_pick", f"disc_print_{kind}")
+
+
+def cancelled_discounts_box(kind, key):
+    rows = F.list_cancelled_discounts(kind)
+    if rows:
+        with st.expander(f"🚫 {L('سجل الإشعارات الملغاة')} ({len(rows)})", key=key):
+            table(pd.DataFrame([(r[0], "عميل" if r[1] == "sales" else "مورد", r[2], f"{r[3]} - {r[4]}", r[5] or "-", *r[6:])
+                                for r in rows],
+                               columns=["رقم الإشعار", "النوع", "التاريخ", "الطرف", "الفاتورة", "الإجمالي", "سبب الإلغاء",
+                                        "ألغاه", "وقت الإلغاء"]), money_cols=["الإجمالي"])
+
+
+def invoice_actions(kind, inv_id, ctx):
+    """أسفل تفاصيل الفاتورة: إشعاراتها ومرتجعاتها، مرتجع جديد، والتعديل المباشر."""
+    with F.db() as conn:
+        discs = conn.execute("SELECT discount_id, discount_no, discount_date, total_amount FROM post_discounts WHERE kind=? AND "
+                             "invoice_id=? ORDER BY discount_id", (kind, inv_id)).fetchall()
+        rets = {}
+        for r in F.invoice_returns(conn, kind, inv_id):
+            x = rets.setdefault(r[1], [r[2], 0.0, 0.0])
+            x[1], x[2] = x[1] + r[5], x[2] + r[8]
+    for did, no, d, total in discs:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"🏷️ {L('إشعار خصم')} **{no}** • {d} • {money(total)} {L('ر.س')}")
+            discount_cancel_box(did, kind, ctx)
+    for no, (d, q, total) in rets.items():
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"↩️ {L('مرتجع')} **{no}** • {d} • {q:g} • {money(total)} {L('ر.س')}")
+            return_delete_box(no, ctx)
+        if is_editor():
+            box = lazy_expander(f"✏️ {L('تعديل المرتجع')} {no}", f"{ctx}_x_re_{no}")
+            if box.open:
+                with box:
+                    return_form(kind, inv_id, ctx, no)
+    svc = kind == "purchase" and bool(F.service_lines(purchase_id=inv_id))
+    if can("returns") and not svc:
+        box = lazy_expander("↩️ مرتجع من هذه الفاتورة (كاملة / جزء / بند محدد)", f"{ctx}_x_rt_{kind}_{inv_id}")
+        if box.open:
+            with box:
+                return_form(kind, inv_id, ctx)
+    if is_editor():
+        box = lazy_expander("✏️ تعديل مباشر بنفس الرقم", f"{ctx}_x_ie_{kind}_{inv_id}")
+        if box.open:
+            with box:
+                invoice_edit_form(kind, inv_id, ctx)
+
+
+def returns_section(kind):
+    """↩️ المرتجعات: اختيار فاتورة ثم بنودها، وسجل المرتجعات."""
+    sales, c = kind == "sales", F.FLOW[kind]
+    with F.db() as conn:
+        svc = "" if sales else "WHERE COALESCE(invoice_kind,'')<>'service' "
+        invs = {r[0]: r for r in conn.execute(f"SELECT {c['iid']}, COALESCE(invoice_no, {c['iid']}), {c['idate']}, {c['pcode']}, "
+                                              f"{c['pname']}, total_amount FROM {c['inv']} {svc}ORDER BY {c['idate']} DESC, "
+                                              f"{c['iid']} DESC")}
+        rows = conn.execute("SELECT MIN(return_id), COALESCE(return_no, 'قديم-' || return_id), return_date, party_code, party_name, "
+                            "COUNT(*), SUM(quantity), SUM(subtotal), SUM(vat_amount), SUM(total_amount), MAX(invoice_id) "
+                            "FROM returns_invoices WHERE return_type=? GROUP BY COALESCE(return_no, 'قديم-' || return_id) "
+                            "ORDER BY return_date DESC, MIN(return_id) DESC",
+                            (F.SALES_RETURN if sales else F.PURCHASE_RETURN,)).fetchall()
+    st.markdown("#### ↩️ مرتجع جديد من فاتورة")
+    pick = st.selectbox("الفاتورة", list(invs), index=None, key=f"ret_inv_{kind}",
+                        placeholder="ابحث برقم الفاتورة أو اسم الطرف",
+                        format_func=lambda i: f"{invs[i][1]} • {invs[i][2]} • {invs[i][3]} {invs[i][4]} • {money(invs[i][5])}")
+    if pick:
+        return_form(kind, pick, "sec")
+    st.markdown("#### 📋 سجل المرتجعات")
+    table(pd.DataFrame([(r[1], r[2], f"{r[3]} - {r[4]}", str(invs[r[10]][1]) if r[10] in invs else "-", *r[5:10]) for r in rows],
+                       columns=["رقم المرتجع", "التاريخ", "العميل" if sales else "المورد", "الفاتورة", "البنود", "الكمية",
+                                "قبل الضريبة", "الضريبة", "الإجمالي"]),
+          money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], qty_cols=["الكمية"],
+          quick_view=[{"t": "return", "id": r[0]} for r in rows], qv_key=f"ret_tbl_{kind}")
+
+
+STMT_PX = {"البيان": 190, "حالة السداد": 150}
+
+
+def statement_steps(keys):
+    """خطوة المعاينة السريعة لكل سطر في كشف الحساب."""
+    out = []
+    for k in keys:
+        t = k[0] if k else None
+        out.append({"t": "invoice", "k": t, "id": k[1]} if t in ("sales", "purchase") else
+                   {"t": {"cash": "voucher"}.get(t, t), "id": k[1]} if t in ("cash", "discount", "return") else None)
+    return out
+
+
+# أنواع المستند المرفق بالسند (تُحفظ مع المرفق وتظهر في قائمته)
+ATTACH_KINDS = ["سند قبض", "سند صرف", "تحويل بنكي", "فاتورة", "مستند داعم آخر"]
+
+
+DOC_TYPES = [t.lstrip(".") for t in F.ATTACH_EXTS]
+
+
+def _doc_step(doc_type, doc_id):
+    """خطوة المعاينة السريعة لمستند عليه مرفقات."""
+    inv, ful = {"purchase": "purchase", "sales": "sales"}, {"receipt": "purchase", "delivery": "sales"}
+    if doc_type in inv:
+        return {"t": "invoice", "k": inv[doc_type], "id": doc_id}
+    if doc_type in ful:
+        return {"t": "ful", "k": ful[doc_type], "id": doc_id}
+    return {"t": doc_type, "id": doc_id}
+
+
+def gl_doc_step(doc):
+    """خطوة المعاينة لمستند سطر في الدفتر العام («نوع المصدر:رقمه»)، أو None لو بلا مستند."""
+    src, _, i = str(doc or "").partition(":")
+    t = {"journal": "journal", "voucher": "voucher", "return": "return", "asset": "asset", "sales_invoice": "sales",
+         "purchase_invoice": "purchase", "delivery": "delivery", "receipt": "receipt"}.get(src)
+    return _doc_step(t, int(i)) if t and i.isdigit() else None
+
+
+def save_uploads(doc_type, doc_id, files, kind=""):
+    """يحفظ الملفات المرفوعة على المستند. يرجع نص الأخطاء (فارغ = كلها حُفظت) دون التأثير على المستند المحفوظ."""
+    bad = []
+    for f_ in files or []:
+        try:
+            F.add_attachment(doc_type, doc_id, f_.name, f_.getvalue(), U()["username"], kind)
+        except (F.UserError, OSError) as e:
+            bad.append(f"{f_.name}: {e}")
+    return " | ".join(bad)
+
+
+def attachment_row(a, ctx, source=""):
+    """سطر مرفق واحد: الاسم، التنزيل، والمعاينة (الصورة داخل الصفحة، وغيرها في برنامجه على نفس الجهاز)."""
+    key = f"{ctx}_{a['id']}"
+    c1, c2, c3 = st.columns([4, 1, 1], vertical_alignment="center")
+    c1.caption((f"**{L(a['notes'])}** • " if a["notes"] else "") + (f"{L(source)} • " if source else "")
+               + f"{a['name']} • {a['size'] / 1024:,.1f} KB • {a['by'] or '-'} • {a['at']}")
+    c2.download_button("⬇️ تنزيل", lambda: F.get_attachment(a["id"])[2], file_name=a["name"],
+                       mime=a["mime"] or "application/octet-stream", key=f"att_dl_{key}", width="stretch", on_click="ignore")
+    image = a["mime"] in ("image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp")
+    if image:
+        if c3.toggle("👁️ معاينة", key=f"att_pv_{key}"):
+            ok, res = run_safe(F.get_attachment, a["id"])
+            if ok:
+                st.image(res[2], width=640, alt=a["name"])
+    elif can_open_locally() and c3.button("📂 فتح", key=f"att_open_{key}", width="stretch",   # المتصفح يحجب PDF داخل الصفحة
+                                          help="يفتح الملف مباشرة في برنامجه (Excel / PDF) على هذا الجهاز"):
+        ok, res = run_safe(F.get_attachment, a["id"])
+        if ok:
+            run_safe(open_locally, res[2], a["name"])
+
+
+def attachments_box(doc_type, doc_id, ctx="pg"):
+    """مرفقات المستند والمستندات المرتبطة به (الفاتورة وأذونها وسداداتها، السند وفواتيره، القيد ومصدره) + رفع ملفات.
+    ctx يميز مكان العرض (الصفحة / النافذة) حتى لا تتكرر مفاتيح العناصر."""
     st.markdown("#### 📎 المرفقات (المستند الأصلي / المستندات المؤيدة)")
-    for aid, name, size, mime, by, at in F.list_attachments(doc_type, doc_id):
-        _n, _m, data = F.get_attachment(aid)
-        c1, c2 = st.columns([3, 1])
-        c1.caption(f"{name} • {size / 1024:,.1f} KB • {by or '-'} • {at}")
-        c2.download_button("⬇️ فتح / تنزيل", data, file_name=name, mime=mime, key=f"att_dl_{aid}")
-        if (mime or "").startswith("image/"):
-            st.image(data, width=420)
-    up = st.file_uploader("رفع صورة أو PDF", type=[e.lstrip(".") for e in F.ATTACH_EXTS], key=f"att_up_{doc_type}_{doc_id}",
-                          accept_multiple_files=True)
-    if up and st.button("📤 حفظ المرفقات", key=f"att_save_{doc_type}_{doc_id}", type="primary"):
-        for f_ in up:
-            run_safe(F.add_attachment, doc_type, doc_id, f_.name, f_.getvalue(), U()["username"])
-        st.session_state.pop(f"att_up_{doc_type}_{doc_id}", None)
-        st.rerun()
+    if doc_type == "return":
+        with F.db() as conn:
+            doc_id = F.return_attach_id(conn, doc_id)
+    docs = F.linked_documents(doc_type, doc_id)
+    near = ("receipt", "delivery") if doc_type in ("purchase", "sales") else ()
+    files = F.attachments_of([d for d in docs if d == (doc_type, doc_id) or d[0] in near or _step_allowed(_doc_step(*d))])
+    ctx = f"{ctx}_{doc_type}_{doc_id}"
+    if not files:
+        st.caption("لا توجد ملفات مرفقة.")
+    for a_ in files:
+        own = a_["doc"] == (doc_type, doc_id)
+        attachment_row(a_, ctx, "" if own else _step_label(_doc_step(*a_["doc"])))
+    kind = st.selectbox("نوع المستند المرفق", ATTACH_KINDS, index=None, key=f"att_kind_{ctx}",
+                        placeholder="اختياري") if doc_type == "voucher" else None
+    up = st.file_uploader("رفع صورة أو PDF", type=DOC_TYPES, key=f"att_up_{ctx}", accept_multiple_files=True)
+    if up and st.button("📤 حفظ المرفقات", key=f"att_save_{ctx}", type="primary"):
+        if U():
+            F.set_current_user(U()["username"], "web", U())
+        bad = save_uploads(doc_type, doc_id, up, kind or "")
+        if bad:
+            st.error(bad)
+        else:
+            st.session_state.pop(f"att_up_{ctx}", None)
+            st.rerun()
 
+
+def attachments_archive():
+    """البحث عن أي مستند بكوده وعرض ملفاته. بلا كود: كل المستندات التي عليها مرفقات."""
+    q = st.text_input("كود القيد أو المستند", key="arc_q", placeholder="قيد-401 / سند-55 / 26000492 / AST-001",
+                      help="رقم القيد أو السند أو الفاتورة أو فاتورة المورد أو الإذن أو الإشعار أو المرتجع أو الأصل")
+    ok, docs = run_safe(F.find_documents, q)
+    if not ok:
+        return
+    docs = [d for d in docs if _step_allowed(_doc_step(d["type"], d["id"]))]
+    if not docs:
+        st.info("لا يوجد مستند بهذا الكود." if q.strip() else "لا توجد مستندات عليها مرفقات بعد.")
+        return
+    st.caption("👁️ العين تفتح المستند. اختر الصف لعرض ملفاته وملفات المستندات المرتبطة به.")
+    sel = table(pd.DataFrame([(d["no"], F.ATTACH_DOCS[d["type"]][2], d["date"], d["text"], d["files"] or "-") for d in docs],
+                             columns=["الكود", "النوع", "التاريخ", "البيان", "المرفقات"]),
+                select_key="arc_tbl", height=min(360, 60 + 35 * len(docs)),
+                quick_view=[_doc_step(d["type"], d["id"]) for d in docs])
+    d = docs[0] if len(docs) == 1 else _picked(docs, sel)
+    if d:
+        st.markdown(f"##### {d['no']} — {L(F.ATTACH_DOCS[d['type']][2])}")
+        attachments_box(d["type"], d["id"], "arc")
 
 def show_invoice_lines(kind, inv_id):
     with F.db() as conn:
@@ -1587,7 +2178,10 @@ def discount_section(kind):
             "يوزع الخصم على أصناف الفاتورة ويخفض متوسط تكلفتها (وما يخص بضاعة سبق بيعها يظهر خصماً مكتسباً)، "
             "و«خصم مباشر» يُسجَّل خصماً مكتسباً بقائمة الدخل.")
     records = F.list_post_discounts(kind)
-    can_mod = can("modify")
+    can_mod = is_editor()   # تعديل إشعار بنفس رقمه: المدير الرئيسي فقط
+    want = st.session_state.pop(f"_disc_edit_{kind}", None)
+    if can_mod and any(r[0] == want for r in records):
+        st.session_state[f"disc_mode_{kind}"] = want
     labels = {r[0]: f"{r[1]} | {r[3]} | {r[5]} | {money(r[10])}" for r in records}
     edit_id = None
     if can_mod and records:
@@ -1687,13 +2281,7 @@ def discount_section(kind):
                     st.rerun()
     with b2:
         if edit_id:
-            confirm = st.checkbox("تأكيد حذف الإشعار", key=f"disc_delc_{sfx}")
-            if st.button("🗑️ حذف الإشعار", disabled=not confirm, key=f"disc_del_{sfx}", width="stretch"):
-                ok, _ = run_safe(F.delete_post_discount, edit_id, allow_closed=U()["is_admin"])
-                if ok:
-                    flash("تم حذف الإشعار وإعادة الأرصدة والتكلفة وحذف قيده الآلي.")
-                    st.session_state.pop(f"disc_mode_{kind}", None)
-                    st.rerun()
+            discount_cancel_box(edit_id, kind, "ed")
     if rec and rec_lines:
         st.markdown("**توزيع الخصم على الأصناف**")
         table(pd.DataFrame([(c, n, a, ap, a - ap) for c, n, a, ap in rec_lines],
@@ -1711,11 +2299,13 @@ def discount_section(kind):
     table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي", "خُفّض من المخزون"])
     if records:
         st.caption(f"عدد الإشعارات: {len(records)}   |   الإجمالي شامل الضريبة: {money(sum(r[10] for r in records))} ر.س")
-        pr = st.selectbox("🖨️ طباعة إشعار", [r[0] for r in records], format_func=lambda v: labels[v],
+        pr = st.selectbox("🖨️ طباعة أو إلغاء إشعار", [r[0] for r in records], format_func=lambda v: labels[v],
                           key=f"disc_print_{kind}")
         if pr:
             download_on_demand("الإشعار الدائن PDF" if sales else "إشعار خصم المورد PDF", f"dn_{pr}",
                                F.build_post_discount_pdf, ".pdf", "application/pdf", f"credit_note_{pr}.pdf", pr)
+            discount_cancel_box(pr, kind, "sec")
+    cancelled_discounts_box(kind, f"disc_cancelled_{kind}")
 
 
 def go_to(page, **state):
@@ -1898,6 +2488,8 @@ def page_flow(kind):
         views.append(("unbilled", "📋 غير المفوتر (مبيعات + مشتريات)"))
     if can(f"{kind}.discount"):
         views.append(("disc", "🏷️ تسجيل خصم لاحق / إشعار دائن"))
+    if can("returns"):
+        views.append(("ret", "↩️ المرتجعات"))
     if not sales and (can("purchase.invoices") or can("purchase.orders_create")):
         views.append(("svc", "🧰 فواتير الخدمات (مصروفات)"))
     if not views:
@@ -1928,29 +2520,36 @@ def page_flow(kind):
         unbilled_section(kind)
     elif view == "svc":
         services_section()
+    elif view == "ret":
+        returns_section(kind)
     else:
         discount_section(kind)
 
 
 # ---------- 🧰 فواتير الخدمات من الموردين (بدون أصناف ولا مخزن)
-def _service_lines_editor(key):
+def _service_lines_editor(key, existing=()):
     """محرر بنود الخدمة: حساب المصروف (من الدليل) + البيان + القيمة قبل الضريبة + خاضع للضريبة. يرجع (البنود، الإجماليات)."""
-    accs = F.expense_accounts()
+    accs = F.service_accounts()
     labels = [f"{c} - {n}" for c, n in accs]
-    base = pd.DataFrame([dict(حساب_المصروف="", البيان="", القيمة=0.0, ضريبة=True)])
+    for c, n, *_ in existing:
+        if f"{c} - {n}" not in labels and not any(t.startswith(f"{c} - ") for t in labels):
+            labels.append(f"{c} - {n}")
+    base = pd.DataFrame([dict(حساب_المصروف=next(t for t in labels if t.startswith(f"{r[0]} - ")), البيان=r[2],
+                              القيمة=float(r[3]), ضريبة=r[4] > 0.005) for r in existing]
+                        or [dict(حساب_المصروف="", البيان="", القيمة=0.0, ضريبة=True)])
     ed = st.data_editor(base, key=key, num_rows="dynamic", hide_index=True, width="stretch",
                         column_config={
                             "حساب_المصروف": st.column_config.SelectboxColumn(
                                 "نوع الخدمة / حساب المصروف", options=labels, required=True, width="large",
-                                help="كل حسابات المصروفات في الدليل: إيجار مخزن، إيجار عربيات ونقل، صيانة، أي خدمة أخرى"),
+                                help="كل حسابات المصروفات في الدليل، وحسابات الأصول الثابتة (12xxx) فيُضاف الأصل لسجل الأصول تلقائياً"),
                             "البيان": st.column_config.TextColumn("البيان", width="medium"),
                             "القيمة": st.column_config.NumberColumn("القيمة قبل الضريبة (SAR)", min_value=0.0, format="%.2f"),
                             "ضريبة": st.column_config.CheckboxColumn("خاضع لضريبة 15%")})
     lines = []
-    for r in ed.itertuples():
-        acc = (r.حساب_المصروف or "").split(" - ")[0].strip()
-        if acc or (r.القيمة or 0) > 0:
-            lines.append(dict(account=acc, description=r.البيان or "", amount=float(r.القيمة or 0), vat=bool(r.ضريبة)))
+    for r in ed.itertuples():   # الخلايا الفارغة قد تكون None أو NaN
+        acc, amt = _nz(r.حساب_المصروف, "").split(" - ")[0].strip(), float(_nz(r.القيمة, 0.0))
+        if acc or amt > 0:
+            lines.append(dict(account=acc, description=_nz(r.البيان, ""), amount=amt, vat=bool(_nz(r.ضريبة, False))))
     sub = round(sum(l["amount"] for l in lines), 2)
     vat = round(sum(round(l["amount"] * F.VAT_RATE, 2) for l in lines if l["vat"]), 2)
     m = st.columns(3)
@@ -1980,10 +2579,15 @@ def services_section():
             ref = c3.text_input("رقم فاتورة المورد", key="svc_ref")
             lines = _service_lines_editor("svc_lines")
             notes = st.text_input("ملاحظات", key="svc_notes")
+            up = st.file_uploader("📎 فاتورة المورد (صورة أو PDF)", type=DOC_TYPES, accept_multiple_files=True, key="svc_files",
+                                  help="تُربط بالفاتورة وقيدها المحاسبي وتظهر معهما في كل الشاشات")
             if st.button("💾 حفظ فاتورة الخدمة", type="primary", key="svc_save", disabled=not sup):
                 ok, res = run_safe(F.save_service_invoice, d.isoformat(), (sup, sups[sup]), lines, notes, ref)
                 if ok:
-                    for k in ("svc_lines", "svc_notes", "svc_ref"):
+                    bad = save_uploads("purchase", res[0], up)
+                    if bad:
+                        flash(bad, "warning")
+                    for k in ("svc_lines", "svc_notes", "svc_ref", "svc_files"):
                         st.session_state.pop(k, None)
                     flash(f"تم حفظ فاتورة الخدمة {F.invoice_number('purchase', res[0])} بإجمالي {money(res[1])} ر.س "
                           "وترحيلها للمصروفات وحساب المورد.")
@@ -2018,9 +2622,15 @@ def services_section():
                     table(pd.DataFrame(F.service_lines(order_id=oid), columns=["حساب المصروف", "اسم الحساب", "البيان",
                                                                               "قبل الضريبة", "الضريبة", "الإجمالي"]),
                           money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], height=180)
+                up2 = st.file_uploader("📎 فاتورة المورد (صورة أو PDF)", type=DOC_TYPES, accept_multiple_files=True,
+                                       key="svco_files")
                 if st.button("🧾 إصدار فاتورة الخدمة من الأمر", type="primary", key="svco_inv", disabled=not oid):
                     ok, res = run_safe(F.save_service_invoice, d2.isoformat(), None, None, "", ref2, oid)
                     if ok:
+                        bad = save_uploads("purchase", res[0], up2)
+                        if bad:
+                            flash(bad, "warning")
+                        st.session_state.pop("svco_files", None)
                         flash(f"تم إصدار فاتورة الخدمة {F.invoice_number('purchase', res[0])} من الأمر {oid}.")
                         chain_open({"t": "invoice", "k": "purchase", "id": res[0]})
                         st.rerun()
@@ -2029,8 +2639,11 @@ def services_section():
             rows = conn.execute("SELECT purchase_id, COALESCE(invoice_no, purchase_id), purchase_date, supplier_code || ' - ' || "
                                 "supplier_name, COALESCE(order_id,''), subtotal, vat_amount, total_amount, status "
                                 "FROM purchase_invoices WHERE invoice_kind='service' ORDER BY purchase_id DESC LIMIT 300").fetchall()
-        df = pd.DataFrame([r[1:] for r in rows], columns=["رقم الفاتورة", "التاريخ", "المورد", "من أمر", "قبل الضريبة",
-                                                          "الضريبة", "الإجمالي", "الحالة"])
+        att = F.attachment_counts("purchase")
+        df = pd.DataFrame([tuple(r[1:]) + (f"📎 {att[r[0]]}" if att.get(r[0]) else "-",) for r in rows],
+                          columns=["رقم الفاتورة", "التاريخ", "المورد", "من أمر", "قبل الضريبة", "الضريبة", "الإجمالي", "الحالة",
+                                   "المرفقات"])
+        st.caption("👁️ العين تفتح الفاتورة ومرفقاتها.")
         table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"], height=360,
               quick_view=[{"t": "invoice", "k": "purchase", "id": r[0]} for r in rows], qv_key="svc_log")
 
@@ -2038,11 +2651,122 @@ def services_section():
 # ============================================================
 # المخزون وكارت الصنف
 # ============================================================
+def stock_count_tab():
+    """📋 التسوية الجردية: إدخال الجرد الفعلي (يدوياً أو من ملف) ← معاينة الفروق ← اعتماد الكميات والقيد."""
+    if not can("modify"):
+        st.info("اعتماد التسوية الجردية يحتاج صلاحية التعديل. يمكنك عرض التسويات السابقة.")
+    else:
+        _stock_count_entry()
+    counts = F.list_stock_counts()
+    st.markdown("#### 🗃️ التسويات السابقة")
+    if not counts:
+        st.caption("لا توجد تسويات جردية بعد.")
+        return
+    sel = table(pd.DataFrame([(c["no"], c["date"], c["items"], c["diffs"], c["shortage"], c["surplus"], c["entry_id"] or "-",
+                               c["user"], c["notes"]) for c in counts],
+                             columns=["رقم التسوية", "التاريخ", "أصناف مجرودة", "أصناف بفروق", "عجز جردي", "زيادة جردية",
+                                      "القيد", "المستخدم", "ملاحظات"]),
+                money_cols=["عجز جردي", "زيادة جردية"], select_key="sc_tbl")
+    c = _picked(counts, sel)
+    if not c:
+        st.caption("اختر تسوية لعرض بنودها.")
+        return
+    table(pd.DataFrame(F.stock_count_lines(c["id"]), columns=["الكود", "الصنف", "الوحدة", "الرصيد الدفتري", "الكمية الفعلية",
+                                                              "الفرق", "التكلفة", "قيمة الفرق"]),
+          qty_cols=["الرصيد الدفتري", "الكمية الفعلية", "الفرق"], money_cols=["التكلفة", "قيمة الفرق"])
+    with st.container(horizontal=True):
+        if c["entry_id"] and can("journal") and st.button("👁️ عرض القيد", key="sc_jv"):
+            chain_open({"t": "journal", "id": c["entry_id"]})
+        if is_editor():
+            with st.popover("🗑️ إلغاء التسوية"):
+                st.caption("تعود الكميات للرصيد الدفتري ويُحذف قيد التسوية.")
+                if st.button("تأكيد الإلغاء", type="primary", key=f"sc_del_{c['id']}"):
+                    ok, _ = run_safe(F.delete_stock_count, c["id"])
+                    if ok:
+                        _done(f"تم إلغاء التسوية {c['no']}.", "sc_tbl")
+
+
+def _stock_count_entry():
+    st.caption("أدخل الكمية الفعلية للأصناف التي جردتها فقط؛ الخانة الفارغة = لم يُجرد ولا يتغير. اكتب 0 لو الصنف غير موجود فعلياً.")
+    c1, c2, c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
+    d = c1.date_input("تاريخ الجرد", date.today(), key="sc_date", format="YYYY-MM-DD", max_value=date.today()).isoformat()
+    hide0 = c2.toggle("إخفاء الرصيد الصفري", key="sc_hide0", value=True)
+    up = c3.file_uploader("رفع قائمة الجرد Excel بعد تعبئتها (اختياري)", type=["xlsx"], key="sc_up")
+    book = F.stock_on_date(d)
+    with F.db() as conn:
+        info = {r[0]: r[1:] for r in conn.execute("SELECT item_code, item_name, COALESCE(unit,''), COALESCE(NULLIF(cost_price,0), "
+                                                  "last_purchase_price, 0) FROM inventory ORDER BY item_name, item_code")}
+    cur = st.session_state.setdefault("sc_cur", {})
+    unknown = []
+    if up is not None and st.session_state.get("sc_up_id") != up.file_id:
+        ok, vals = run_safe(F.read_stocktake_xlsx, up.getvalue())
+        if ok:
+            unknown = [c for c in vals if c not in info]
+            cur.update({c: v for c, v in vals.items() if c in info})
+            st.session_state["sc_up_id"] = up.file_id
+            st.session_state["sc_sig"] = None
+            st.success(f"{L('أصناف مقروءة من الملف')}: {len(vals) - len(unknown)}")
+    if unknown:
+        st.warning(f"{L('أكواد غير معرّفة بالمخزن تم تجاهلها')}: {'، '.join(unknown[:20])}")
+    # الكميات المدخلة تبقى عند تغيير التاريخ أو الإخفاء أو تغيّر الرصيد: تُبنى القائمة من جديد بها
+    sig = (d, hide0, hash(tuple(sorted(book.items()))))
+    if st.session_state.get("sc_sig") != sig:
+        st.session_state.update(sc_sig=sig, sc_plan=dict(cur), sc_ver=st.session_state.get("sc_ver", 0) + 1)
+    plan = st.session_state["sc_plan"]
+    codes = [c for c in info if not hide0 or abs(book.get(c, 0)) >= 0.0005 or c in plan]
+    if not codes:
+        st.caption("لا توجد أصناف.")
+        return
+    df = pd.DataFrame([dict(code=c, name=info[c][0], unit=info[c][1], book=book.get(c, 0.0), actual=plan.get(c)) for c in codes])
+    df["actual"] = pd.to_numeric(df["actual"])
+    num = st.column_config.NumberColumn
+    ed = grid_editor(df, key=f"sc_ed_{st.session_state['sc_ver']}", height=420,
+                        disabled=["code", "name", "unit", "book"], alt=L("التسوية الجردية"),
+                        column_config={"code": L("الكود"), "name": st.column_config.TextColumn(L("الصنف"), width="large"),
+                                       "unit": L("الوحدة"), "book": num(L("الرصيد الدفتري"), format="%.3f"),
+                                       "actual": num(L("الكمية الفعلية"), min_value=0.0, format="%.3f")})
+    shown = set(codes)
+    cur = {c: v for c, v in cur.items() if c not in shown}
+    cur.update({r["code"]: round(float(r["actual"]), 3) for r in ed.to_dict("records") if _nz(r["actual"]) is not None})
+    st.session_state["sc_cur"] = cur
+    if not cur:
+        return
+    diffs = [(c, info[c][0], book.get(c, 0.0), v, round(v - book.get(c, 0.0), 3)) for c, v in cur.items()]
+    diffs = [x for x in diffs if abs(x[4]) > 0.0005]
+    costs = {}
+    for c, name, _b, _v, diff in diffs:
+        if diff > 0 and not info[c][2]:
+            costs[c] = st.number_input(f"{L('تكلفة الوحدة')}: {c} - {name}", min_value=0.0, format="%.4f", key=f"sc_cost_{c}")
+    rows = [(c, n, b, v, x, round(x * (info[c][2] or costs.get(c) or 0.0), 2)) for c, n, b, v, x in diffs]
+    m = st.columns(4)
+    m[0].metric("أصناف مجرودة", len(cur))
+    m[1].metric("أصناف بفروق", len(rows))
+    m[2].metric("عجز جردي", money(-sum(r[5] for r in rows if r[5] < 0)))
+    m[3].metric("زيادة جردية", money(sum(r[5] for r in rows if r[5] > 0)))
+    if rows:
+        table(pd.DataFrame(rows, columns=["الكود", "الصنف", "الرصيد الدفتري", "الكمية الفعلية", "الفرق", "قيمة الفرق"]),
+              qty_cols=["الرصيد الدفتري", "الكمية الفعلية", "الفرق"], money_cols=["قيمة الفرق"])
+    st.caption("العجز: من ح/ عجز او زيادة المخزون إلى ح/ المخزون. الزيادة: بالعكس. الحسابان يُضبطان من الإعدادات ← حسابات الدفتر العام.")
+    notes = st.text_input("ملاحظات", key="sc_notes")
+    c1, c2 = st.columns(2)
+    sure = c1.checkbox("راجعت الفروق وأعتمد التسوية", key="sc_sure")
+    if c1.button("✅ اعتماد التسوية وترحيل القيد", type="primary", key="sc_go", disabled=not sure):
+        ok, res = run_safe(F.save_stock_count, d, cur, notes, costs)
+        if ok:
+            _done(f"تم اعتماد التسوية {res['no']}: عجز {money(res['shortage'])} وزيادة {money(res['surplus'])} ر.س",
+                  "sc_cur", "sc_sig", "sc_sure", "sc_notes")
+    if c2.button("مسح المدخلات", key="sc_clear", type="tertiary"):
+        st.session_state.update(sc_cur={}, sc_sig=None)
+        st.rerun()
+
+
 def page_inventory():
     header("🏭 المخزون وكارت الصنف")
-    t1, t2 = st.tabs(["📦 أرصدة الأصناف", "🗂️ كارت الصنف"])
+    t1, t2, t3 = st.tabs(["📦 أرصدة الأصناف", "🗂️ كارت الصنف", "📋 التسوية الجردية"])
     with t1:
-        q = st.text_input("بحث بالكود أو الاسم أو الباركود", key="inv_q")
+        c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+        q = c1.text_input("بحث بالكود أو الاسم أو الباركود", key="inv_q")
+        hide0 = c2.toggle("إخفاء الرصيد الصفري", key="inv_hide0")
         with F.db() as conn:
             rows = conn.execute("SELECT item_code, item_name, unit, quantity, cost_price, quantity*cost_price, "
                                 "COALESCE(selling_price,0), COALESCE(barcode,''), COALESCE(legacy_code,'') "
@@ -2050,17 +2774,26 @@ def page_inventory():
         if q:
             nq = F.search_norm(q)
             rows = [r for r in rows if nq in F.search_norm(f"{r[0]} {r[1]} {r[7]} {r[8]}")]
+        if hide0:
+            rows = [r for r in rows if abs(r[3] or 0) >= 0.0005]
         df = pd.DataFrame([r[:7] for r in rows], columns=["الكود", "الصنف", "الوحدة", "الرصيد", "متوسط التكلفة", "القيمة",
                                                           "سعر البيع"])
         st.caption("👁️ انقر العين (أو اختر الصف) لفتح كارت الصنف ورصيده وحركاته في نافذة عائمة.")
         sel = table(df, money_cols=["متوسط التكلفة", "القيمة", "سعر البيع"], qty_cols=["الرصيد"], height=480,
                     select_key="inv_tbl", quick_view=[{"t": "item", "code": r[0]} for r in rows])
         st.caption(f"عدد الأصناف: {len(rows)}   |   قيمة المخزون: {money(sum(r[5] or 0 for r in rows))} ر.س")
+        if rows:
+            day = date.today().isoformat()
+            download_on_demand("قائمة الجرد Excel", f"stk_xlsx_{day}_{hide0}_{q}", F.build_stocktake_xlsx, ".xlsx", XLSX_MIME,
+                               f"stocktake_{day}.xlsx", hide0, day, [r[0] for r in rows])
+            st.caption("نفس الأصناف المعروضة أعلاه، جاهزة للطباعة A4 بخانة «الكمية الفعلية»؛ املأها ثم ارفعها في تبويب التسوية الجردية.")
         code = rows[sel[0]][0] if sel else None
         if open_once("item", code):
             chain_open({"t": "item", "code": code})
         elif code and st.button("🔎 عرض تفاصيل الصنف المحدد", key="item_reopen"):
             chain_open({"t": "item", "code": code})
+    with t3:
+        stock_count_tab()
     with t2:
         ilist = items()
         names = dict(ilist)
@@ -2175,10 +2908,14 @@ def statement_body():
     c3.metric("الرصيد" + (" الصافي" if scope == "both" and len(parties) > 1 else ""), f"{abs(bal):,.2f}", side,
               delta_color="off")
     st.caption(f"الهاتف: {info[1] or '-'}   |   السجل التجاري: {info[2] or '-'}   |   الرقم الضريبي: {info[3] or '-'}")
-    df = pd.DataFrame(srows, columns=["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد"])
+    status = F.statement_statuses(skeys)
+    df = pd.DataFrame([r + (x,) for r, x in zip(srows, status)],
+                      columns=["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد", "حالة السداد"])
+    st.caption("حالة السداد: مسددة بالكامل • مسدد جزئي • مفتوحة • دفعة مقدمة / تحت الحساب (غير مربوطة بفاتورة). 👁️ العين تفتح "
+               "الفاتورة أو السند أو الإشعار، ومنها المرتجع والإلغاء.")
     st.caption("🖱️ اضغط على أي فاتورة في الكشف لفتح تفاصيلها (الأصناف والكميات والضريبة) في تبويب مجاور "
                "وسدادها مباشرة، مع بقاء هذا الكشف مفتوحاً في تبويبه.")
-    sel = table(df, height=460, select_key=f"stmt_det_{code}", cards=True)
+    sel = table(df, height=460, select_key=f"stmt_det_{code}", cards=True, quick_view=statement_steps(skeys), col_px=STMT_PX)
     inv_rows = [i for i, k in enumerate(skeys) if k and k[0] in ("sales", "purchase")]
     pick = sel[0] if sel else None
     if open_once(f"stmt_det_{code}", pick) and pick is not None and skeys[pick] and skeys[pick][0] in ("sales", "purchase"):
@@ -2407,7 +3144,7 @@ def reports_body():
     render_report(rep, f"{key}_{d1}_{d2}{extra}", key=key)
 
 
-OPEN_INV_KEYS = ("open_inv_c", "open_inv_s")
+OPEN_INV_KEYS = ("open_inv_c", "open_inv_s", "open_all")
 DRILL_STATEMENT = {"rec": "customer", "age_c": "customer", "credit": "customer", "pay": "supplier", "age_s": "supplier"}
 
 
@@ -2433,7 +3170,9 @@ def _drill(key, rep, idx):
         st.rerun()
     elif key in OPEN_INV_KEYS:
         ref = F.open_invoice_drill(key, row)
-        if ref:
+        if ref and ref[0] == "cash":   # دفعة مقدمة: السند نفسه
+            chain_open({"t": "voucher", "id": ref[1]})
+        elif ref:
             ws_open_tab("invoice", inv_view=ref)
             st.rerun()
     elif key == "due_inv":
@@ -2542,7 +3281,7 @@ def page_discounts():
         return
     sup = [r for r in data if r["kind"] == F.DISC_PURCHASE]
     cus = [r for r in data if r["kind"] == F.DISC_SALES]
-    m = st.columns(6)
+    m = [*st.columns(3), *st.columns(3)]
     m[0].metric("عدد الإشعارات", f"{len(data)}")
     m[1].metric("خصومات الموردين", f"{money(sum(r['total'] for r in sup))}")
     m[2].metric("إشعارات العملاء", f"{money(sum(r['total'] for r in cus))}")
@@ -2554,9 +3293,11 @@ def page_discounts():
                         r["total"], r["stock"], r["pl"], r["journal"] or "-") for r in data],
                       columns=["رقم الإشعار", "التاريخ", "النوع", "الطرف", "الفاتورة", "المعالجة", "قبل الضريبة", "الضريبة",
                                "الإجمالي", "خفض المخزون", "أثر الأرباح", "القيد"])
-    table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي", "خفض المخزون", "أثر الأرباح"], height=min(460, 60 + 35 * len(df)))
+    table(df, money_cols=["قبل الضريبة", "الضريبة", "الإجمالي", "خفض المخزون", "أثر الأرباح"], height=min(460, 60 + 35 * len(df)),
+          quick_view=[{"t": "discount", "id": r["id"]} for r in data], qv_key="dr_tbl")
     st.caption("أثر الأرباح: خصم المورد المباشر وما يخص بضاعة مباعة (+ خصم مكتسب)، والإشعار الدائن للعميل (- يخفض صافي "
                "المبيعات). خفض المخزون: الجزء الذي خفّض متوسط تكلفة الرصيد المتبقي ويظهر لاحقاً في تكلفة المبيعات.")
+    cancelled_discounts_box(kind, "dr_cancelled")
     if data:
         ids = {r["id"]: r for r in data}
         pick = st.selectbox("تفاصيل إشعار", list(ids), format_func=lambda v: f"{ids[v]['no']} - {ids[v]['party']} "
@@ -2575,6 +3316,7 @@ def page_discounts():
                 table(pd.DataFrame([(c, n, a, ap, a - ap) for c, n, a, ap in lines],
                                    columns=["الكود", "الصنف", "الخصم الموزع", "خُفّض من المخزون", "خصم مكتسب (بضاعة مباعة)"]),
                       money_cols=["الخصم الموزع", "خُفّض من المخزون", "خصم مكتسب (بضاعة مباعة)"])
+            discount_cancel_box(pick, r["kind"], "dr")
             if r["journal"]:
                 with F.db() as conn:
                     jl = conn.execute("SELECT account_code, account_name, debit, credit, COALESCE(memo,'') FROM journal_lines "
@@ -2596,6 +3338,11 @@ def page_discounts():
 # ============================================================
 def page_journal():
     header("📓 القيود اليومية")
+    views = {"jv": "📓 القيود", "arc": "📎 المرفقات بالكود"}
+    if st.segmented_control("عرض", list(views), default="jv", format_func=views.get, key="jv_view", required=True,
+                            label_visibility="collapsed") == "arc":
+        attachments_archive()
+        return
     d1, d2 = date_range("jv", default_days=90)
     att = F.attachment_counts("journal")
     with F.db() as conn:
@@ -2617,6 +3364,11 @@ def page_journal():
                                  "WHERE entry_id=? ORDER BY line_id", (eid,)).fetchall()
         st.markdown(f"#### بنود القيد {eid}")
         table(pd.DataFrame(lines, columns=["الحساب", "اسم الحساب", "مدين", "دائن", "البيان"]), money_cols=["مدين", "دائن"])
+        if is_editor() and heads[sel[0]][4] == "يدوي":
+            box = lazy_expander("✏️ تعديل مباشر بنفس الرقم", f"pg_x_je_{eid}")
+            if box.open:
+                with box:
+                    journal_edit_form(eid, "pg")
         attachments_box("journal", eid)
     st.caption("القيود الآلية (مثل قيود الخصم اللاحق) تُعدَّل بتعديل مستندها. القيود اليدوية تُسجَّل من برنامج سطح المكتب.")
 
@@ -3008,10 +3760,11 @@ def reset_panel(key):
         '<div class="fz-danger"><div class="t">🧹 تصفير بيانات الشركة</div>'
         '<div class="d">قبل أي حذف تُحفظ <b>نسخة احتياطية كاملة تلقائياً</b> في مجلد backups الخاص بالشركة على هذا الجهاز '
         '(يمكن استعادتها من «💾 قاعدة البيانات»). العملية محلية فقط ولا تُرسل أي بيانات.</div>'
-        '<ul><li><b>تصفير كامل:</b> الحسابات والأرصدة، الحركات والفواتير والسندات والقيود، الدفتر العام، المخزون والأصناف، '
-        'العملاء والموردون، الأصول، مراجع HansaWorld، المرفقات، <b>وسجل التدقيق</b>.</li>'
-        '<li><b>يبقى دائماً:</b> المستخدمون وكلمات المرور (يستمر الدخول)، بيانات الشركة والإعدادات، هيكل دليل الحسابات، '
-        'وسجل المناديب.</li><li><b>تصفير الحركات فقط:</b> المستندات والحركات (يبقى العملاء والموردون والأصناف).</li></ul></div>',
+        '<ul><li><b>تصفير كامل (بداية على نظيف):</b> كل الأرصدة والحركات والفواتير والسندات والقيود والمرتجعات والتسويات '
+        'الجردية وإغلاقات الخزينة، الدفتر العام، الأصناف، العملاء والموردون والمناديب، الأصول، كل مراجع الاستيراد '
+        '(HansaWorld وSales Report وP&amp;L)، المرفقات، ملفات التصدير وسجلات الأخطاء المؤقتة، <b>وسجل التدقيق</b>. الترقيم يبدأ من 1.</li>'
+        '<li><b>يبقى دائماً:</b> المستخدمون وكلمات المرور (يستمر الدخول)، بيانات الشركة، هيكل دليل الحسابات، '
+        'والنسخ الاحتياطية.</li><li><b>تصفير الحركات فقط:</b> المستندات والحركات (يبقى العملاء والموردون والأصناف).</li></ul></div>',
         unsafe_allow_html=True)
     if not U()["is_admin"]:
         st.info("التصفير متاح لمدير النظام فقط.")
@@ -3036,7 +3789,10 @@ def reset_panel(key):
             st.session_state.pop("hw_last", None)
             flash(f"✅ تم {'التصفير الكامل' if full else 'تصفير الحركات'} بعد حفظ النسخة الاحتياطية "
                   f"«{os.path.basename(res['backup'])}» ({sum(res['deleted'].values()):,} سطر محذوف"
-                  + (f"، وسُجل التدقيق: {res['audit_cleared']:,} سطر" if res.get("audit_cleared") else "") + ").")
+                  + (f"، وسُجل التدقيق: {res['audit_cleared']:,} سطر" if res.get("audit_cleared") else "")
+                  + (f"، وملفات مؤقتة: {res['temp_files']:,}" if res.get("temp_files") else "") + ").")
+            for k in ("sc_cur", "sc_sig", "cv_date", "cv_party", "cv_inv", "stmt_party", "inv_view", "_files"):   # اختيارات قديمة
+                st.session_state.pop(k, None)
             st.rerun()
 
 
@@ -3304,13 +4060,19 @@ def page_users():
             if on:
                 chosen.append(key)
                 if key in F.SUB_PERMISSIONS:
+                    if key == "dashboard":
+                        st.caption("البطاقات التي يراها هذا المستخدم في لوحة المؤشرات:")
                     cols = st.columns(3)
                     for i, (sk, sl) in enumerate(F.SUB_PERMISSIONS[key]):
-                        default = sk in perms_now or not any(s in perms_now for s, _ in F.SUB_PERMISSIONS[key])
+                        default = sk in perms_now or (not any(s in perms_now for s, _ in F.SUB_PERMISSIONS[key])
+                                                      and not sk.endswith(".discount_cancel"))   # الحساسة لا تُمنح تلقائياً
                         if cols[i % 3].checkbox(sl, default, key=f"usr_perm_{sfx}_{sk}"):
                             chosen.append(sk)
     b1, b2, b3 = st.columns(3)
-    if b1.button("💾 حفظ المستخدم", type="primary", key=f"usr_save_{sfx}"):
+    no_cards = not is_admin and "dashboard" in chosen and not any(k in chosen for k, _ in F.DASH_CARDS)
+    if no_cards:
+        st.warning("اختر بطاقة واحدة على الأقل للوحة المؤشرات، أو ألغِ صلاحية اللوحة نفسها.")
+    if b1.button("💾 حفظ المستخدم", type="primary", key=f"usr_save_{sfx}", disabled=no_cards):
         ok, msg = run_safe(F.save_user_account, uid, uname, full, pw, pw2, is_admin, active, chosen, U()["user_id"])
         if ok:
             flash(msg + " تسري الصلاحيات من الدخول التالي للمستخدم.")
@@ -3593,7 +4355,8 @@ def page_ledger():
         return
     ok, rep = run_cached(F.run_report, key, dict(d_from=d1, d_to=d2))
     if ok:
-        render_report(rep, f"{key}_{d1}_{d2}")
+        docs = getattr(rep, "docs", None)
+        render_report(rep, f"{key}_{d1}_{d2}", quick_view=[gl_doc_step(x) for x in docs] if docs else None)
 
 
 # ============================================================
@@ -3794,7 +4557,8 @@ def _account_statement_view(code, d1, d2, key):
     m[2].metric("حركة دائن", money(s["credit"]))
     m[3].metric("رصيد آخر المدة", _fs_num(s["closing"]))
     cols = ["التاريخ", "المرجع", "المصدر", "الحساب", "البيان", "مدين", "دائن", "الرصيد"]
-    table(pd.DataFrame(s["rows"], columns=cols), money_cols=["مدين", "دائن", "الرصيد"], height=min(460, 60 + 35 * len(s["rows"])))
+    table(pd.DataFrame(s["rows"], columns=cols), money_cols=["مدين", "دائن", "الرصيد"], height=min(460, 60 + 35 * len(s["rows"])),
+          quick_view=[gl_doc_step(x) for x in s["docs"]], qv_key=f"acst_{key}")
     rep = F.Report(f"كشف حساب {s['code']} - {s['name']}", [(c, "m" if c in ("مدين", "دائن", "الرصيد") else "t") for c in cols],
                    s["rows"], ("الإجمالي", "", "", "", "", s["debit"], s["credit"], s["closing"]),
                    [f"رصيد أول المدة: {_fs_num(s['opening'])}"], f"من {d1} إلى {d2}")
@@ -3959,6 +4723,238 @@ def page_app_errors():
 
 
 # ============================================================
+# 🏢 الأصول الثابتة والإهلاك
+# ============================================================
+def _pull_hw_assets():
+    """أصول مجمّعة في قيد تسويات HansaWorld بلا تفاصيل: تُسحب تلقائياً من دفتر الأستاذ في مجلد الاستيراد المحفوظ (مرة لكل جلسة)،
+    ولو الملف غير متاح يرفعه المستخدم."""
+    with F.db() as conn:
+        left = F.bridge_asset_balances(conn)
+    if not left:
+        return
+    if can("import") and not st.session_state.get("_assets_pulled"):
+        st.session_state["_assets_pulled"] = True
+        path = F.find_ledger_file(F.get_setting(HW_FOLDER_SETTING, ""))
+        if path:
+            with st.spinner("سحب الأصول المسجلة من دفتر الأستاذ بتواريخها..."):
+                ok, res = run_safe(F.pull_hw_assets, path)
+            if ok and res["entries"]:
+                for p in res["problems"]:
+                    flash(p)
+                st.rerun()
+    st.warning(f"{L('أصول مسجلة في ميزان HansaWorld بلا تفاصيل')}: " + "، ".join(f"{a} = {money(v)}" for a, v in left.items()))
+    if can("import"):
+        up = st.file_uploader("ملف دفتر الأستاذ (Excel) لتفصيلها بتواريخها", type=["xlsx"], key="ast_led")
+        if up and st.button("📥 سحب الأصول من الملف", type="primary", key="ast_led_go"):
+            ok, res = run_safe(F.pull_hw_assets, up)
+            if ok:
+                _done(" ".join(res["problems"]) or "لا توجد حركات أصول جديدة في الملف.", "ast_led")
+
+
+def page_assets():
+    header("🏢 الأصول الثابتة والإهلاك")
+    run_safe(F.sync_ledger)
+    _pull_hw_assets()
+    rows = F.list_assets()
+    ok, year = run_safe(F.depreciation_schedule, f"{date.today().year}-01-01")
+    m = st.columns(5)
+    m[0].metric("عدد الأصول", len(rows))
+    m[1].metric("إجمالي التكلفة", money(sum(a["cost"] for a in rows)))
+    m[2].metric("إهلاك السنة", money(sum(r["amount"] for r in year or [])))
+    m[3].metric("مجمع الإهلاك", money(sum(a["dep"] for a in rows)))
+    m[4].metric("صافي القيمة الدفترية", money(sum(a["nbv"] for a in rows)))
+    views = {"reg": "📋 سجل الأصول", "add": "➕ إضافة أصل", "dep": "📆 الإهلاك الشهري"}
+    view = st.segmented_control("عرض", list(views), default="reg", format_func=views.get, key="ast_view", required=True,
+                                label_visibility="collapsed")
+    {"reg": _assets_register, "add": _asset_add, "dep": _assets_depreciation}[view]()
+
+
+# عرض الأعمدة حتى يظهر السجل كله بلا تمرير أفقي
+ASSET_PX = {"الكود": 72, "الأصل": 160, "التصنيف": 105, "تاريخ الاقتناء": 92, "بدء الاستخدام": 92, "التكلفة": 82, "العمر (سنة)": 72,
+            "القيمة التخريدية": 72, "إهلاك شهري": 74, "مجمع الإهلاك": 82, "صافي القيمة الدفترية": 96, "الحالة": 60}
+
+
+def _asset_threshold():
+    """حد الرسملة (IAS 16 / الأهمية النسبية): يظهر للجميع، ويعدّله حساب المدير الرئيسي (momar) فقط."""
+    thr = F.cap_threshold()
+    st.caption(f"{L('حد الرسملة')}: {money(thr)} {L('ر.س')} — "
+               f"{L('البند الأقل منه يُحمَّل مصروفاً مباشراً بتاريخ اقتنائه (بلا إهلاك ولا مجمع)، ويظهر مع «عرض المستبعد».')}")
+    if is_editor():
+        with st.popover("⚙️ تعديل حد الرسملة"):
+            v = st.number_input("حد الرسملة (ر.س)", min_value=0.0, max_value=1_000_000.0, value=float(thr), step=100.0,
+                                format="%.2f", key="ast_thr")
+            st.caption("يُعاد تصنيف كل الأصول وقيودها تلقائياً بعد الحفظ.")
+            if st.button("💾 حفظ الحد", type="primary", key="ast_thr_go", disabled=abs(v - thr) < 0.005):
+                ok, res = run_safe(F.set_cap_threshold, v)
+                if ok:
+                    _done(f"{L('حد الرسملة')}: {money(res)} {L('ر.س')}")
+
+
+def _assets_register():
+    _asset_threshold()
+    show_all = st.toggle("عرض المستبعد", key="ast_all")
+    rows = F.list_assets(status=None if show_all else "نشط")
+    st.caption("كل شراء يُسجل على حساب أصل (فاتورة خدمة، سند، قيد يومية، أو استيراد HansaWorld) يظهر هنا تلقائياً. "
+               "👁️ العين تفتح الأصل: التعديل وخطة الإهلاك والمرفقات.")
+    if show_all and any(a["expensed"] for a in rows):
+        n = [a for a in rows if a["expensed"]]
+        st.info(f"{L('مصروف مباشر (أقل من حد الرسملة)')}: {len(n)} — {money(sum(a['cost'] for a in n))} {L('ر.س')}")
+    df = pd.DataFrame([(a["code"], a["name"], a["category"], a["date"], a["start"], a["cost"], a["life"], a["salvage"], a["monthly"],
+                        a["dep"], a["nbv"], a["status"]) for a in rows],
+                      columns=["الكود", "الأصل", "التصنيف", "تاريخ الاقتناء", "بدء الاستخدام", "التكلفة", "العمر (سنة)",
+                               "القيمة التخريدية", "إهلاك شهري", "مجمع الإهلاك", "صافي القيمة الدفترية", "الحالة"])
+    table(df if show_all else df.drop(columns="الحالة"), col_px=ASSET_PX,
+          money_cols=["التكلفة", "القيمة التخريدية", "إهلاك شهري", "مجمع الإهلاك", "صافي القيمة الدفترية"],
+          quick_view=[{"t": "asset", "id": a["id"]} for a in rows], qv_key="ast_tbl", height=min(520, 60 + 35 * len(rows)))
+    if rows:
+        c1, c2 = st.columns(2)
+        p = dict(d_from=F.today(), d_to=F.today())
+        with c1:
+            download_on_demand("Excel", "ast_x", lambda path: F.export_report_xlsx(path, F.rep_assets(p)), ".xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "assets.xlsx")
+        with c2:
+            download_on_demand("PDF", "ast_p", lambda path: F.build_report_pdf(path, F.rep_assets(p)), ".pdf", "application/pdf",
+                               "assets.pdf")
+    ok, rec = run_safe(F.asset_reconciliation)
+    if ok and rec:
+        diff = any(abs(r[4]) > 0.005 for r in rec)
+        with st.expander("⚠ السجل لا يطابق الدفتر العام" if diff else "✅ السجل مطابق للدفتر العام", expanded=diff):
+            table(pd.DataFrame(rec, columns=["الحساب", "اسم الحساب", "تكلفة السجل", "رصيد الدفتر", "الفرق"]),
+                  money_cols=["تكلفة السجل", "رصيد الدفتر", "الفرق"],
+                  quick_view=[{"t": "account", "code": r[0]} for r in rec], qv_key="ast_rec")
+
+
+def _asset_add():
+    accs = dict(F.asset_accounts())
+    buy = st.segmented_control("طريقة التسجيل", ["new", "old"], default="new", key="ast_mode", required=True,
+                               format_func={"new": "شراء جديد (ينشئ القيد)", "old": "مسجل سابقاً (بدون قيد)"}.get)
+    st.caption("من ح/ الأصل وضريبة المدخلات إلى ح/ السداد. الشراء الآجل من مورد: المشتريات ← فواتير الخدمات على حساب الأصل."
+               if buy == "new" else "للأصول التي لم يُسجل شراؤها على حساب أصل في النظام. لا يُنشأ قيد شراء، ويُحتسب الإهلاك فقط.")
+    c1, c2 = st.columns([2, 2])
+    name = c1.text_input("اسم الأصل", key="ast_name")
+    acc = c2.selectbox("التصنيف (حساب الأصل)", list(accs), index=None, format_func=lambda c: f"{c} - {accs[c]}", key="ast_acc",
+                       placeholder="اختر الحساب...")
+    c1, c2, c3, c4 = st.columns(4)
+    d = c1.date_input("تاريخ الاقتناء", date.today(), key="ast_date", format="YYYY-MM-DD", max_value=date.today())
+    start = c2.date_input("بدء الاستخدام", None, key="ast_start", format="YYYY-MM-DD", help="فارغ = تاريخ الاقتناء")
+    life = c3.number_input("العمر الإنتاجي (سنة)", 1, 100, F.default_life(acc), key=f"ast_life_{acc}")
+    salv = c4.number_input("القيمة التخريدية", min_value=0.0, format="%.2f", key="ast_salv")
+    c1, c2, c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
+    cost = c1.number_input("التكلفة قبل الضريبة (SAR)", min_value=0.0, format="%.2f", key="ast_cost")
+    vat, counter = 0.0, None
+    if buy == "new":
+        vat = round(cost * F.VAT_RATE, 2) if c2.checkbox("خاضع لضريبة 15%", value=True, key="ast_vat") else 0.0
+        with F.db() as conn:
+            pay = {c: n for c, n, t in conn.execute("SELECT account_code, account_name, account_type FROM chart_of_accounts WHERE "
+                                                    "COALESCE(is_group,0)=0 ORDER BY account_code")
+                   if t not in (F.TYPE_EXP, F.TYPE_REV) and not c.startswith(("12", "112", "113", "221", "222", "225"))}
+        counter = c3.selectbox("السداد من حساب", list(pay), index=None, format_func=lambda c: f"{c} - {pay[c]}", key="ast_pay",
+                               placeholder="الخزينة / البنك / جاري الشريك")
+    if cost > salv:
+        st.caption(f"{L('إهلاك شهري')}: {money((cost - salv) / (life * 12))}   |   {L('الإجمالي')}: {money(cost + vat)}")
+    up = st.file_uploader("فاتورة الأصل (صورة أو PDF)", type=DOC_TYPES, accept_multiple_files=True, key="ast_files")
+    if st.button("💾 حفظ الأصل", type="primary", key="ast_save", disabled=not (name and acc and cost and (buy == "old" or counter))):
+        ok, res = run_safe(F.add_asset, name, acc, d.isoformat(), cost, salv, life, start.isoformat() if start else None, counter, vat)
+        if ok:
+            bad = save_uploads("asset", res[0], up)
+            if bad:
+                flash(bad, "warning")
+            chain_open({"t": "asset", "id": res[0]})
+            _done("تم حفظ الأصل وترحيل إهلاكه.", "ast_name", "ast_cost", "ast_salv", "ast_start", "ast_files")
+
+
+def _assets_depreciation():
+    c1, c2 = st.columns([3, 1], vertical_alignment="center")
+    c1.caption(f"{L('قيد الإهلاك يُرحَّل تلقائياً في آخر يوم من كل شهر. آخر شهر مكتمل')}: {F.depreciation_period().isoformat()}")
+    if c2.button("▶️ تشغيل الإهلاك", key="ast_run", width="stretch", help="يعيد احتساب وترحيل كل الأشهر المستحقة دون تكرار"):
+        ok, res = run_safe(F.run_depreciation)
+        if ok:
+            _done(f"{L('الإهلاك مرحّل')}: {res[0]} | {money(res[1])} {L('ر.س')}")
+    d1, d2 = date_range("ast_dep", start=date(date.today().year, 1, 1))
+    ok, rows = run_safe(F.depreciation_schedule, d1, d2)
+    if not ok or not rows:
+        st.caption("لا توجد قيود إهلاك في الفترة.")
+        return
+    months = {}
+    for r in rows:
+        k = r["date"][:7]
+        months[k] = (months.get(k, (0, 0.0))[0] + 1, round(months.get(k, (0, 0.0))[1] + r["amount"], 2))
+    table(pd.DataFrame([(k, *v) for k, v in months.items()], columns=["الشهر", "عدد القيود", "مصروف الإهلاك"]),
+          money_cols=["مصروف الإهلاك"])
+    rep = F.Report("جدول الإهلاك الشهري", [("التاريخ", "t"), ("الكود", "t"), ("الأصل", "t"), ("من ح/ مصروف", "t"), ("إلى ح/ مجمع", "t"),
+                                           ("القسط", "m")],
+                   [(r["date"], r["code"], r["name"], r["exp"], r["acc"], r["amount"]) for r in rows],
+                   ("الإجمالي", "", "", "", "", round(sum(r["amount"] for r in rows), 2)), [], f"من {d1} إلى {d2}")
+    render_report(rep, f"dep_{d1}_{d2}", quick_view=[{"t": "asset", "id": r["asset_id"]} for r in rows])
+
+
+def _qv_asset(step):
+    a = F.get_asset(step["id"])
+    if not a:
+        st.info("الأصل غير موجود (ربما حُذف مستنده).")
+        return
+    i = a["id"]
+    _qv_head(f"{a['code']} — {a['name']}", f"{a['account']} {a['category']}",
+             [(a["status"], "ok" if a["status"] == "نشط" else "warn"), ("أصل غير ملموس" if a["intangible"] else "أصل ثابت", "info")])
+    if a["expensed"]:
+        st.info(f"{L('أقل من حد الرسملة')} ({money(F.cap_threshold())} {L('ر.س')}): "
+                f"{L('حُمّلت تكلفته على المصروفات بتاريخ اقتنائه، ولا يُحتسب له إهلاك ولا مجمع إهلاك.')}")
+    m = st.columns(4)
+    m[0].metric("التكلفة", money(a["cost"]))
+    m[1].metric("إهلاك شهري", money(a["monthly"]))
+    m[2].metric("مجمع الإهلاك", money(a["dep"]))
+    m[3].metric("صافي القيمة الدفترية", money(a["nbv"]))
+    _qv_facts([("تاريخ الاقتناء", a["date"]), ("بدء الاستخدام", a["start"]), ("العمر (سنة)", a["life"]),
+               ("القيمة التخريدية", money(a["salvage"]))])
+    src = F.asset_source(a["key"])
+    if src:
+        step_ = _doc_step(*src)
+        _go_btn(f"🧾 {L('مستند الشراء')}: {L(_step_label(step_))}", step_, f"qv_ast_src_{i}")
+    if can("modify"):
+        box = lazy_expander("✏️ تعديل بيانات الأصل", f"qv_x_ast_{i}")
+        if box.open:
+            with box:
+                _asset_edit(a)
+    box = lazy_expander("📆 خطة الإهلاك", f"qv_x_plan_{i}")
+    if box.open:
+        with box:
+            table(pd.DataFrame([(d, x, acc, n, "مرحّل" if p and a["status"] == "نشط" else "قادم") for d, x, acc, n, p in F.asset_plan(a)],
+                               columns=["التاريخ", "القسط", "مجمع الإهلاك", "صافي القيمة الدفترية", "الحالة"]),
+                  money_cols=["القسط", "مجمع الإهلاك", "صافي القيمة الدفترية"], height=340)
+    attachments_box("asset", i, "qv")
+
+
+def _asset_edit(a):
+    i = a["id"]
+    with st.form(f"ast_edit_{i}"):
+        name = st.text_input("اسم الأصل", a["name"])
+        c = st.columns(3)
+        start = c[0].date_input("بدء الاستخدام", date.fromisoformat(a["start"]), format="YYYY-MM-DD")
+        life = c[1].number_input("العمر الإنتاجي (سنة)", 1, 100, int(a["life"]))
+        salv = c[2].number_input("القيمة التخريدية", min_value=0.0, value=float(a["salvage"]), format="%.2f")
+        acc, d, cost = a["account"], a["date"], a["cost"]
+        if a["key"]:
+            st.caption("التكلفة والتصنيف وتاريخ الاقتناء من مستند الشراء.")
+        else:
+            accs = dict(F.asset_accounts())
+            c = st.columns(3)
+            acc = c[0].selectbox("التصنيف (حساب الأصل)", list(accs), index=list(accs).index(acc) if acc in accs else None,
+                                 format_func=lambda x: f"{x} - {accs[x]}")
+            d = c[1].date_input("تاريخ الاقتناء", date.fromisoformat(d), format="YYYY-MM-DD").isoformat()
+            cost = c[2].number_input("التكلفة", min_value=0.01, value=float(cost), format="%.2f")
+        if st.form_submit_button("💾 حفظ التعديل", type="primary"):
+            if run_safe(F.update_asset, i, name, salv, life, start.isoformat(), acc, d, cost)[0]:
+                _done("تم تعديل الأصل وإعادة احتساب إهلاكه.")
+    off = a["status"] == "نشط"
+    if a["expensed"]:   # التصنيف يتبع حد الرسملة تلقائياً
+        return
+    if st.button("🚫 استبعاد من السجل والإهلاك" if off else "↩️ إعادة للسجل", key=f"ast_off_{i}",
+                 help="لا يغيّر قيد الشراء. تُحذف أو تُعاد قيود إهلاكه فقط."):
+        if run_safe(F.set_asset_status, i, off)[0]:
+            _done("تم تحديث حالة الأصل.")
+
+
+# ============================================================
 # 💰 الخزينة والبنوك والسداد (مع «سداد هذه الفاتورة» الجاهز)
 # ============================================================
 def _voucher_parties(category):
@@ -3973,8 +4969,7 @@ def _voucher_parties(category):
             return pairs or [((None, n), n) for n in F.DEFAULT_EXPENSES]
         if category == F.CAT_EMPLOYEE:
             return [((c, n), f"{c} - {n}") for c, n in F.employee_accounts(conn)]
-        pairs = [((None, n), f"{c} - {n}") for c, n in conn.execute("SELECT asset_code, asset_name FROM fixed_assets")]
-        return pairs + [((None, "أصول ثابتة - أخرى"), "أصول ثابتة - أخرى")]
+        return [((c, n), f"{c} - {n}") for c, n in F.asset_accounts()]   # السند على حساب الأصل يضيفه لسجل الأصول تلقائياً
 
 
 def _open_invoices(kind, code):
@@ -4034,11 +5029,16 @@ def page_cash():
         kind, inv_id = back
         st.button(f"↩️ العودة لتفاصيل الفاتورة {F.invoice_number(kind, inv_id)}", key="cash_back",
                   on_click=_cash_go_back)
+    cash_top_bar()
     voucher_form()
+    cash_close_box()
     cash_registers()
     if can("cash.register") or U()["is_admin"]:
-        with st.expander("🔎 الحركات التفصيلية للسدادات والمقبوضات (داخل/خارج، الخزينة/البنك، رمز الدفع، نوع المصروف)"):
-            cash_movements_box()
+        box = lazy_expander("🔎 الحركات التفصيلية للسدادات والمقبوضات (داخل/خارج، الخزينة/البنك، رمز الدفع، نوع المصروف)",
+                            "cash_moves_box")
+        if box.open:
+            with box:
+                cash_movements_box()
 
 
 def cash_movements_box():
@@ -4078,7 +5078,10 @@ def voucher_form(in_workspace=False):
             st.session_state["cv_type"] = types[0]
         t_type = c1.selectbox("نوع السند", types, key="cv_type", format_func=lambda t: f"{t} ({'وارد' if t == 'قبض' else 'منصرف'})")
         bank = c2.selectbox("الخزينة / البنك", banks, key="cv_bank")
-        t_date = c3.date_input("التاريخ", date.today(), key="cv_date", format="YYYY-MM-DD", max_value=date.today())
+        work = date.fromisoformat(F.cash_work_date())   # اليوم، أو اليوم التالي بعد الإغلاق اليومي
+        if (st.session_state.get("cv_date") or work) > work:
+            st.session_state.pop("cv_date")
+        t_date = c3.date_input("التاريخ", work, key="cv_date", format="YYYY-MM-DD", max_value=work)
         c1, c2 = st.columns(2)
         cats = [F.CAT_PARTNER, F.CAT_EXPENSE, F.CAT_ASSET, F.CAT_EMPLOYEE]
         cat = c1.selectbox("التصنيف", cats, key="cv_cat")
@@ -4121,12 +5124,27 @@ def voucher_form(in_workspace=False):
                           "سداد كامل" if abs(after) < 0.005 else ("يتجاوز المتبقي!" if after < 0 else "سداد جزئي"),
                           delta_color="off", border=True)
         spread = _allocation_grid(t_type, party, amount) if cat == F.CAT_PARTNER and party and party[0] else {}
+        av = st.session_state.get("cv_att_ver", 0)
+        c1, c2 = st.columns([1, 2])
+        att_kind = c1.selectbox("نوع المستند المرفق", ATTACH_KINDS, index=None, key=f"cv_att_kind_{av}", placeholder="اختياري")
+        att_files = c2.file_uploader("📎 إرفاق مستند مع السند (صورة أو ملف)", type=[e.lstrip(".") for e in F.ATTACH_EXTS],
+                                     key=f"cv_att_{av}", accept_multiple_files=True)
+
+        def attach(vid):
+            """يرفق الملفات بالسند المحفوظ. ملف مرفوض لا يلغي السند: تظهر رسالته بعد الحفظ."""
+            for f_ in att_files or ():
+                try:
+                    F.add_attachment("voucher", vid, f_.name, f_.getvalue(), U()["username"], att_kind or "")
+                except F.UserError as e:
+                    flash(f"{f_.name}: {e}", "warning")
+            st.session_state["cv_att_ver"] = av + 1
         if st.button("💾 حفظ السند", type="primary", key="cv_save"):
             if F.period_is_closed(t_date.isoformat()) and not U()["is_admin"]:
                 st.error("هذا التاريخ مغلق بالإغلاق اليومي. التسجيل فيه للمدير فقط.")
             elif spread:
                 ok, res = run_safe(F.save_allocated_voucher, t_type, t_date.isoformat(), bank, party, amount, spread, desc)
                 if ok:
+                    attach(res[0])
                     for k in ("cv_amount", "cv_desc", "cv_inv", "cash_pay_info", "cv_alloc_plan", "cv_spread"):
                         st.session_state.pop(k, None)
                     left = round((amount or 0) - res[1], 2)
@@ -4136,6 +5154,7 @@ def voucher_form(in_workspace=False):
             else:
                 ok, vid = run_safe(F.save_voucher, t_type, t_date.isoformat(), bank, cat, party, amount, alloc, desc)
                 if ok:
+                    attach(vid)
                     for k in ("cv_amount", "cv_desc", "cv_inv", "cash_pay_info"):
                         st.session_state.pop(k, None)
                     flash(f"تم حفظ السند رقم {vid}" + (" وتسوية الفاتورة." if alloc else ".") +
@@ -4188,33 +5207,113 @@ def _allocation_grid(t_type, party, amount):
     return spread
 
 
-def cash_registers():
-    if can("cash.register") or not any(k in U()["perms"] for k, _ in F.SUB_PERMISSIONS["cash"]):
-        st.divider()
-        with F.db() as conn:
-            bal = F.cash_balances(conn)
-            rows = conn.execute("SELECT trans_id, trans_date, trans_type, account_bank, category, party_name, amount, "
-                                "COALESCE(description,''), created_by FROM cash_transactions "
-                                "ORDER BY trans_date DESC, trans_id DESC LIMIT 300").fetchall()
-        st.markdown("#### 🏦 أرصدة الخزينة والبنوك")
-        items = [(k, v) for k, v in bal.items() if abs(v) > 0.005] or [("لا توجد أرصدة", 0.0)]
-        for i in range(0, len(items), 4):
+def _sees_balances():
+    return can("cash.register") or not any(k in U()["perms"] for k, _ in F.SUB_PERMISSIONS["cash"])
+
+
+def cash_top_bar():
+    """🏦 شريط الأرصدة اللحظية: إجمالي النقدية ثم كل صندوق وبنك على حدة."""
+    if not _sees_balances():
+        return
+    with F.db() as conn:
+        bal, codes = F.cash_balances(conn), F.cash_accounts(conn)
+    accs = [(n, round(v, 2), F.is_cash_box(n, codes.get(n))) for n, v in bal.items() if abs(v) > 0.005 or n in codes]
+    accs.sort(key=lambda a: (not a[2], -abs(a[1])))
+    shown = [a for a in accs if abs(a[1]) > 0.005] or accs[:4]
+    zero = [a[0] for a in accs if a not in shown]
+    with st.container(border=True, key="cash_top_bar"):
+        st.markdown("**🏦 الأرصدة الحالية للنقدية والبنوك (ر.س)**")
+        cards = [("الإجمالي", sum(a[1] for a in accs))] + [(("💵 " if box else "🏛️ ") + n, v) for n, v, box in shown]
+        for i in range(0, len(cards), 4):
             cols = st.columns(4)
-            for col, (k, v) in zip(cols, items[i:i + 4]):
-                col.metric(k, money(v))
-        st.markdown("#### 📒 آخر السندات")
-        att = F.attachment_counts("voucher")
-        table(pd.DataFrame([r[:8] + (F.created_by_label(r[8]), f"📎{att[r[0]]}" if att.get(r[0]) else "") for r in rows],
-                           columns=["رقم السند", "التاريخ", "النوع", "الحساب", "التصنيف", "الطرف", "المبلغ", "البيان",
-                                    "أنشأه", "📎"]),
-              money_cols=["المبلغ"], height=420)
-        if rows:
-            pick = st.selectbox("📎 مرفقات سند (رفع / معاينة / تحميل)", [r[0] for r in rows], index=None,
-                                format_func=lambda t: next(f"سند {r[2]} رقم {r[0]} — {r[1]} — {r[5] or ''} — {money(r[6])}"
-                                                           for r in rows if r[0] == t),
-                                key="voucher_att_pick", placeholder="اختر السند")
-            if pick:
-                attachments_box("voucher", pick)
+            for col, (n, v) in zip(cols, cards[i:i + 4]):
+                col.metric(n, money(v))
+        if zero:
+            st.caption(f"{L('حسابات رصيدها صفر')}: {'، '.join(zero)}")
+
+
+def cash_close_box():
+    """🔒 الإغلاق اليومي للخزينة: ملخص اليوم ثم الإقفال، وسجل الإغلاقات."""
+    if not can("closure"):
+        return
+    box = lazy_expander("🔒 الإغلاق اليومي للخزينة", "cash_close_box")
+    if not box.open:
+        return
+    with box:
+        last = F.last_cash_closure()
+        today_ = date.today()
+        if last:
+            st.caption(f"{L('آخر يوم مغلق')}: {last}   |   {L('يوم العمل الحالي')}: {F.cash_work_date()}")
+        if last and last >= today_.isoformat():
+            st.success("تم إغلاق اليوم. السندات الجديدة تُسجَّل بتاريخ اليوم التالي.")
+        else:
+            lo = date.fromisoformat(last) + timedelta(days=1) if last else None
+            d = st.date_input("إغلاق الخزينة حتى نهاية يوم", today_, min_value=lo, max_value=today_, key="cc_date",
+                              format="YYYY-MM-DD")
+            with F.db() as conn:
+                mv = F.cash_movements(conn, d.isoformat(), d.isoformat())
+            rows = [(a, v[0], v[1], v[2], v[0] + v[1] - v[2]) for a, v in mv.items() if any(abs(x) > 0.005 for x in v[:3])]
+            cols = ["رصيد أول اليوم", "مقبوضات", "مدفوعات", "رصيد آخر اليوم"]
+            for col, n, i in zip(st.columns(4), cols, range(1, 5)):
+                col.metric(n, money(sum(r[i] for r in rows)))
+            table(pd.DataFrame(rows, columns=["الحساب", *cols]), money_cols=cols)
+            notes = st.text_input("ملاحظات الإغلاق (مثل نتيجة عدّ النقدية)", key="cc_notes")
+            sure = st.checkbox("راجعت حركة اليوم وأريد إغلاقه", key="cc_sure")
+            if st.button("🔒 إغلاق يومي وبدء يوم جديد", type="primary", key="cc_go", disabled=not sure):
+                ok, res = run_safe(F.close_cash_day, d.isoformat(), notes)
+                if ok:
+                    _done(f"تم إغلاق خزينة يوم {res['date']} برصيد {money(res['closing'])} ر.س. يوم العمل الآن {res['next_day']}",
+                          "cv_date", "cc_sure", "cc_notes", "cc_date")
+        hist = F.list_cash_closures()
+        if hist:
+            st.markdown("**سجل الإغلاقات**")
+            table(pd.DataFrame([(h["date"], h["opening"], h["receipts"], h["payments"], h["closing"],
+                                 "مطابق" if abs(h["now"] - h["closing"]) < 0.005 else f"عُدّل بعد الإغلاق ({money(h['now'])})",
+                                 h["user"], h["notes"]) for h in hist],
+                               columns=["اليوم", "رصيد أول اليوم", "مقبوضات", "مدفوعات", "رصيد آخر اليوم", "المطابقة",
+                                        "أغلقه", "ملاحظات"]),
+                  money_cols=["رصيد أول اليوم", "مقبوضات", "مدفوعات", "رصيد آخر اليوم"])
+            if is_editor():
+                with st.popover("🔓 إعادة فتح آخر يوم مغلق"):
+                    if st.button("تأكيد إعادة الفتح", key="cc_reopen", type="primary"):
+                        ok, d = run_safe(F.reopen_cash_day)
+                        if ok:
+                            _done(f"تمت إعادة فتح يوم {d}.", "cv_date", "cc_date")
+
+
+def cash_registers():
+    if not _sees_balances():
+        return
+    st.divider()
+    work = F.cash_work_date()
+    st.markdown("#### 📒 سندات الخزينة والبنوك")
+    view = st.segmented_control("عرض السندات", ["today", "range"], default="today", required=True, key="cr_view",
+                                format_func={"today": "سندات اليوم فقط", "range": "فترة محددة (السجل السابق)"}.get)
+    d1, d2 = date_range("cr", default_days=30) if view == "range" else (work, work)
+    with F.db() as conn:
+        rows = conn.execute("SELECT trans_id, trans_date, trans_type, account_bank, category, party_name, amount, "
+                            "COALESCE(description,''), created_by FROM cash_transactions WHERE trans_date BETWEEN ? AND ? "
+                            "ORDER BY trans_date DESC, trans_id DESC", (d1, d2)).fetchall()
+        last = conn.execute("SELECT MAX(trans_date) FROM cash_transactions").fetchone()[0]
+    if not rows:
+        st.info(f"{L('لا توجد سندات في')} {d1 if d1 == d2 else d1 + ' → ' + d2}"
+                + (f" — {L('آخر سند مسجل بتاريخ')} {last}" if last else ""))
+        return
+    att = F.attachment_counts("voucher")
+    st.caption("👁️ العين تفتح السند: تفاصيله ومرفقاته والفواتير المربوطة.")
+    table(pd.DataFrame([r[:8] + (F.created_by_label(r[8]), f"📎{att[r[0]]}" if att.get(r[0]) else "") for r in rows],
+                       columns=["رقم السند", "التاريخ", "النوع", "الحساب", "التصنيف", "الطرف", "المبلغ", "البيان",
+                                "أنشأه", "📎"]),
+          money_cols=["المبلغ"], height=min(420, 60 + 35 * len(rows)),
+          quick_view=[{"t": "voucher", "id": r[0]} for r in rows], qv_key="cr_tbl")
+    st.caption(f"{L('مقبوضات')}: {money(sum(r[6] for r in rows if r[2] == 'قبض'))}   |   "
+               f"{L('مدفوعات')}: {money(sum(r[6] for r in rows if r[2] == 'صرف'))}")
+    pick = st.selectbox("📎 مرفقات سند (رفع / معاينة / تحميل)", [r[0] for r in rows], index=None,
+                        format_func=lambda t: next(f"سند {r[2]} رقم {r[0]} — {r[1]} — {r[5] or ''} — {money(r[6])}"
+                                                   for r in rows if r[0] == t),
+                        key="voucher_att_pick", placeholder="اختر السند")
+    if pick:
+        attachments_box("voucher", pick)
 
 
 def go_pay_invoice(kind, inv_id):
@@ -4261,6 +5360,17 @@ def orders_section(kind):
         item = c1.selectbox("الصنف", list(cat), index=None, key=f"ord_item_{kind}", placeholder="ابحث بالاسم أو الكود",
                             format_func=lambda c: f"{c} - {cat[c][0]} (المتاح {cat[c][4]:g})")
         qty = c2.number_input("الكمية", min_value=0.0, step=1.0, format="%.3f", key=f"ord_qty_{kind}")
+        pi = F.item_purchase_info(item) if item and not sales else None
+        if pi:   # بطاقة مرجعية للصنف قبل إدخال السعر
+            with st.container(border=True, key="ord_item_ref"):
+                m = st.columns(3)
+                m[0].metric("متوسط التكلفة الحالي", f"{money(pi['avg'])} ر.س" if pi["avg"] else "-")
+                m[1].metric("الكمية المتواجدة في المخزن", f"{pi['qty']:,.3f} {pi['unit']}")
+                m[2].metric("آخر سعر شراء", f"{money(pi['last'])} ر.س" if pi["last"] else "-")
+                if pi["last"]:
+                    st.caption(" • ".join(x for x in (
+                        f"{L('آخر شراء')}: {pi['last_date']}" if pi["last_date"] else "", pi["last_party"] or "",
+                        L("من بيانات مستوردة") if pi["last_src"] == "import" else "") if x))
         c1, c2, c3 = st.columns([1, 1, 1])
         default_price = (cat[item][2] if sales else cat[item][3]) if item else 0.0
         price = c1.number_input("السعر" if sales else "التكلفة", min_value=0.0, value=float(default_price), format="%.2f",
@@ -4701,7 +5811,7 @@ def _qv_on_select(key):
         return
     steps = st.session_state.get("_qv_map", {}).get(key) or []
     if 0 <= r < len(steps) and steps[r]:
-        chain_open(steps[r])
+        (chain_push if _chain().get("open") else chain_open)(steps[r])   # من جدول داخل النافذة: خطوة تالية مع إمكانية الرجوع
     try:
         st.session_state[key] = {"selection": {"rows": rows, "columns": [], "cells": []}}
     except Exception:  # noqa: BLE001  نسخ أقدم لا تسمح بضبط التحديد برمجياً
@@ -4768,6 +5878,10 @@ def _step_label(step):
             return f"{_kind_noun(step['k'])['inv']} {F.invoice_number(step['k'], step['id'])}"
         if t == "partner":
             return f"{ {'customer': 'العميل', 'supplier': 'المورد'}.get(step['role'], 'العميل/المورد')} {step['code']}"
+        if t in ("voucher", "discount", "return"):
+            return f"{ {'voucher': 'سند', 'discount': 'إشعار خصم', 'return': 'مرتجع'}[t]} #{step['id']}"
+        if t == "asset":
+            return f"أصل #{step['id']}"
         if t == "item":
             return f"صنف {step['code']}"
         if t == "account":
@@ -4790,10 +5904,18 @@ def _step_allowed(step):
         if step["role"] == "both":
             return can_fin("customer") and can_fin("supplier")
         return can("customers" if step["role"] == "customer" else "suppliers") or can_fin(step["role"])
+    if t == "voucher":
+        return can("cash") or can("statement") or can("reports")
+    if t == "discount":
+        return can("discounts") or can("statement") or can("sales.discount") or can("purchase.discount")
+    if t == "return":
+        return can("returns") or can("statement")
     if t == "item":
         return can("inventory")
     if t == "account":
         return can("ledger")
+    if t == "asset":
+        return can("assets")
     return False
 
 
@@ -4867,8 +5989,12 @@ def _qv_journal(step):
                         st.rerun()
         else:
             st.caption("القيد العكسي متاح للمدير ولمن لديه صلاحية التعديل.")
-    with st.expander("📎 المرفقات"):
-        attachments_box("journal", eid)
+    if is_editor() and not h[4]:
+        box = lazy_expander("✏️ تعديل مباشر بنفس الرقم", f"qv_x_je_{eid}")
+        if box.open:
+            with box:
+                journal_edit_form(eid, "qv")
+    attachments_box("journal", eid, "qv")
 
 
 # ---------- 📝 الأمر (بيع / شراء)
@@ -4918,6 +6044,11 @@ def _qv_order(step):
             with cols[i % len(cols)]:
                 _go_btn(f"👁️ {n['ful']} #{fid} ({fd}){' • مفوتر' if inv else ''}", {"t": "ful", "k": kind, "id": fid},
                         f"qv_ord_ful_{kind}_{oid}_{fid}")
+    if is_editor():
+        box = lazy_expander("✏️ تعديل مباشر بنفس الرقم", f"qv_x_oe_{kind}_{oid}")
+        if box.open:
+            with box:
+                order_edit_form(kind, oid, "qv")
     download_on_demand(f"طباعة {n['order']}", f"qv_ord_pdf_{kind}_{oid}", F.build_order_pdf, ".pdf", "application/pdf",
                        f"order_{kind}_{oid}.pdf", kind, oid)
 
@@ -5038,11 +6169,14 @@ def _qv_ful(step):
         stack = _chain().get("stack", [])
         if h[1] and not any(s.get("t") == "order" and s.get("id") == h[1] for s in stack):
             _go_btn(f"📝 فتح {n['order']} #{h[1]}", {"t": "order", "k": kind, "id": h[1]}, f"qv_ful_ord_{kind}_{fid}")
+    if is_editor():
+        box = lazy_expander("✏️ تعديل مباشر بنفس الرقم", f"qv_x_fe_{kind}_{fid}")
+        if box.open:
+            with box:
+                fulfil_edit_form(kind, fid, "qv")
     download_on_demand(f"طباعة {n['ful']}", f"qv_ful_pdf_{kind}_{fid}", F.build_fulfilment_pdf, ".pdf", "application/pdf",
                        f"{'delivery' if sales else 'receipt'}_{fid}.pdf", kind, fid)
-    if not sales:
-        with st.expander("📎 فاتورة المورد الورقية (المرفقات)"):
-            attachments_box("receipt", fid)
+    attachments_box("delivery" if sales else "receipt", fid, "qv")
 
 
 # ---------- 🧾 مسودة الفاتورة النهائية من الإذن ← اعتماد وإصدار
@@ -5149,8 +6283,137 @@ def _qv_invoice(step):
             chain_close()
             go_discount(kind, inv_id)
             st.rerun()
+    invoice_actions(kind, inv_id, "qv")
     download_on_demand("طباعة الفاتورة PDF", f"qv_inv_pdf_{kind}_{inv_id}", F.build_invoice_pdf, ".pdf", "application/pdf",
                        f"invoice_{h[0]}.pdf", kind, inv_id)
+    attachments_box(kind, inv_id, "qv")
+
+
+# ---------- 💵 سند القبض / الصرف
+def _qv_voucher(step):
+    tid = step["id"]
+    with F.db() as conn:
+        v = conn.execute("SELECT trans_type, trans_date, account_bank, category, party_code, party_name, amount, "
+                         "COALESCE(description,''), COALESCE(alloc_type,''), alloc_id, COALESCE(rep_name,''), created_by, created_at "
+                         "FROM cash_transactions WHERE trans_id=?", (tid,)).fetchone()
+        links = conn.execute("SELECT kind, invoice_id, amount FROM advance_allocations WHERE trans_id=? ORDER BY alloc_id",
+                             (tid,)).fetchall()
+    if not v:
+        st.error("السند غير موجود (ربما حُذف).")
+        return
+    if v[8] in F.FLOW and v[9]:
+        links = [(v[8], v[9], v[6])] + links
+    free = round(v[6] - sum(x[2] for x in links), 2)
+    partner = v[3] == F.CAT_PARTNER
+    _qv_head(f"سند {v[0]} رقم {tid}", f"{v[4] or ''} {v[5] or ''}".strip(),
+             [(f"{money(v[6])} ر.س", "ok"), ("دفعة مقدمة / تحت الحساب" if partner and not links else "", "warn")])
+    _qv_facts([("التاريخ", v[1]), ("الخزينة / البنك", v[2]), ("التصنيف", v[3]), ("البيان", v[7] or "-"),
+               ("المندوب", v[10] or "-"), ("أنشأه", F.created_by_label(v[11])), ("وقت الإنشاء", v[12] or "-")])
+    for k, i, a in links:
+        _go_btn(f"🧾 {F.invoice_number(k, i)} — {money(a)}", {"t": "invoice", "k": k, "id": i}, f"qv_v_{tid}_{k}_{i}")
+    if partner and links and free > 0.005:
+        st.caption(f"{L('تحت الحساب')}: {money(free)} {L('ر.س')}")
+    attachments_box("voucher", tid, "qv")
+    if is_editor():
+        box = lazy_expander("✏️ تعديل مباشر بنفس الرقم", f"qv_x_ve_{tid}")
+        if box.open:
+            with box:
+                voucher_edit_form(tid, "qv")
+
+
+# ---------- 🏷️ إشعار الخصم
+def _qv_discount(step):
+    ok, res = run_safe(F.load_post_discount, step["id"])
+    if not ok or not res or not res[0]:
+        st.info("الإشعار غير موجود (ربما أُلغي).")
+        return
+    d, lines = res
+    sales = d["kind"] == F.DISC_SALES
+    _qv_head(f"{'إشعار دائن لعميل' if sales else 'إشعار خصم من مورد'} {d['discount_no']}", f"{d['party_code']} - {d['party_name']}",
+             [(f"{money(d['total_amount'])} ر.س", "ok")])
+    _qv_facts([("التاريخ", d["discount_date"]), ("قبل الضريبة", money(d["subtotal"])), ("الضريبة", money(d["vat_amount"])),
+               ("الفاتورة", F.invoice_number(d["kind"], d["invoice_id"]) if d["invoice_id"] else "-"),
+               ("سبب الخصم", d["reason"] or "-"), ("ملاحظات", d["notes"] or "-")])
+    if lines:
+        table(pd.DataFrame([(c, n, a) for c, n, a, _ in lines], columns=["الكود", "الصنف", "الخصم الموزع"]),
+              money_cols=["الخصم الموزع"])
+    with st.container(horizontal=True):
+        discount_cancel_box(step["id"], d["kind"], "qv")
+        if is_editor() and st.button("✏️ تعديل الإشعار بنفس رقمه", key=f"qv_d_edit_{step['id']}"):
+            chain_close()
+            go_to(d["kind"], **{f"_flow_goto_{d['kind']}": "disc", f"_disc_edit_{d['kind']}": step["id"]})
+            st.rerun()
+    if d["invoice_id"]:
+        _go_btn("🧾 عرض الفاتورة", {"t": "invoice", "k": d["kind"], "id": d["invoice_id"]}, f"qv_d_inv_{step['id']}")
+    attachments_box("discount", step["id"], "qv")
+
+
+# ---------- ↩️ المرتجع
+def _qv_return(step):
+    with F.db() as conn:
+        r = conn.execute("SELECT return_no, return_type, return_date, party_code, party_name, invoice_id, COALESCE(notes,'') "
+                         "FROM returns_invoices WHERE return_id=?", (step["id"],)).fetchone()
+        rows = conn.execute("SELECT item_code, item_name, quantity, subtotal, vat_amount, total_amount FROM returns_invoices WHERE "
+                            + ("return_no=?" if r and r[0] else "return_id=?") + " ORDER BY return_id",
+                            (r[0] if r and r[0] else step["id"],)).fetchall()
+    if not r:
+        st.info("المرتجع غير موجود (ربما حُذف).")
+        return
+    kind = "sales" if r[1] == F.SALES_RETURN else "purchase"
+    _qv_head(f"{r[1]} {r[0] or step['id']}", f"{r[3]} - {r[4]}", [(f"{money(sum(x[5] for x in rows))} ر.س", "ok")])
+    _qv_facts([("التاريخ", r[2]), ("الفاتورة", F.invoice_number(kind, r[5]) if r[5] else "-"), ("ملاحظات", r[6] or "-")])
+    table(pd.DataFrame(rows, columns=["الكود", "الصنف", "الكمية", "قبل الضريبة", "الضريبة", "الإجمالي"]), qty_cols=["الكمية"],
+          money_cols=["قبل الضريبة", "الضريبة", "الإجمالي"])
+    if r[0]:
+        return_delete_box(r[0], "qv")
+    if r[0] and r[5] and is_editor():
+        box = lazy_expander(f"✏️ {L('تعديل المرتجع')} {r[0]}", f"qv_x_re2_{r[0]}")
+        if box.open:
+            with box:
+                return_form(kind, r[5], "qvr", r[0])
+    if r[5]:
+        _go_btn("🧾 عرض الفاتورة", {"t": "invoice", "k": kind, "id": r[5]}, f"qv_r_inv_{step['id']}")
+    attachments_box("return", step["id"], "qv")
+
+
+# ---------- 👥 البيانات الأساسية للعميل / المورد وتعديلها
+def partner_basics_box(code, role):
+    ok, b = run_safe(F.partner_basics, code)
+    if not ok:
+        return None
+    facts = [("الكود", code), ("الهاتف", b["phone"]), ("السجل التجاري", b["cr"]), ("الرقم الضريبي", b["vat"]),
+             ("العنوان", b["address"]), ("البريد", b["email"]), ("المندوب", b["rep"] or "غير مربوط بمندوب")]
+    _qv_facts(facts)
+    if not any(can(p) for p, f in (("customers", "is_customer"), ("suppliers", "is_supplier")) if b[f]):
+        return b
+    flag = f"pt_edit_{code}"
+    if not st.session_state.get(flag):
+        st.button("✏️ تعديل البيانات", key=f"qv_pt_editbtn_{code}", type="primary", on_click=set_state, kwargs={flag: True})
+        return b
+    with st.form(f"qv_pt_form_{code}"):
+        name = st.text_input("الاسم", b["name"])
+        c1, c2 = st.columns(2)
+        phone, email = c1.text_input("الهاتف", b["phone"]), c2.text_input("البريد", b["email"])
+        cr, vat = c1.text_input("السجل التجاري", b["cr"]), c2.text_input("الرقم الضريبي", b["vat"])
+        address = st.text_input("العنوان", b["address"])
+        reps = [""] + F.rep_names(include=b["rep"] or None)
+        c1, c2 = st.columns(2)
+        rep = c1.selectbox("المندوب", reps, index=reps.index(b["rep"]) if b["rep"] in reps else 0,
+                           format_func=lambda x: x or "— بدون مندوب —")
+        rep_date = c2.date_input("تاريخ سريان المندوب", date.today(), format="YYYY-MM-DD")
+        first = b["first_invoice"]
+        whole = bool(first and not b["rep"]) and st.checkbox(
+            "ربط المندوب بكل حركات الطرف السابقة (من أول فاتورة)", value=True,
+            help="الطرف غير مربوط حالياً: يظهر المندوب فوراً في فواتيره وسنداته وتقاريره السابقة.")
+        with st.container(horizontal=True):
+            save = st.form_submit_button("💾 حفظ البيانات", type="primary")
+            st.form_submit_button("إلغاء", on_click=set_state, kwargs={flag: None})
+    if save:
+        ok, _ = run_safe(F.update_partner_basics, code, name, phone, email, address, cr, vat, rep,
+                         first if whole else rep_date.isoformat())
+        if ok:
+            _done(f"تم حفظ بيانات {code}.", flag)
+    return b
 
 
 # ---------- 👥 كشف حساب العميل / المورد
@@ -5158,22 +6421,23 @@ def _qv_partner(step):
     role, code = step["role"], step["code"]
     sales = role == "customer"
     both = role == "both"
+    if not (can_fin("customer") and can_fin("supplier") if both else can_fin(role)):   # البيانات الأساسية تظهر بلا أرصدة
+        partner_basics_box(code, role)
     if both and not (can_fin("customer") and can_fin("supplier")):
         st.info("🔒 عرض الأرصدة والحركات غير متاح لصلاحياتك.")
         return
     if not both and not can_fin(role):
         st.info("🔒 عرض الأرصدة والحركات غير متاح لصلاحياتك.")
         return
-    ok, res = run_safe(F.fetch_partner_statement, code, False, role, True)
+    ok, res = run_safe(F.fetch_partner_statement, code, True, role, True)
     if not ok:
         return
-    info, rows, tot_d, tot_c, bal = res
+    info, rows, tot_d, tot_c, bal, keys = res
     side = "مدين (عليه)" if bal > 0.005 else ("دائن (له)" if bal < -0.005 else "متزن")
     _qv_head(f"{'العميل والمورد (مقاصة)' if both else ('العميل' if sales else 'المورد')}: {info[0]}", code,
              [(f"الرصيد {money(abs(bal))} {side}", "ok" if abs(bal) <= 0.005 else ("warn" if bal > 0 else "info")),
               (f"{len(rows)} حركة", "info")])
-    _qv_facts([("الكود", code), ("الهاتف", info[1] or "-"), ("السجل التجاري", info[2] or "-"),
-               ("الرقم الضريبي", info[3] or "-"), ("العنوان", info[4] or "-")])
+    partner_basics_box(code, role)
     m = st.columns(3)
     m[0].metric("إجمالي المدين", money(tot_d))
     m[1].metric("إجمالي الدائن", money(tot_c))
@@ -5184,8 +6448,10 @@ def _qv_partner(step):
             st.caption(f"💳 الحد الائتماني {money(cst['limit'])} • المتاح {money(cst['available'])} • "
                        f"الاستخدام {cst['usage']:,.1f}%" + (" • ⛔ متجاوز" if cst["exceeded"] else ""))
     st.markdown("**آخر الحركات**")
-    last = list(reversed(rows[-60:]))
-    table(pd.DataFrame(last, columns=["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد"]), height=340)
+    last_keys = list(reversed(keys[-60:]))
+    last = [r + (x,) for r, x in zip(reversed(rows[-60:]), F.statement_statuses(last_keys))]
+    table(pd.DataFrame(last, columns=["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد", "حالة السداد"]), height=340,
+          quick_view=statement_steps(last_keys), qv_key=f"qv_pt_rows_{role}_{code}", col_px=STMT_PX)
     c1, c2 = st.columns(2)
     if can("statement"):
         c1.button("📜 فتح الكشف الكامل", width="stretch", key=f"qv_pt_full_{code}", on_click=_leave_to,
@@ -5237,7 +6503,8 @@ def _qv_account(step):
 
 
 QV_RENDER = {"account": _qv_account, "journal": _qv_journal, "order": _qv_order, "deliver": _qv_deliver, "ful": _qv_ful, "review": _qv_review,
-             "invoice": _qv_invoice, "partner": _qv_partner, "item": _qv_item}
+             "invoice": _qv_invoice, "partner": _qv_partner, "item": _qv_item, "voucher": _qv_voucher,
+             "discount": _qv_discount, "return": _qv_return, "asset": _qv_asset}
 
 
 def _chain_dismiss():
@@ -5247,6 +6514,8 @@ def _chain_dismiss():
 @st.dialog("👁️ المعاينة السريعة", width="large", on_dismiss=_chain_dismiss)
 def quick_view_dialog():
     ch = _chain()
+    if U():
+        F.set_current_user(U()["username"], "web", U())
     if not ch.get("open"):
         # زر داخل النافذة أغلقها وانتقل لصفحة (callback مثل _leave_to): النافذة fragment، فنعيد تشغيل التطبيق كاملاً
         st.rerun()
@@ -5313,6 +6582,7 @@ PAGES = [
     ("journal", "📓 القيود اليومية", page_journal),
     ("ledger", "📚 الدفتر العام والقوائم المالية", page_ledger),
     ("ifrs", "📑 القوائم المالية (IFRS)", page_ifrs),
+    ("assets", "🏢 الأصول الثابتة والإهلاك", page_assets),
     ("planning", "🧭 التخطيط المالي والائتمان", page_planning),
     ("coa", "🗂️ دليل الحسابات", page_coa),
     ("company", "⚙️ الإعدادات", page_settings),
@@ -5324,7 +6594,7 @@ PAGES = [
 PAGE_PERM = {"ifrs": "ledger", "app_errors": "audit"}
 NAV_GROUPS = [("الرئيسية", ["dashboard"]), ("البيانات والمخزون", ["import", "customers", "suppliers", "reps", "inventory"]),
               ("العمليات", ["sales", "purchase", "cash"]),
-              ("الحسابات", ["statement", "discounts", "income", "reports", "journal", "ledger", "ifrs", "coa"]),
+              ("الحسابات", ["statement", "discounts", "income", "reports", "journal", "assets", "ledger", "ifrs", "coa"]),
               ("التخطيط", ["planning"]),
               ("الإدارة", ["company", "users", "audit", "app_errors"])]
 

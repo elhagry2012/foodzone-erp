@@ -236,7 +236,7 @@ def open_invoices_due(as_of=None):
         # الخصومات اللاحقة لكل الفواتير باستعلام واحد (بدل استعلام لكل فاتورة) — نفس invoice_discount_total
         try:
             discs = {(k, i): s or 0.0 for k, i, s in conn.execute(
-                "SELECT kind, invoice_id, SUM(total_amount) FROM post_discounts GROUP BY kind, invoice_id")}
+                "SELECT kind, invoice_id, SUM(total_amount) FROM v_invoice_credits GROUP BY kind, invoice_id")}
         except sqlite3.OperationalError:  # قاعدة قديمة قبل إنشاء الجدول
             discs = {}
         for kind, sql in (("c", "SELECT invoice_id, COALESCE(invoice_no, invoice_id), invoice_date, customer_code, customer_name, "

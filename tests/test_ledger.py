@@ -129,9 +129,10 @@ def test_post_discount_and_openings_and_depreciation(world):
         n_dep = conn.execute("SELECT COUNT(*) FROM gl_entries WHERE source_type='asset'").fetchone()[0]
     import datetime as _dt
     t = _dt.date.today()
-    expected = min(max((t.year - 2026) * 12 + t.month - 1, 0), 12)
-    assert n_dep == expected
-    assert _bal(F, "gl_acc_dep_acc") == -1000.0 * expected
+    last = F.depreciation_period(t)      # آخر شهر مكتمل؛ يناير من يوم 15 = 17 يوماً من 31
+    n = min((last.year - 2026) * 12 + last.month, 13)
+    assert n_dep == n
+    assert _bal(F, "gl_acc_dep_acc") == -round(1000 * min(n - 1 + 17 / 31, 12), 2)
     _assert_reconciled(F)
 
 

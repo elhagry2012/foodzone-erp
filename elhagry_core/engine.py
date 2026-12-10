@@ -216,6 +216,8 @@ TYPE_ASSET, TYPE_LIAB, TYPE_EQUITY, TYPE_REV, TYPE_EXP = "أصول", "خصوم",
 ACCOUNT_TYPES = [TYPE_ASSET, TYPE_LIAB, TYPE_EQUITY, TYPE_REV, TYPE_EXP]
 # حسابات يحسبها النظام تلقائياً (تكلفة المبيعات، مردودات المشتريات، الإهلاك): لا تُضاف من القيود لقائمة الدخل منعاً للازدواج
 SYSTEM_PL_PREFIXES = ("4111", "412", "42")
+STOCK_COUNT_SOURCE = "stock_count"   # قيود التسوية الجردية (عجز/زيادة) — operations.post_stock_count_journal
+HW_LEDGER_ASSET_SOURCE = "hw_ledger_asset"   # قيود أصول دفتر أستاذ HansaWorld بتاريخ كل حركة (assets.post_ledger_assets)
 HW_LEDGER_EXP_SOURCE = "hw_ledger_exp"   # قيود مصروفات دفتر أستاذ HansaWorld بتاريخ كل حركة (hansa_import.post_ledger_expenses)
 # أكواد الشركاء القديمة المؤرشفة (OLD-...) بعد إعادة الترقيم بأكواد HansaWorld: تبقى بقاعدة البيانات للمرجعية والمطابقة
 # ولا تظهر في القوائم والتقارير ولا تدخل في ربط العميل بالمورد.
@@ -679,6 +681,27 @@ def require_perm(key, action=""):
                     + (f" لتنفيذ: {action}" if action else "") + ".\nراجع مدير النظام.")
 
 
+def is_direct_editor(user=None):
+    """صلاحية «التعديل المباشر بنفس رقم القيد/المستند»: لحساب المدير الرئيسي وحده (بمطابقة اسم الدخول حرفياً)، وليست لكل مدير.
+    بدون مستخدم مسجّل (النظام/الاستيراد/الاختبارات) = مسموح."""
+    u = user if user is not None else _CURRENT_PERMS.get()
+    if u is None:
+        return True
+    main = (main_admin_user() or "").strip().casefold()
+    return bool(main) and bool(u.get("is_admin")) and (u.get("username") or "").strip().casefold() == main
+
+
+def require_direct_edit(action="تعديل مستند مسجل"):
+    if not is_direct_editor():
+        raise UserError(f"{action}: التعديل المباشر للقيود والمستندات المسجلة متاح لحساب المدير الرئيسي فقط.")
+
+
+def has_explicit_perm(key, user=None):
+    """صلاحية حساسة لا تُمنح ضمنياً: المدير، أو مستخدم اختير له المفتاح صراحةً."""
+    u = user if user is not None else _CURRENT_PERMS.get()
+    return u is None or bool(u.get("is_admin")) or (key in u["perms"] and user_can(u, key))
+
+
 def current_user_name():
     v = _CURRENT_USER.get()
     return (v[0] if v and v[0] else "النظام")
@@ -924,6 +947,59 @@ CREATE TABLE IF NOT EXISTS fixed_assets (
     salvage_value REAL DEFAULT 0,
     useful_life_years INTEGER NOT NULL CHECK (useful_life_years > 0),
     monthly_depreciation REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stock_counts (
+    count_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    count_no TEXT UNIQUE,
+    count_date TEXT NOT NULL,
+    notes TEXT,
+    journal_entry_id INTEGER,
+    created_by TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS stock_count_lines (
+    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    count_id INTEGER NOT NULL REFERENCES stock_counts(count_id) ON DELETE CASCADE,
+    item_code TEXT NOT NULL,
+    item_name TEXT,
+    unit TEXT,
+    book_qty REAL NOT NULL DEFAULT 0,
+    counted_qty REAL NOT NULL DEFAULT 0,
+    diff REAL NOT NULL DEFAULT 0,
+    unit_cost REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_scl_item ON stock_count_lines(item_code);
+CREATE INDEX IF NOT EXISTS idx_scl_count ON stock_count_lines(count_id);
+
+CREATE TABLE IF NOT EXISTS cash_closures (
+    closure_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    closure_date TEXT UNIQUE NOT NULL,
+    opening REAL NOT NULL DEFAULT 0,
+    receipts REAL NOT NULL DEFAULT 0,
+    payments REAL NOT NULL DEFAULT 0,
+    closing REAL NOT NULL DEFAULT 0,
+    details TEXT,
+    notes TEXT,
+    closed_by TEXT,
+    closed_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cancelled_discounts (
+    cancel_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    discount_no TEXT,
+    kind TEXT,
+    discount_date TEXT,
+    party_code TEXT,
+    party_name TEXT,
+    invoice_no TEXT,
+    subtotal REAL,
+    vat_amount REAL,
+    total_amount REAL,
+    original_reason TEXT,
+    cancel_reason TEXT,
+    cancelled_by TEXT,
+    cancelled_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS daily_closures (
@@ -1249,7 +1325,17 @@ CREATE INDEX IF NOT EXISTS idx_psl_order ON purchase_service_lines(order_id);
 
 # أعمدة تُضاف للجداول القديمة (تغطي قاعدة النسخة السابقة وقاعدة النسخة الأحدث). آمنة للتكرار.
 NEW_COLUMNS = [
+    # مرتجع مربوط بفاتورة: رقم سند المرتجع، الفاتورة، بندها، وهل بندها من مرجع HansaWorld (فاتورة بالإجمالي)
+    ("returns_invoices", "return_no", "TEXT"),
+    ("returns_invoices", "invoice_id", "INTEGER"),
+    ("returns_invoices", "invoice_line_id", "INTEGER"),
+    ("returns_invoices", "hw_line", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "role_id", "INTEGER"),
+    # سجل الأصول: حساب التكلفة (التصنيف)، بدء الاستخدام، مفتاح المستند المصدر، والحالة (نشط / مستبعد)
+    ("fixed_assets", "account_code", "TEXT"),
+    ("fixed_assets", "start_date", "TEXT"),
+    ("fixed_assets", "source_key", "TEXT"),
+    ("fixed_assets", "status", "TEXT"),
     ("attachments", "file_path", "TEXT"),   # مسار الملف داخل مجلد المرفقات (المرفقات القديمة تبقى داخل القاعدة)
     ("cash_transactions", "rep_name", "TEXT"),   # المندوب الموروث تلقائياً (للعمولات على التحصيلات)
     ("sales_invoice_lines", "delivery_line_id", "INTEGER"),
@@ -1427,6 +1513,17 @@ CREATE VIEW v_stock_out AS
            'إذن تسليم ' || d.delivery_id, d.customer_code, l.unit_cost, 'delivery', d.delivery_id
     FROM sales_delivery_lines l JOIN sales_deliveries d ON d.delivery_id = l.delivery_id;
 
+-- ما يخفض المستحق على الفاتورة غير السداد النقدي: الخصومات اللاحقة المربوطة + المرتجعات المربوطة
+DROP VIEW IF EXISTS v_invoice_credits;
+CREATE VIEW v_invoice_credits AS
+    SELECT kind AS kind, invoice_id AS invoice_id, subtotal AS subtotal, vat_amount AS vat_amount,
+           total_amount AS total_amount, 'discount' AS src
+    FROM post_discounts WHERE invoice_id IS NOT NULL
+    UNION ALL
+    SELECT CASE return_type WHEN 'مرتجع مبيعات' THEN 'sales' ELSE 'purchase' END, invoice_id, subtotal, vat_amount,
+           total_amount, 'return'
+    FROM returns_invoices WHERE invoice_id IS NOT NULL;
+
 DROP VIEW IF EXISTS v_batches;
 CREATE VIEW v_batches AS
     SELECT h.purchase_date AS mdate, h.created_at AS created_at, l.item_code AS item_code, l.quantity AS qty,
@@ -1448,6 +1545,7 @@ def migrate_schema(conn):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
     # فهرس قيود النظام بالمصدر والتاريخ (العمود source_type يُضاف بالترحيل أعلاه في القواعد القديمة)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_source ON journal_entries(source_type, entry_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ret_invoice ON returns_invoices(invoice_id, return_type)")
     # سداد الفاتورة من السندات المربوطة مباشرة: يُستعلم لكل فاتورة (فحص السلامة، توزيع سندات الاستيراد، تحديث المسدد)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cash_alloc ON cash_transactions(alloc_type, alloc_id)")
 
@@ -1809,7 +1907,7 @@ def normalize_permissions(perms):
     perms = perms + [k[:-7] for k in perms if k.endswith("_create") and k[:-7] in SUB_PARENT and k[:-7] not in perms]
     pages = [k for k in PERMISSION_KEYS if k in perms]
     subs_all = [k for k in perms if k in SUB_PARENT and SUB_PARENT[k] in pages]
-    for parent in (p_ for p_ in pages if p_ in SUB_PERMISSIONS):
+    for parent in (p_ for p_ in pages if p_ in SUB_PERMISSIONS and p_ != "dashboard"):   # اللوحة بلا اختيار = كل البطاقات
         if not any(s_ in subs_all for s_, _ in SUB_PERMISSIONS[parent]):
             raise UserError(f"حددت صفحة «{dict(PERMISSIONS)[parent]}» بدون أي صلاحية تفصيلية داخلها.\n"
                             "اختر صلاحية فرعية واحدة على الأقل.")
@@ -2143,21 +2241,43 @@ RESET_TABLES = ("advance_allocations",
                 "purchase_service_lines",
                 "sales_deliveries", "purchase_receipts", "sales_invoices", "purchase_invoices",
                 "sales_order_lines", "purchase_order_lines", "sales_orders", "purchase_orders",
-                "returns_invoices", "cash_transactions", "daily_closures", "post_discount_lines",
+                "returns_invoices", "cash_transactions", "daily_closures", "cash_closures", "post_discount_lines",
+                "stock_count_lines", "stock_counts", "cancelled_discounts",
                 "post_discounts", "journal_lines", "journal_entries",
                 # سجل استيراد HansaWorld (يُعاد الاستيراد بعد التصفير بدون أن يُعتبر مكرراً)
                 # ولقطات فتراته: بقاؤها بعد التصفير يرفض ميزاناً أقدم ويقسم الفترات على بيانات محذوفة
                 "hw_import_map", "hw_item_history", "hw_tb_snapshots", "hw_stock_snapshots",
                 "hw_ledger_cogs")
-RESET_SEQUENCES = ("sales_invoice", "purchase_invoice", "purchase_discount", "sales_discount")
+RESET_SEQUENCES = ("sales_invoice", "purchase_invoice", "purchase_discount", "sales_discount", "return", "stock_count")
+FULL_RESET_SEQUENCES = ("item", "customer", "supplier")
 # التصفير الكامل (كل شيء): بالإضافة للحركات — الدفتر العام والعملاء والموردون والأصناف والأصول والموازنات ومراجع HansaWorld
-# وسجل التدقيق. يبقى: المستخدمون وأدوارهم (حتى يستمر الدخول)، بيانات الشركة والإعدادات وكلمات المرور، هيكل دليل الحسابات،
-# سجل المناديب، والترقيم.
+# وسجل التدقيق والمناديب ومراجع المقارنة وملفات التصدير والسجلات المؤقتة، ويبدأ كل الترقيم من 1.
+# يبقى: المستخدمون وأدوارهم (حتى يستمر الدخول)، بيانات الشركة والإعدادات وكلمات المرور، هيكل دليل الحسابات، والنسخ الاحتياطية.
 FULL_RESET_TABLES = ("partner_rep_history", "budgets", "fixed_assets", "hw_tb_reference", "hw_pl_reference",
-                     "password_reset_requests", "inventory", "business_partners",
+                     "hw_sales_ref_lines", "pl_compare_lines", "pl_compare_refs",
+                     "password_reset_requests", "inventory", "business_partners", "sales_reps",
                      # آخراً: حذف الأصناف والأطراف والأصول يملأ طابور الترحيل عبر المشغلات
                      "gl_queue", "gl_lines", "gl_entries")
-FULL_RESET_SETTINGS = ("hw_import_last", "hw_pay_modes")
+FULL_RESET_SETTINGS = ("hw_import_last", "hw_pay_modes", "sales_ref_rep_aliases", "gl_open_date", "gl_dep_month",
+                       "gl_rebuilt_at", "gl_last_error")
+
+
+def clear_temp_files():
+    """ملفات التصدير المؤقتة (exports) وسجلات الأخطاء (logs) داخل مجلد الشركة فقط. يرجع عدد الملفات المحذوفة.
+    النسخ الاحتياطية والمرفقات المؤرشفة لا تُمس. ملف مفتوح في برنامج آخر يُتخطى."""
+    n = 0
+    for d in (os.path.join(DATA_DIR, "exports"), LOG_DIR):
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            path = os.path.join(d, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                try:
+                    os.remove(path)
+                    n += 1
+                except OSError:
+                    pass
+    return n
 FULL_RESET_PHRASE = "تصفير كامل"
 
 
@@ -2222,6 +2342,8 @@ def reset_transactions(password, clear_audit=False, full=False, confirm=None):
                         deleted[table] = conn.execute(f"DELETE FROM {table}").rowcount
                 conn.execute(f"DELETE FROM app_settings WHERE key IN ({','.join('?' * len(FULL_RESET_SETTINGS))})",
                              FULL_RESET_SETTINGS)
+                conn.execute(f"UPDATE sequences SET next_value=1 WHERE name IN ({','.join('?' * len(FULL_RESET_SEQUENCES))})",
+                             FULL_RESET_SEQUENCES)
                 # حسابات أنشأها استيراد HansaWorld (حساب الوسيط وفروع «رصيد HansaWorld») تُحذف بعد حذف حركاتها
                 conn.execute("DELETE FROM chart_of_accounts WHERE COALESCE(is_group,0)=0 AND (account_name=? OR "
                              "account_name LIKE '% — رصيد HansaWorld')", (HW_CLEARING_NAME,))
@@ -2243,7 +2365,8 @@ def reset_transactions(password, clear_audit=False, full=False, confirm=None):
         raise UserError(f"تعذر التصفير بسبب خطأ في قاعدة البيانات، ولم يُحذف شيء (تم التراجع الكامل).\nالتفاصيل: {e}")
     except sqlite3.IntegrityError as e:
         raise UserError(f"تعذر التصفير بسبب ارتباطات بين الجداول، ولم يُحذف شيء (تم التراجع الكامل).\nالتفاصيل: {e}")
-    return dict(backup=backup, deleted=deleted, audit_cleared=audit_cleared, full=full)
+    files = clear_temp_files() if full else 0
+    return dict(backup=backup, deleted=deleted, audit_cleared=audit_cleared, full=full, temp_files=files)
 
 
 def auto_backup_daily():
@@ -2263,16 +2386,54 @@ def auto_backup_daily():
 # ============================================================
 # منطق التقارير (منفصل عن الواجهة)
 # ============================================================
-def months_elapsed(purchase_date, as_of, life_years):
-    """الإهلاك يبدأ من الشهر التالي لشهر الشراء."""
-    p = datetime.strptime(purchase_date, "%Y-%m-%d").date()
-    months = (as_of.year - p.year) * 12 + (as_of.month - p.month)
-    return max(0, min(months, life_years * 12))
+def _dep_month_end(d):
+    return (d.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
 
 
-def accumulated_depreciation(cost, salvage, life_years, purchase_date, as_of):
-    monthly = (cost - (salvage or 0.0)) / (life_years * 12)
-    return monthly * months_elapsed(purchase_date, as_of, life_years)
+def depreciation_period(as_of=None):
+    """آخر يوم في آخر شهر مكتمل حتى التاريخ (لا يتجاوز اليوم): الإهلاك يُثبت في نهاية كل شهر."""
+    d = min(as_of or date.today(), date.today())
+    return d if d == _dep_month_end(d) else d.replace(day=1) - timedelta(days=1)
+
+
+def depreciation_dates(start_date, life_years):
+    """تواريخ قيود إهلاك الأصل (آخر كل شهر) من شهر بدء الاستخدام حتى نهاية عمره."""
+    p = datetime.strptime(start_date, "%Y-%m-%d").date()
+    out, d = [], _dep_month_end(p)
+    for _ in range(int(life_years) * 12 + (1 if p.day > 1 else 0)):   # شهر أول جزئي = يُستكمل الباقي في شهر أخير
+        out.append(d)
+        d = _dep_month_end(d + timedelta(days=1))
+    return out
+
+
+def accumulated_depreciation(cost, salvage, life_years, start_date, as_of):
+    """مجمع الإهلاك (قسط ثابت) حتى آخر شهر مكتمل: من تاريخ بدء الاستخدام الفعلي، والشهر الأول بنسبة أيامه.
+    المصدر الوحيد للإهلاك: قيود الدفتر العام وقائمة الدخل والتقارير كلها منه، فتتطابق بالهللة."""
+    try:
+        p = datetime.strptime(start_date or "", "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return 0.0
+    total = int(life_years or 0) * 12
+    base = (cost or 0.0) - (salvage or 0.0)
+    # شهر لم ينته بعد لا يُحتسب (حتى لو التاريخ المطلوب في المستقبل، ما لم يكن تاريخ خطة مستقبلية من depreciation_dates)
+    end = as_of if as_of == _dep_month_end(as_of) else as_of.replace(day=1) - timedelta(days=1)
+    if total <= 0 or base <= 0 or end < p:
+        return 0.0
+    dim = _dep_month_end(p).day
+    months = (end.year - p.year) * 12 + (end.month - p.month) + (dim - p.day + 1) / dim
+    return round(base * min(months, total) / total, 2)
+
+
+ASSET_EXPENSED = "مصروف مباشر"   # أصل أقل من حد الرسملة (assets.cap_threshold): مصروف بتاريخ اقتنائه بلا إهلاك
+LOW_VALUE_EXP_KEY = "gl_acc_low_value_exp"
+DEP_ASSETS_SQL = ("SELECT purchase_cost, COALESCE(salvage_value,0), useful_life_years, COALESCE(NULLIF(start_date,''), "
+                  "purchase_date) FROM fixed_assets WHERE COALESCE(status,'') NOT IN ('مستبعد', 'مصروف مباشر')")
+
+
+def depreciation_between(assets, d_from, d_to):
+    """مصروف الإهلاك المُثبت في الفترة [d_from, d_to] = قيوده في الدفتر العام. assets = صفوف DEP_ASSETS_SQL."""
+    a, b = depreciation_period(d_from - timedelta(days=1)), depreciation_period(d_to)
+    return round(sum(accumulated_depreciation(*r, b) - accumulated_depreciation(*r, a) for r in assets), 2)
 
 
 # ============================================================
@@ -2362,7 +2523,8 @@ def journal_pl(conn, d_from, d_to, by_month=False):
             f"FROM journal_lines l JOIN journal_entries e ON e.entry_id=l.entry_id "
             f"JOIN chart_of_accounts a ON a.account_code=l.account_code "
             f"WHERE e.entry_date BETWEEN ? AND ? AND a.account_type IN (?,?) "
-            f"AND (e.source_type IS NULL OR e.source_type IN ('hw_tb_expenses', '{HW_LEDGER_EXP_SOURCE}')) GROUP BY 1, 2, 3",
+            f"AND (e.source_type IS NULL OR e.source_type IN ('hw_tb_expenses', '{HW_LEDGER_EXP_SOURCE}', "
+            f"'{STOCK_COUNT_SOURCE}')) GROUP BY 1, 2, 3",
             (d_from, d_to, TYPE_EXP, TYPE_REV)):
         if code.startswith(SYSTEM_PL_PREFIXES):
             continue
@@ -2382,16 +2544,7 @@ def expense_breakdown(conn, d_from, d_to):
     """المصروفات بحسب البند: سندات الصرف المصنفة مصروفات + القيود اليومية على حسابات المصروفات.
     يرجع [(البند، عدد الحركات، المبلغ)] مرتبة تنازلياً."""
     agg = defaultdict(lambda: [0, 0.0])
-    for name, n, amt in conn.execute(
-            "SELECT party_name, COUNT(*), SUM(amount) FROM cash_transactions WHERE trans_type='صرف' AND category=? "
-            "AND trans_date BETWEEN ? AND ? GROUP BY party_name", (CAT_EXPENSE, d_from, d_to)):
-        agg[name][0] += n
-        agg[name][1] += amt or 0.0
-    for _, typ, _, name, amt in journal_pl(conn, d_from, d_to):
-        if typ == TYPE_EXP:
-            agg[name][0] += 1
-            agg[name][1] += amt
-    for name, n, amt in service_expense_rows(conn, d_from, d_to, by="name"):
+    for _acc, name, n, amt in _expense_sources(conn, d_from, d_to, cos=False):   # بلا حسابات تكلفة المبيعات (IFRS)
         agg[name][0] += n
         agg[name][1] += amt
     return sorted(((k, v[0], v[1]) for k, v in agg.items()), key=lambda r: r[2], reverse=True)
@@ -2443,7 +2596,9 @@ def item_card(item_code, d_from, d_to):
                      + one("SELECT SUM(quantity) FROM returns_invoices WHERE item_code=? AND return_type=? "
                            "AND return_date < ?", (item_code, SALES_RETURN, d_from))
                      - one("SELECT SUM(quantity) FROM returns_invoices WHERE item_code=? AND return_type=? "
-                           "AND return_date < ?", (item_code, PURCHASE_RETURN, d_from)))
+                           "AND return_date < ?", (item_code, PURCHASE_RETURN, d_from))
+                     + one("SELECT SUM(l.diff) FROM stock_count_lines l JOIN stock_counts h ON h.count_id=l.count_id "
+                           "WHERE l.item_code=? AND h.count_date < ?", (item_code, d_from)))
         running = base + sum(r[6] or 0.0 for r in hw_rows if r[0] < d_from) + sys_prior
 
         moves = []
@@ -2470,10 +2625,10 @@ def item_card(item_code, d_from, d_to):
                     r[5], r[6], r[7], (r[11], r[12]))
         for r in conn.execute(
                 "SELECT return_date, created_at, return_type, party_name, quantity, unit_price, subtotal, notes, return_id, "
-                "party_code, unit_cost FROM returns_invoices WHERE item_code=? AND return_date BETWEEN ? AND ?",
+                "party_code, unit_cost, return_no FROM returns_invoices WHERE item_code=? AND return_date BETWEEN ? AND ?",
                 (item_code, d_from, d_to)):
             is_add = r[2] == SALES_RETURN
-            add(r[0], (1, r[1] or ""), "النظام", f"{r[2]} ({'إضافة' if is_add else 'خصم'})", f"مرتجع {r[8]}", "", r[9],
+            add(r[0], (1, r[1] or ""), "النظام", f"{r[2]} ({'إضافة' if is_add else 'خصم'})", r[11] or f"مرتجع {r[8]}", "", r[9],
                 r[3], (r[4] or 0.0) * (1 if is_add else -1), r[10] or 0.0, r[5], r[6], r[7], ("return", r[8]))
         for r in conn.execute(
                 "SELECT d.discount_date, d.created_at, d.discount_no, d.party_name, l.amount, l.applied, "
@@ -2483,6 +2638,13 @@ def item_card(item_code, d_from, d_to):
             note = (r[6] or "") + (f" | يخص مبيعات سابقة: {fmt(r[4] - r[5])}" if r[4] - r[5] > 0.005 else "")
             add(r[0], (1, r[1] or ""), "النظام", "خصم لاحق (تخفيض تكلفة بدون كمية)", r[2], "", r[7], r[3], 0.0, 0.0,
                 None, -(r[5] or 0.0), note, ("discount", r[8]))
+        for r in conn.execute(
+                "SELECT h.count_date, h.created_at, h.count_no, l.book_qty, l.counted_qty, l.diff, l.unit_cost, "
+                "COALESCE(h.notes,''), h.journal_entry_id FROM stock_count_lines l JOIN stock_counts h ON h.count_id=l.count_id "
+                "WHERE l.item_code=? AND ABS(l.diff) > 0.0005 AND h.count_date BETWEEN ? AND ?", (item_code, d_from, d_to)):
+            add(r[0], (1, r[1] or ""), "النظام", "تسوية جردية (زيادة)" if r[5] > 0 else "تسوية جردية (عجز)", r[2], "", "", "",
+                r[5], r[6] or 0.0, None, None, f"دفتري {r[3]:g} / فعلي {r[4]:g}" + (f" - {r[7]}" if r[7] else ""),
+                ("journal", r[8]) if r[8] else None)
 
     moves.sort(key=lambda m: (m["date"], m["_order"]))
     opening = running
@@ -2524,6 +2686,7 @@ def item_first_move_date(item_code):
     """تاريخ أول حركة للصنف (HansaWorld أو النظام) — بداية الفلتر الافتراضية في كارت الصنف، أو None."""
     sqls = ["SELECT MIN(mdate) FROM v_stock_in WHERE item_code=?", "SELECT MIN(mdate) FROM v_stock_out WHERE item_code=?",
             "SELECT MIN(return_date) FROM returns_invoices WHERE item_code=?",
+            "SELECT MIN(h.count_date) FROM stock_count_lines l JOIN stock_counts h ON h.count_id=l.count_id WHERE l.item_code=?",
             "SELECT MIN(move_date) FROM hw_item_history WHERE item_code=?"]
     found = []
     with db() as conn:
@@ -2561,13 +2724,14 @@ def _partner_entries(conn, codes):
                               (code,)):
             typ = "فاتورة شراء مباشر" if r[6] == "مباشر" else "فاتورة مشتريات"
             entries.append((r[1], r[2] or '', str(r[0]), typ, tag + (r[4] or "-"), 0.0, r[3], ("purchase", r[5]), "s"))
-        for r in conn.execute("SELECT return_id, return_date, created_at, return_type, item_name, total_amount, notes "
+        for r in conn.execute("SELECT return_id, return_date, created_at, return_type, item_name, total_amount, notes, "
+                              "COALESCE(return_no, 'مرتجع-' || return_id) "
                               "FROM returns_invoices WHERE party_code=?", (code,)):
             desc = tag + f"{r[4]}" + (f" - {r[6]}" if r[6] else "")
             if r[3] == SALES_RETURN:
-                entries.append((r[1], r[2] or '', f"مرتجع-{r[0]}", r[3], desc, 0.0, r[5], ("return", r[0]), "c"))
+                entries.append((r[1], r[2] or '', r[7], r[3], desc, 0.0, r[5], ("return", r[0]), "c"))
             else:
-                entries.append((r[1], r[2] or '', f"مرتجع-{r[0]}", r[3], desc, r[5], 0.0, ("return", r[0]), "s"))
+                entries.append((r[1], r[2] or '', r[7], r[3], desc, r[5], 0.0, ("return", r[0]), "s"))
         for r in conn.execute("SELECT discount_id, discount_no, discount_date, created_at, kind, total_amount, "
                               "COALESCE(reason,''), COALESCE(notes,'') FROM post_discounts WHERE party_code=?", (code,)):
             desc = tag + (" - ".join(x for x in (r[6], r[7]) if x) or "-")
@@ -2771,6 +2935,7 @@ def income_figures(d_from, d_to, dep_to=None):
         other_income = [(name, amt) for _, typ, _, name, amt in journal_pl(conn, d_from, d_to) if typ == TYPE_REV]
         dsc = discount_totals(conn, d_from, d_to)[""]
         hw = hw_cogs(conn, d_from, d_to)[""]
+        cos_exp = cost_of_sales_expenses(conn, d_from, d_to)   # مصروفات على حسابات تكلفة المبيعات (41123 …) كقائمة IFRS
         earned = dsc["earned"] - hw["credits"]
         if earned > 0.005:
             other_income.insert(0, ("خصم مكتسب من الموردين (خصومات لاحقة)", earned))
@@ -2778,18 +2943,14 @@ def income_figures(d_from, d_to, dep_to=None):
         rp_var = round(rp_sub - rp_cost, 2)
         if abs(rp_var) > 0.005:
             other_income.append(("فروق أسعار مردودات المشتريات (سعر الإرجاع - متوسط التكلفة)", rp_var))
-        assets = conn.execute("SELECT purchase_cost, salvage_value, useful_life_years, purchase_date "
-                              "FROM fixed_assets").fetchall()
+        assets = conn.execute(DEP_ASSETS_SQL).fetchall()
         (stock_value,) = one("SELECT SUM(quantity*cost_price) FROM inventory")
 
-    dep = 0.0
-    for cost, salvage, life, p_date in assets:
-        dep += (accumulated_depreciation(cost, salvage, life, p_date, to_dt)
-                - accumulated_depreciation(cost, salvage, life, p_date, from_dt - timedelta(days=1)))
+    dep = depreciation_between(assets, from_dt, to_dt)
 
     net_sales = sales_sub - rs_sub - dsc["sales_sub"]
     cogs_lines = sold_cost - rs_cost
-    cogs = cogs_lines + hw["cogs"]
+    cogs = cogs_lines + hw["cogs"] + cos_exp
     gross = net_sales - cogs
     total_other = sum(e[1] for e in other_income)
     opex = sum(e[1] for e in expenses)
@@ -2797,7 +2958,7 @@ def income_figures(d_from, d_to, dep_to=None):
     out_vat = sales_vat - rs_vat - dsc["sales_vat"]
     in_vat = pur_vat - rp_vat - dsc["pur_vat"]
     return dict(sales_sub=sales_sub, sales_disc=sales_disc, rs_sub=rs_sub, dsc=dsc, hw=hw, net_sales=net_sales,
-                cogs_lines=cogs_lines, cogs=cogs, gross=gross, other_income=other_income, total_other=total_other,
+                cogs_lines=cogs_lines, cos_exp=cos_exp, cogs=cogs, gross=gross, other_income=other_income, total_other=total_other,
                 expenses=expenses, opex=opex, opex_groups=opex_groups, dep=dep, total_exp=opex + dep, net_profit=net_profit,
                 net_purchases=pur_sub - rp_sub - dsc["pur_sub"], stock_value=stock_value,
                 out_vat=out_vat, in_vat=in_vat, net_vat=out_vat - in_vat)
@@ -3292,8 +3453,7 @@ def build_invoice_pdf(path, kind, inv_id):
                                      "WHERE purchase_id=? ORDER BY line_id", (inv_id,)).fetchall()
         party = conn.execute("SELECT name, COALESCE(vat_number,''), COALESCE(cr_number,''), COALESCE(address,''), "
                              "COALESCE(phone,'') FROM business_partners WHERE partner_code=?", (h[2],)).fetchone()
-        post = conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM post_discounts WHERE kind=? AND invoice_id=?",
-                            (kind, inv_id)).fetchone()[0]
+        post = invoice_discount_total(conn, kind, inv_id)
     p_name, p_vat, p_cr, p_addr, p_phone = party or (h[3], "", "", "", "")
     ts, t = _zatca_ts(h[1], h[9])
     settled = h[7] + post
@@ -3331,7 +3491,7 @@ def build_invoice_pdf(path, kind, inv_id):
                ("ضريبة القيمة المضافة 15% | VAT 15%", h[5], False),
                ("الإجمالي شامل الضريبة | Total incl. VAT", h[6], True)]
     if post > 0.005:
-        totals += [("(-) إشعارات دائنة / خصومات لاحقة | Credit Notes", post, False),
+        totals += [("(-) إشعارات ومرتجعات | Credit Notes & Returns", post, False),
                    ("صافي المستحق | Net Due", h[6] - post, False)]
     if h[7] > 0.005:
         totals += [("المسدد | Paid", h[7], False), ("المتبقي | Balance Due", max(h[6] - post - h[7], 0.0), False)]
@@ -3420,7 +3580,11 @@ def _simple_report_pdf(path, title_lines, headers, rows, col_widths, footer_line
 
 
 def build_statement_pdf(path, partner_code, scope="both", d_from=None, d_to=None):
-    info, rows, tot_d, tot_c, bal = fetch_partner_statement(partner_code, scope=scope, d_from=d_from, d_to=d_to)
+    from .operations import statement_statuses
+    info, rows, tot_d, tot_c, bal, keys = fetch_partner_statement(partner_code, True, scope, d_from=d_from, d_to=d_to)
+    # كسر السطر يدوياً: الالتفاف التلقائي يقلب ترتيب النص العربي بعد تشكيله
+    rows = [r + (re.sub(r" / | \(| (?=تحت الحساب\))", chr(10), s).rstrip(")"),)
+            for r, s in zip(rows, statement_statuses(keys))]
     side = "مدين" if bal > 0.005 else ("دائن" if bal < -0.005 else "")
     codes = linked_partner_codes(partner_code)
     _simple_report_pdf(
@@ -3428,8 +3592,8 @@ def build_statement_pdf(path, partner_code, scope="both", d_from=None, d_to=None
         [f"كشف حساب موحد: {info[0]} ({' + '.join(codes)})",
          f"العرض: {STATEMENT_SCOPES.get(scope, scope)}   |   {period_label(d_from, d_to)}",
          f"هاتف: {info[1] or '-'}   |   الرقم الضريبي: {info[3] or '-'}   |   تاريخ الكشف: {today()}"],
-        ["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد"], rows,
-        [60, 60, 75, 140, 65, 65, 90],
+        ["المرجع", "التاريخ", "النوع", "البيان", "مدين", "دائن", "الرصيد", "حالة السداد"], rows,
+        [52, 55, 62, 104, 58, 58, 78, 88],
         [f"إجمالي المدين: {fmt(tot_d)}   |   إجمالي الدائن: {fmt(tot_c)}   |   "
          f"الرصيد النهائي: {abs(bal):,.2f} {side}"])
 
@@ -3918,6 +4082,7 @@ def item_has_movements(conn, code):
     n = conn.execute("SELECT COUNT(*) FROM v_stock_in WHERE item_code=?", (code,)).fetchone()[0]
     n += conn.execute("SELECT COUNT(*) FROM v_stock_out WHERE item_code=?", (code,)).fetchone()[0]
     n += conn.execute("SELECT COUNT(*) FROM returns_invoices WHERE item_code=?", (code,)).fetchone()[0]
+    n += conn.execute("SELECT COUNT(*) FROM stock_count_lines WHERE item_code=?", (code,)).fetchone()[0]
     return n > 0
 
 
@@ -3933,6 +4098,8 @@ SEQUENCE_DEFS = [
     ("purchase_invoice", "فواتير المشتريات", "PI-", 6, "purchase_invoices", "invoice_no"),
     ("purchase_discount", "إشعارات خصم الموردين (خصم لاحق)", "PD-", 6, "post_discounts", "discount_no"),
     ("sales_discount", "إشعارات دائنة للعملاء (خصم لاحق)", "CN-", 6, "post_discounts", "discount_no"),
+    ("return", "سندات المرتجعات", "RT-", 6, "returns_invoices", "return_no"),
+    ("stock_count", "التسويات الجردية", "SC-", 6, "stock_counts", "count_no"),
 ]
 SEQ_TARGET = {n: (t, c) for n, _, _, _, t, c in SEQUENCE_DEFS}
 PARTNER_CODE_COLS = ['No', 'Code', 'كود', 'الكود', 'رقم', 'الرقم', 'كود العميل', 'كود المورد']
@@ -4607,7 +4774,8 @@ class NegativeStockError(UserError):
 
 
 ITEM_REF_TABLES = ["sales_invoice_lines", "purchase_invoice_lines", "returns_invoices", "sales_order_lines",
-                   "purchase_order_lines", "sales_delivery_lines", "purchase_receipt_lines", "post_discount_lines"]
+                   "purchase_order_lines", "sales_delivery_lines", "purchase_receipt_lines", "post_discount_lines",
+                   "stock_count_lines"]
 
 
 def validate_batch_dates(prod, exp, label=""):
@@ -4623,7 +4791,7 @@ def recalc_items(conn, codes, allow_negative=False):
     """إعادة بناء رصيد ومتوسط تكلفة كل صنف من الصفر بتسلسل الحركات زمنياً، وتحديث تكلفة المبيعات والمرتجعات.
     تُستخدم بعد أي تعديل أو حذف إداري حتى تبقى أرصدة المخزون وتكلفة البضاعة المباعة صحيحة."""
     negatives = []
-    disc_lines = set()
+    disc_lines, count_lines = set(), set()
     for code in sorted({c for c in codes if c}):
         row = conn.execute("SELECT item_name, opening_qty, opening_cost FROM inventory WHERE item_code=?", (code,)).fetchone()
         if row is None:
@@ -4647,6 +4815,9 @@ def recalc_items(conn, codes, allow_negative=False):
             ("disc", 0, "SELECT l.line_id, d.discount_date, d.created_at, l.amount, 0 FROM post_discount_lines l "
                         "JOIN post_discounts d ON d.discount_id=l.discount_id WHERE l.item_code=? AND d.kind='purchase' "
                         "AND d.method='stock'"),
+            # تسوية جردية: الكمية بإشارتها، وبمتوسط التكلفة لحظتها (لا تغيّر متوسط التكلفة)
+            ("count", 2, "SELECT l.line_id, h.count_date, h.created_at, l.diff, l.unit_cost FROM stock_count_lines l "
+                         "JOIN stock_counts h ON h.count_id=l.count_id WHERE l.item_code=?"),
         ]
         for kind, order, sql in queries:
             for rid, d, created, qty, cost in conn.execute(sql, (code,)):
@@ -4661,6 +4832,13 @@ def recalc_items(conn, codes, allow_negative=False):
                     c = round(max(value - applied, 0.0) / on_hand, 4)
                 conn.execute("UPDATE post_discount_lines SET applied=? WHERE line_id=?", (applied, rid))
                 disc_lines.add(rid)
+                continue
+            if kind == "count":
+                if c <= EPS < cost:   # صنف بلا تكلفة سابقة: تكلفة التسوية المدخلة تصبح تكلفته
+                    c = cost
+                conn.execute("UPDATE stock_count_lines SET unit_cost=? WHERE line_id=?", (c, rid))
+                count_lines.add(rid)
+                q += qty
                 continue
             if kind in ("pin", "rin", "srin"):
                 old_q = max(q, 0.0)
@@ -4682,6 +4860,9 @@ def recalc_items(conn, codes, allow_negative=False):
             negatives.append(f"{name} ({code}): {q:g}")
     if disc_lines:
         refresh_discount_headers(conn, disc_lines)
+    if count_lines:
+        from .operations import refresh_stock_count_journals   # استيراد متأخر: operations يعتمد على engine
+        refresh_stock_count_journals(conn, count_lines)
     if negatives and not allow_negative:
         raise NegativeStockError("هذه العملية تجعل رصيد المخزون سالباً للأصناف:\n" + "\n".join(negatives[:10]))
 
@@ -4744,6 +4925,8 @@ def delete_invoice(kind, inv_id, allow_negative=False):
         if n_disc:
             raise UserError(f"على هذه الفاتورة {n_disc} إشعار خصم لاحق مربوط بها.\n"
                             "احذف إشعارات الخصم أولاً (من تبويب «الخصم اللاحق») ثم احذف الفاتورة.")
+        if invoice_returns(conn, kind, inv_id):
+            raise UserError("على هذه الفاتورة مرتجعات مربوطة بها. احذف المرتجعات أولاً ثم احذف الفاتورة.")
         rows = conn.execute(f"SELECT item_code, quantity, {c['link']} FROM {c['ilines']} WHERE {c['iid']}=?",
                             (inv_id,)).fetchall()
         no = conn.execute(f"SELECT COALESCE(invoice_no, {c['iid']}) FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()[0]
@@ -4771,11 +4954,106 @@ def delete_invoice(kind, inv_id, allow_negative=False):
                 conn.execute("UPDATE purchase_orders SET status='جديد' WHERE order_id=? AND order_kind='service'",
                              (svc_order[0],))
         conn.execute(f"DELETE FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,))
-        if kind == "purchase":
-            _delete_doc_attachments(conn, "purchase", inv_id)
+        _delete_doc_attachments(conn, kind, inv_id)
         for oid in orders:
             refresh_order_status(conn, kind, oid)
         recalc_items(conn, [r[0] for r in rows], allow_negative)
+
+
+def invoice_returns(conn, kind, inv_id):
+    """سطور المرتجعات المربوطة بالفاتورة: [(return_id, return_no, return_date, item_code, item_name, quantity, subtotal,
+    vat_amount, total_amount, invoice_line_id, notes)]."""
+    return conn.execute("SELECT return_id, return_no, return_date, item_code, item_name, quantity, subtotal, vat_amount, "
+                        "total_amount, invoice_line_id, COALESCE(notes,'') FROM returns_invoices WHERE invoice_id=? "
+                        "AND return_type=? ORDER BY return_id",
+                        (inv_id, SALES_RETURN if kind == "sales" else PURCHASE_RETURN)).fetchall()
+
+
+def resync_hw_period(conn):
+    """بعد تعديل/إلغاء مستند مستورد من HansaWorld: إعادة بناء قيد تكلفة فترته حتى يبقى الدفتر العام = قائمة الدخل."""
+    if _safe_rows(conn, "SELECT 1 FROM hw_import_map LIMIT 1"):
+        from .hansa_import import sync_hw_closing_stock_entry
+        sync_hw_closing_stock_entry(conn)
+
+
+def unlink_invoice_payments(conn, kind, inv_id):
+    """تغيير طرف الفاتورة: سداداتها تعود دفعات تحت حساب الطرف القديم."""
+    conn.execute("UPDATE cash_transactions SET alloc_type=NULL, alloc_id=NULL WHERE alloc_type=? AND alloc_id=?", (kind, inv_id))
+    conn.execute("DELETE FROM advance_allocations WHERE kind=? AND invoice_id=?", (kind, inv_id))
+
+
+def release_overpayment(conn, kind, inv_id):
+    """بعد مرتجع أو تخفيض قيمة فاتورة مسددة: ما زاد من السداد عن صافي الفاتورة يُفك ربطه ويصبح دفعة تحت حساب الطرف
+    (رصيد الطرف لا يتغير). الأحدث أولاً. يرجع المبلغ المحرر."""
+    c = FLOW[kind]
+    refresh_invoice_paid(conn, kind, inv_id)
+    total, paid = conn.execute(f"SELECT total_amount, paid_amount FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()
+    excess = round(min(paid, paid + invoice_discount_total(conn, kind, inv_id) - total), 2)
+    if excess <= 0.005:
+        return 0.0
+    left = excess
+    for aid, amt in conn.execute("SELECT alloc_id, amount FROM advance_allocations WHERE kind=? AND invoice_id=? "
+                                 "ORDER BY alloc_id DESC", (kind, inv_id)).fetchall():
+        if left <= 0.005:
+            break
+        take = min(left, amt)
+        if amt - take <= 0.005:
+            conn.execute("DELETE FROM advance_allocations WHERE alloc_id=?", (aid,))
+        else:
+            conn.execute("UPDATE advance_allocations SET amount=? WHERE alloc_id=?", (round(amt - take, 2), aid))
+        left = round(left - take, 2)
+    for tid, amt, d in conn.execute("SELECT trans_id, amount, trans_date FROM cash_transactions WHERE alloc_type=? AND alloc_id=? "
+                                    "ORDER BY trans_date DESC, trans_id DESC", (kind, inv_id)).fetchall():
+        if left <= 0.005:
+            break
+        take = min(left, amt)
+        conn.execute("UPDATE cash_transactions SET alloc_type=NULL, alloc_id=NULL WHERE trans_id=?", (tid,))
+        if amt - take > 0.005:   # الجزء الذي ما زال يخص الفاتورة يبقى مسوّى عليها
+            conn.execute("INSERT INTO advance_allocations (trans_id, kind, invoice_id, amount, alloc_date, created_by) "
+                         "VALUES (?,?,?,?,?,?)", (tid, kind, inv_id, round(amt - take, 2), d, current_user_name()))
+        left = round(left - take, 2)
+    refresh_invoice_paid(conn, kind, inv_id)
+    return excess
+
+
+def _sync_linked_line(conn, kind, link, old_qty, L, removed=False):
+    """تعديل بند فاتورة صادر من إذن تسليم/استلام: نفس التغيير على بند الإذن وكميات أمره، فيبقى المخزون والأمر مطابقين."""
+    c = FLOW[kind]
+    fl = conn.execute(f"SELECT order_line_id, item_code FROM {c['flines']} WHERE line_id=?", (link,)).fetchone()
+    if fl is None:
+        return None
+    ol = conn.execute(f"SELECT order_id, quantity, {c['done']}, invoiced_qty, {c['oprice']} FROM {c['olines']} WHERE line_id=?",
+                      (fl[0],)).fetchone() if fl[0] else None
+    new_qty = 0.0 if removed else L["qty"]
+    delta = round(new_qty - old_qty, 3)
+    if not removed and L["code"] != fl[1]:
+        if ol and abs(ol[2] - old_qty) > EPS:
+            raise UserError(f"لا يمكن تبديل صنف البند «{L['name']}»: أمره منفذ على أكثر من إذن. احذف البند وأضف بنداً جديداً.")
+        conn.execute(f"UPDATE {c['flines']} SET item_code=?, item_name=?, unit=? WHERE line_id=?",
+                     (L["code"], L["name"], L["unit"], link))
+        if ol:
+            conn.execute(f"UPDATE {c['olines']} SET item_code=?, item_name=?, unit=? WHERE line_id=?",
+                         (L["code"], L["name"], L["unit"], fl[0]))
+    if removed:
+        conn.execute(f"DELETE FROM {c['flines']} WHERE line_id=?", (link,))
+    elif abs(delta) > EPS:
+        conn.execute(f"UPDATE {c['flines']} SET quantity=? WHERE line_id=?", (new_qty, link))
+    if ol is None or abs(delta) <= EPS:
+        return ol[0] if ol else None
+    done = round(ol[2] + delta, 3)
+    conn.execute(f"UPDATE {c['olines']} SET {c['done']}=?, invoiced_qty=? WHERE line_id=?",
+                 (done, max(round(ol[3] + delta, 3), 0.0), fl[0]))
+    if done > ol[1] + EPS:   # الكمية الجديدة أكبر من الأمر: يُرفع الأمر معها
+        disc = conn.execute("SELECT COALESCE(discount_amount,0) FROM sales_order_lines WHERE line_id=?",
+                            (fl[0],)).fetchone()[0] if kind == "sales" else 0.0
+        N = make_line("", "", "", done, ol[4], disc)
+        conn.execute(f"UPDATE {c['olines']} SET quantity=?, subtotal=?, vat_amount=?, total_amount=? WHERE line_id=?",
+                     (done, N["subtotal"], N["vat"], N["total"], fl[0]))
+        s, v, t = conn.execute(f"SELECT SUM(subtotal), SUM(vat_amount), SUM(total_amount) FROM {c['olines']} WHERE order_id=?",
+                               (ol[0],)).fetchone()
+        conn.execute(f"UPDATE {c['order']} SET subtotal=?, vat_amount=?, total_amount=? WHERE order_id=?",
+                     (round(s, 2), round(v, 2), round(t, 2), ol[0]))
+    return ol[0]
 
 
 def load_invoice(kind, inv_id):
@@ -4798,8 +5076,10 @@ def load_invoice(kind, inv_id):
 
 
 def update_invoice(kind, inv_id, header, lines, allow_negative=False):
-    """تعديل فاتورة بالكامل (المدير): الرأس والبنود (إضافة/تعديل/حذف) مع إعادة احتساب المخزون والتكلفة.
-    في الفواتير الصادرة من أذون تسليم/استلام: يمكن تعديل الأسعار والخصم والتواريخ، أما الكميات والأصناف فمرتبطة بالأذون."""
+    """تعديل مباشر لفاتورة بنفس رقمها (حساب المدير الرئيسي): الرأس والبنود (إضافة/تعديل/حذف) مع إعادة احتساب المخزون والتكلفة
+    والدفتر العام. بنود الأذون تُعدَّل ومعها بند إذن التسليم/الاستلام وكميات الأمر؛ وتخفيض الإجمالي عن المسدد يحوّل الزيادة
+    لدفعة تحت الحساب."""
+    require_direct_edit("تعديل فاتورة")
     c = FLOW[kind]
     sales = kind == "sales"
     if not lines:
@@ -4816,15 +5096,22 @@ def update_invoice(kind, inv_id, header, lines, allow_negative=False):
         before_lines = _lines_snapshot(conn, c["ilines"], c["iid"], inv_id)
         linked = {lid for lid, r in old.items() if r[3] is not None}
         kept = {l.get("line_id") for l in lines if l.get("line_id") in old}
-        disc_sub = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM post_discounts WHERE kind=? AND invoice_id=?",
+        disc_sub = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM v_invoice_credits WHERE kind=? AND invoice_id=?",
                                 (kind, inv_id)).fetchone()[0]
-        if disc_sub > EPS and party[0] != head[0]:
-            raise UserError("لا يمكن تغيير الطرف في فاتورة عليها إشعارات خصم لاحق. احذف الإشعارات أولاً.")
-        if linked:
-            if party[0] != head[0]:
-                raise UserError("لا يمكن تغيير الطرف في فاتورة صادرة من أذون تسليم/استلام. احذفها ثم أعد إصدارها.")
-            if linked - kept:
-                raise UserError("بنود الأذون لا تُحذف من الفاتورة منفردة. لإلغاء ربط الأذون احذف الفاتورة كاملة.")
+        rets = invoice_returns(conn, kind, inv_id)
+        if (disc_sub > EPS or rets) and party[0] != head[0]:
+            raise UserError("لا يمكن تغيير الطرف في فاتورة عليها إشعارات خصم لاحق أو مرتجعات. ألغِها أولاً.")
+        returned = defaultdict(float)
+        for r in rets:
+            returned[r[9]] += r[5]
+        if any(lid in returned for lid in set(old) - kept):
+            raise UserError("لا يمكن حذف بند عليه مرتجع. احذف المرتجع أولاً.")
+        if linked and party[0] != head[0]:   # الأذون (وأوامرها التي لا أذون أخرى لها) تنتقل للطرف الجديد مع الفاتورة
+            conn.execute(f"UPDATE {c['order']} SET {c['pcode']}=?, {c['pname']}=? WHERE order_id IN (SELECT order_id FROM {c['ful']} "
+                         f"WHERE invoice_id=?) AND NOT EXISTS (SELECT 1 FROM {c['ful']} f WHERE f.order_id={c['order']}.order_id "
+                         f"AND COALESCE(f.invoice_id,-1) != ?)", (party[0], party[1], inv_id, inv_id))
+            conn.execute(f"UPDATE {c['ful']} SET {c['pcode']}=?, {c['pname']}=? WHERE invoice_id=?", (party[0], party[1], inv_id))
+        touched_orders = set()
         built = []
         for l in lines:
             if sales:
@@ -4833,14 +5120,21 @@ def update_invoice(kind, inv_id, header, lines, allow_negative=False):
                 L = make_line(l["code"], l["name"], l.get("unit", ""), l["qty"], l["price"])
                 validate_batch_dates(l.get("production"), l.get("expiry"), l["name"])
             lid = l.get("line_id") if l.get("line_id") in old else None
-            if lid in linked and (l["code"] != old[lid][1] or abs(L["qty"] - old[lid][2]) > EPS):
-                raise UserError(f"صنف وكمية البند «{l['name']}» مرتبطان بإذن تسليم/استلام ولا يُعدَّلان من الفاتورة.")
             if L["qty"] <= 0 or L["price"] < 0:
                 raise UserError(f"كمية/سعر غير صحيح للبند «{l['name']}».")
+            if lid in returned and (l["code"] != old[lid][1] or L["qty"] < returned[lid] - EPS):
+                raise UserError(f"على البند «{l['name']}» مرتجع بكمية {returned[lid]:g}؛ لا يمكن تبديل صنفه أو تخفيض كميته "
+                                "لأقل من ذلك.")
+            if conn.execute("SELECT 1 FROM inventory WHERE item_code=?", (l["code"],)).fetchone() is None:
+                raise UserError(f"الصنف {l['code']} غير موجود بالمخزن.")
+            if lid in linked:
+                touched_orders.add(_sync_linked_line(conn, kind, old[lid][3], old[lid][2], L))
             L.update(line_id=lid, production=l.get("production") or None, expiry=l.get("expiry") or None)
             built.append(L)
         for lid in set(old) - kept:
             conn.execute(f"DELETE FROM {c['ilines']} WHERE line_id=?", (lid,))
+            if lid in linked:
+                touched_orders.add(_sync_linked_line(conn, kind, old[lid][3], old[lid][2], None, removed=True))
         for L in built:
             if sales:
                 vals = (L["code"], L["name"], L["unit"], L["qty"], L["price"], L["discount"], L["subtotal"], L["vat"], L["total"])
@@ -4877,8 +5171,9 @@ def update_invoice(kind, inv_id, header, lines, allow_negative=False):
             raise UserError(f"إجمالي الفاتورة بعد التعديل ({fmt(subtotal)} قبل الضريبة) أقل من الخصومات اللاحقة المربوطة بها "
                             f"({fmt(disc_sub)}). عدّل أو احذف إشعارات الخصم أولاً.")
         if party[0] != head[0]:  # السندات المربوطة تخص الطرف القديم
-            conn.execute("UPDATE cash_transactions SET alloc_type=NULL, alloc_id=NULL WHERE alloc_type=? AND alloc_id=?",
-                         (kind, inv_id))
+            unlink_invoice_payments(conn, kind, inv_id)
+        for oid in touched_orders - {None}:
+            refresh_order_status(conn, kind, oid)
         if sales:
             conn.execute("UPDATE sales_invoices SET invoice_date=?, customer_code=?, customer_name=?, notes=?, subtotal=?, "
                          "vat_amount=?, total_amount=?, discount_amount=? WHERE invoice_id=?",
@@ -4889,7 +5184,7 @@ def update_invoice(kind, inv_id, header, lines, allow_negative=False):
                          "supplier_ref=?, subtotal=?, vat_amount=?, total_amount=? WHERE purchase_id=?",
                          (header["date"], party[0], party[1], header.get("notes", ""), header.get("supplier_ref", ""),
                           subtotal, vat, round(subtotal + vat, 2), inv_id))
-        refresh_invoice_paid(conn, kind, inv_id)
+        release_overpayment(conn, kind, inv_id)
         no = conn.execute(f"SELECT COALESCE(invoice_no, {c['iid']}) FROM {c['inv']} WHERE {c['iid']}=?", (inv_id,)).fetchone()[0]
         _audit_lines(conn, "تعديل", f"بنود فاتورة {'مبيعات' if sales else 'مشتريات'}", no, c["ilines"], c["iid"], inv_id,
                      before_lines)
@@ -4917,15 +5212,18 @@ def save_return(r_type, r_date, party, item, qty, price, notes="", return_id=Non
     with db() as conn:
         old_item = None
         if return_id is not None:
-            old = conn.execute("SELECT item_code FROM returns_invoices WHERE return_id=?", (return_id,)).fetchone()
+            require_direct_edit("تعديل مرتجع")
+            old = conn.execute("SELECT item_code, invoice_id FROM returns_invoices WHERE return_id=?", (return_id,)).fetchone()
             if old is None:
                 raise UserError("المرتجع غير موجود.")
+            if old[1]:
+                raise UserError("هذا المرتجع مربوط بفاتورة: يُعدَّل من تفاصيل الفاتورة ← المرتجعات.")
             old_item = old[0]
         if conn.execute("SELECT 1 FROM inventory WHERE item_code=?", (i_code,)).fetchone() is None:
             raise UserError(f"الصنف {i_code} غير موجود بالمخزن.")
         excl = return_id if return_id is not None else -1
         returned = conn.execute("SELECT COALESCE(SUM(quantity),0) FROM returns_invoices WHERE return_type=? AND party_code=? "
-                                "AND item_code=? AND return_id != ?", (r_type, p_code, i_code, excl)).fetchone()[0]
+                                "AND item_code=? AND return_id != ? AND hw_line=0", (r_type, p_code, i_code, excl)).fetchone()[0]
         if r_type == SALES_RETURN:
             sold, cost_sum = conn.execute(
                 "SELECT COALESCE(SUM(l.quantity),0), COALESCE(SUM(l.quantity*l.unit_cost),0) FROM sales_invoice_lines l "
@@ -4960,10 +5258,13 @@ def save_return(r_type, r_date, party, item, qty, price, notes="", return_id=Non
 
 def delete_return(return_id, allow_negative=False):
     with db() as conn:
-        r = conn.execute("SELECT item_code FROM returns_invoices WHERE return_id=?", (return_id,)).fetchone()
+        r = conn.execute("SELECT item_code, invoice_id, return_type FROM returns_invoices WHERE return_id=?",
+                         (return_id,)).fetchone()
         if r is None:
             raise UserError("المرتجع غير موجود.")
         conn.execute("DELETE FROM returns_invoices WHERE return_id=?", (return_id,))
+        if r[1]:
+            refresh_invoice_paid(conn, "sales" if r[2] == SALES_RETURN else "purchase", r[1])
         recalc_items(conn, [r[0]], allow_negative)
 
 
@@ -4992,9 +5293,9 @@ DISC_ACCOUNT_DEFAULTS = {
 
 
 def invoice_discount_total(conn, kind, inv_id):
-    """إجمالي الخصومات اللاحقة (شامل الضريبة) المربوطة بفاتورة."""
+    """إجمالي ما خفّض المستحق على الفاتورة غير السداد النقدي (شامل الضريبة): الخصومات اللاحقة + المرتجعات المربوطة بها."""
     try:
-        return conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM post_discounts WHERE kind=? AND invoice_id=?",
+        return conn.execute("SELECT COALESCE(SUM(total_amount),0) FROM v_invoice_credits WHERE kind=? AND invoice_id=?",
                             (kind, inv_id)).fetchone()[0] or 0.0
     except sqlite3.OperationalError:  # قاعدة قديمة قبل إنشاء الجدول
         return 0.0
@@ -5205,6 +5506,7 @@ def save_post_discount(kind, d_date, party, subtotal, apply_vat=True, invoice_id
         old = None
         if discount_id is not None:
             old = _discount_row(conn, discount_id)
+            require_direct_edit("تعديل إشعار خصم")
             if old is None or old["kind"] != kind:
                 raise UserError("الإشعار غير موجود.")
             if period_is_closed(old["discount_date"]) and not allow_closed:
@@ -5219,11 +5521,13 @@ def save_post_discount(kind, d_date, party, subtotal, apply_vat=True, invoice_id
                 raise UserError("الفاتورة المختارة لا تخص هذا الطرف.")
             if d_date < inv[1]:
                 raise UserError(f"تاريخ الخصم ({d_date}) قبل تاريخ الفاتورة ({inv[1]}).")
-            prev = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM post_discounts WHERE kind=? AND invoice_id=? "
-                                "AND discount_id != ?", (kind, invoice_id, discount_id or -1)).fetchone()[0]
+            prev = conn.execute("SELECT COALESCE(SUM(subtotal),0) FROM v_invoice_credits WHERE kind=? AND invoice_id=?",
+                                (kind, invoice_id)).fetchone()[0]   # خصومات + مرتجعات
+            if old and old["invoice_id"] == invoice_id:
+                prev = round(prev - old["subtotal"], 2)
             if prev + subtotal > (inv[2] or 0) + 0.005:
                 raise UserError(f"إجمالي الخصومات على الفاتورة {inv[4]} سيتجاوز قيمتها.\n"
-                                f"قيمة الفاتورة قبل الضريبة: {fmt(inv[2])}   |   خصومات سابقة: {fmt(prev)}   |   "
+                                f"قيمة الفاتورة قبل الضريبة: {fmt(inv[2])}   |   خصومات ومرتجعات سابقة: {fmt(prev)}   |   "
                                 f"المتاح: {fmt(max((inv[2] or 0) - prev, 0))}")
             if (inv[3] or 0) <= 0.005:
                 vat = 0.0  # الفاتورة الأصلية بدون ضريبة
@@ -5254,6 +5558,8 @@ def save_post_discount(kind, d_date, party, subtotal, apply_vat=True, invoice_id
         post_discount_journal(conn, discount_id)
         for inv_id in {invoice_id, old["invoice_id"] if old else None} - {None}:
             refresh_invoice_paid(conn, kind, inv_id)
+        if old is not None:
+            resync_hw_period(conn)
     return discount_id, no, total
 
 
@@ -5270,6 +5576,7 @@ def delete_post_discount(discount_id, allow_closed=False):
         conn.execute("DELETE FROM journal_entries WHERE source_type=? AND source_id=?", (DISC_SOURCE, discount_id))
         conn.execute("DELETE FROM post_discount_lines WHERE discount_id=?", (discount_id,))
         conn.execute("DELETE FROM post_discounts WHERE discount_id=?", (discount_id,))
+        _delete_doc_attachments(conn, "discount", discount_id)
         if codes:
             recalc_items(conn, codes, allow_negative=True)
         if d["invoice_id"]:
@@ -5316,7 +5623,7 @@ def discount_invoice_choices(kind, party_code):
     with db() as conn:
         return conn.execute(
             f"SELECT h.{c['iid']}, COALESCE(h.invoice_no, h.{c['iid']}), h.{c['idate']}, h.subtotal, h.total_amount, "
-            f"COALESCE((SELECT SUM(subtotal) FROM post_discounts d WHERE d.kind=? AND d.invoice_id=h.{c['iid']}),0) "
+            f"COALESCE((SELECT SUM(subtotal) FROM v_invoice_credits d WHERE d.kind=? AND d.invoice_id=h.{c['iid']}),0) "
             f"FROM {c['inv']} h WHERE h.{c['pcode']}=? ORDER BY h.{c['idate']} DESC, h.{c['iid']} DESC",
             (kind, party_code)).fetchall()
 
@@ -5615,31 +5922,74 @@ def opex_group_of(code):
 
 
 def expense_groups(conn, d_from, d_to):
-    """{selling, admin, other}: نفس مصادر expense_breakdown (سندات الصرف + القيود) مصنفة بكود الحساب."""
-    from . import ledger
+    """{selling, admin, other}: نفس مصادر expense_breakdown (سندات الصرف + القيود + فواتير الخدمات) مصنفة بكود الحساب.
+    حسابات تكلفة المبيعات بتصنيف IFRS (مثل 41123 إيجار مستودعات) ليست هنا: تدخل تكلفة المبيعات (cost_of_sales_expenses)."""
     out = dict(selling=0.0, admin=0.0, other=0.0)
-    chart = {c for (c,) in conn.execute("SELECT account_code FROM chart_of_accounts")}
-    for code, name, amt in conn.execute(
-            "SELECT party_code, party_name, SUM(amount) FROM cash_transactions WHERE trans_type='صرف' AND category=? "
-            "AND trans_date BETWEEN ? AND ? GROUP BY party_code, party_name", (CAT_EXPENSE, d_from, d_to)):
-        acc = code if code in chart else ledger._expense_by_name(conn, name)
-        out[opex_group_of(acc)] += amt or 0.0
-    for _, typ, code, _, amt in journal_pl(conn, d_from, d_to):
-        if typ == TYPE_EXP:
-            out[opex_group_of(code)] += amt
-    for code, _n, amt in service_expense_rows(conn, d_from, d_to, by="code"):
-        out[opex_group_of(code)] += amt
+    for acc, _name, _n, amt in _expense_sources(conn, d_from, d_to, cos=False):
+        out[opex_group_of(acc)] += amt
     return out
 
 
-def service_expense_rows(conn, d_from, d_to, by="name"):
-    """مصروفات فواتير الخدمات من الموردين في الفترة: [(اسم أو كود الحساب، عدد البنود، المبلغ قبل الضريبة)]."""
-    col = "l.account_name" if by == "name" else "l.account_code"
+def is_cost_of_sales(code, m=None):
+    """حساب تكلفة مبيعات بتصنيف قوائم IFRS (41xxx عدا 41125)؟ يدخل تكلفة المبيعات لا المصروفات التشغيلية."""
+    from . import ifrs
+    return bool(code) and ifrs.expense_cat(code, m) == "cost_of_sales"
+
+
+def _expense_sources(conn, d_from, d_to, cos=False):
+    """[(كود الحساب أو None، البند، عدد الحركات، المبلغ)]: سندات صرف المصروفات + القيود اليومية على حسابات المصروفات +
+    فواتير خدمات الموردين. cos=False: المصروفات التشغيلية فقط؛ cos=True: ما كان منها على حسابات تكلفة المبيعات (IFRS)."""
+    from . import ifrs, ledger
+    m = ifrs.ifrs_map()
+    chart = {c for (c,) in conn.execute("SELECT account_code FROM chart_of_accounts")}
+    rows = []
+    for code, name, n, amt in conn.execute(
+            "SELECT party_code, party_name, COUNT(*), SUM(amount) FROM cash_transactions WHERE trans_type='صرف' AND category=? "
+            "AND trans_date BETWEEN ? AND ? GROUP BY party_code, party_name", (CAT_EXPENSE, d_from, d_to)):
+        rows.append((code if code in chart else ledger._expense_by_name(conn, name), name, n, amt or 0.0))
+    for _, typ, code, name, amt in journal_pl(conn, d_from, d_to):
+        if typ == TYPE_EXP:
+            rows.append((code, name, 1, amt))
     # حسابات المصروفات فقط: بند خدمة على حساب أصل (مثل برامج مُرسملة 121xx) ليس مصروفاً في قائمة الدخل
-    return conn.execute(f"SELECT {col}, COUNT(*), SUM(l.subtotal) FROM purchase_service_lines l "
-                        f"JOIN purchase_invoices h ON h.purchase_id=l.purchase_id "
-                        f"JOIN chart_of_accounts a ON a.account_code=l.account_code AND a.account_type=? "
-                        f"WHERE h.purchase_date BETWEEN ? AND ? GROUP BY {col}", (TYPE_EXP, d_from, d_to)).fetchall()
+    for code, name, n, amt in conn.execute(
+            "SELECT l.account_code, l.account_name, COUNT(*), SUM(l.subtotal) FROM purchase_service_lines l "
+            "JOIN purchase_invoices h ON h.purchase_id=l.purchase_id "
+            "JOIN chart_of_accounts a ON a.account_code=l.account_code AND a.account_type=? "
+            "WHERE h.purchase_date BETWEEN ? AND ? GROUP BY l.account_code, l.account_name", (TYPE_EXP, d_from, d_to)):
+        rows.append((code, name, n, amt or 0.0))
+    # أصول أقل من حد الرسملة: مصروف مباشر بتاريخ الاقتناء (نفس قيد الدفتر العام ledger._post_asset)
+    low = conn.execute("SELECT a.account_code, a.account_name FROM app_settings s JOIN chart_of_accounts a "
+                       "ON a.account_code=s.value WHERE s.key=?", (LOW_VALUE_EXP_KEY,)).fetchone()
+    for n, amt in conn.execute("SELECT COUNT(*), SUM(purchase_cost) FROM fixed_assets WHERE status=? "
+                               "AND COALESCE(account_code,'')!='' AND purchase_date BETWEEN ? AND ?",
+                               (ASSET_EXPENSED, d_from, d_to)):
+        if n:
+            rows.append((low[0] if low else None, low[1] if low else "مصروف أصول منخفضة القيمة (أقل من حد الرسملة)",
+                         n, amt or 0.0))
+    return [r for r in rows if is_cost_of_sales(r[0], m) == cos]
+
+
+def cost_of_sales_expenses(conn, d_from, d_to):
+    """مصروفات مسجلة على حسابات تكلفة المبيعات (سند/قيد/فاتورة خدمة على 41123 مثلاً): جزء من تكلفة المبيعات كما في قائمة الدخل IFRS."""
+    return sum(r[3] for r in _expense_sources(conn, d_from, d_to, cos=True))
+
+
+def service_expense_rows(conn, d_from, d_to, by="name"):
+    """مصروفات فواتير الخدمات التشغيلية من الموردين في الفترة: [(اسم أو كود الحساب، عدد البنود، المبلغ قبل الضريبة)]
+    (بدون حسابات تكلفة المبيعات)."""
+    from . import ifrs
+    m = ifrs.ifrs_map()
+    agg = defaultdict(lambda: [0, 0.0])
+    for code, name, n, amt in conn.execute(
+            "SELECT l.account_code, l.account_name, COUNT(*), SUM(l.subtotal) FROM purchase_service_lines l "
+            "JOIN purchase_invoices h ON h.purchase_id=l.purchase_id "
+            "JOIN chart_of_accounts a ON a.account_code=l.account_code AND a.account_type=? "
+            "WHERE h.purchase_date BETWEEN ? AND ? GROUP BY l.account_code, l.account_name", (TYPE_EXP, d_from, d_to)):
+        if not is_cost_of_sales(code, m):
+            a = agg[name if by == "name" else code]
+            a[0] += n
+            a[1] += amt or 0.0
+    return [(k, v[0], v[1]) for k, v in agg.items()]
 
 
 def discount_totals(conn, d_from, d_to, by_month=False):
@@ -6061,9 +6411,14 @@ ATTACH_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif",
 ATTACH_DOCS = {"purchase": ("purchase_invoices", "purchase_id", "فاتورة مشتريات"),
                "receipt": ("purchase_receipts", "receipt_id", "إذن استلام (فاتورة المورد)"),
                "journal": ("journal_entries", "entry_id", "قيد يومية"),
-               "voucher": ("cash_transactions", "trans_id", "سند قبض / صرف")}
+               "voucher": ("cash_transactions", "trans_id", "سند قبض / صرف"),
+               "sales": ("sales_invoices", "invoice_id", "فاتورة مبيعات"),
+               "delivery": ("sales_deliveries", "delivery_id", "إذن تسليم"),
+               "discount": ("post_discounts", "discount_id", "إشعار خصم لاحق"),
+               "return": ("returns_invoices", "return_id", "مرتجع"),
+               "asset": ("fixed_assets", "asset_id", "أصل ثابت")}
 # صلاحيات الرفع لكل نوع (يكفي واحدة منها)
-ATTACH_PERMS = {"receipt": ("purchase.receipt_create",), "voucher": ("cash.receipt", "cash.payment", "cash.register")}
+ATTACH_PERMS = {"asset": ("assets",), "receipt": ("purchase.receipt_create",), "voucher": ("cash.receipt", "cash.payment", "cash.register")}
 
 
 def _attach_abs(rel):
@@ -6153,6 +6508,123 @@ def list_attachments(doc_type, doc_id):
                 "a.uploaded_at FROM attachments a JOIN purchase_receipts r ON r.receipt_id=a.doc_id "
                 "WHERE a.doc_type='receipt' AND r.invoice_id=? ORDER BY a.attach_id", (int(doc_id),)).fetchall()
         return rows
+
+
+def return_attach_id(conn, return_id):
+    """مرفقات سند المرتجع (عدة أسطر) تُحفظ على أول سطر فيه."""
+    r = conn.execute("SELECT MIN(return_id) FROM returns_invoices WHERE return_id=? OR return_no=(SELECT return_no FROM "
+                     "returns_invoices WHERE return_id=?)", (return_id, return_id)).fetchone()
+    return r[0] or return_id
+
+
+def linked_documents(doc_type, doc_id):
+    """المستند نفسه + المستندات المرتبطة به التي تظهر مرفقاتها معه: [(النوع، الرقم)].
+    الفاتورة ← أذونها وسنداتها وإشعاراتها ومرتجعاتها. السند ← الفواتير المسددة به. القيد الآلي والأصل ← مستندهما المصدر."""
+    doc_id = int(doc_id)
+    with db() as conn:
+        def ids(sql, *a):
+            return [int(r[0]) for r in conn.execute(sql, a) if r[0]]
+
+        def invoice(kind, iid):
+            ful, fid = ("purchase_receipts", "receipt_id") if kind == "purchase" else ("sales_deliveries", "delivery_id")
+            return [(kind, iid)] + [("receipt" if kind == "purchase" else "delivery", i) for i in
+                                    ids(f"SELECT {fid} FROM {ful} WHERE invoice_id=? ORDER BY 1", iid)]
+
+        def around(t, i):
+            if t in ("purchase", "sales"):
+                rt = PURCHASE_RETURN if t == "purchase" else SALES_RETURN
+                return (invoice(t, i)
+                        + [("voucher", v) for v in ids("SELECT trans_id FROM cash_transactions WHERE alloc_type=? AND alloc_id=? UNION "
+                                                       "SELECT trans_id FROM advance_allocations WHERE kind=? AND invoice_id=?", t, i, t, i)]
+                        + [("discount", v) for v in ids("SELECT discount_id FROM post_discounts WHERE kind=? AND invoice_id=?", t, i)]
+                        + [("return", v) for v in ids("SELECT MIN(return_id) FROM returns_invoices WHERE return_type=? AND invoice_id=? "
+                                                      "GROUP BY COALESCE(return_no, return_id)", rt, i)])
+            if t == "voucher":
+                return [x for k, iid in conn.execute(
+                    "SELECT alloc_type, alloc_id FROM cash_transactions WHERE trans_id=? AND alloc_type IN ('sales','purchase') "
+                    "AND alloc_id IS NOT NULL UNION SELECT kind, invoice_id FROM advance_allocations WHERE trans_id=?",
+                    (i, i)).fetchall() for x in invoice(k, iid)]
+            if t in ("receipt", "delivery"):
+                tb, col, k = (("purchase_receipts", "receipt_id", "purchase") if t == "receipt"
+                              else ("sales_deliveries", "delivery_id", "sales"))
+                return [(k, v) for v in ids(f"SELECT invoice_id FROM {tb} WHERE {col}=?", i)]
+            if t == "discount":
+                r = conn.execute("SELECT kind, invoice_id FROM post_discounts WHERE discount_id=?", (i,)).fetchone()
+                return invoice(*r) if r and r[1] else []
+            if t == "return":
+                r = conn.execute("SELECT return_type, invoice_id FROM returns_invoices WHERE return_id=?", (i,)).fetchone()
+                return invoice("sales" if r[0] == SALES_RETURN else "purchase", r[1]) if r and r[1] else []
+            if t == "journal":
+                r = conn.execute("SELECT source_type, source_id FROM journal_entries WHERE entry_id=?", (i,)).fetchone()
+                own = [("discount", r[1])] + around("discount", r[1]) if r and r[0] == DISC_SOURCE and r[1] else []
+                return own + [("asset", v) for v in ids("SELECT asset_id FROM fixed_assets WHERE source_key LIKE ?", f"journal:{i}:%")]
+            if t == "asset":
+                from .assets import asset_source
+                r = conn.execute("SELECT source_key FROM fixed_assets WHERE asset_id=?", (i,)).fetchone()
+                s = asset_source(r[0]) if r else None
+                return [s] + ([] if s[0] == "journal" else around(*s)) if s else []
+            return []
+
+        if doc_type == "return":
+            doc_id = return_attach_id(conn, doc_id)
+        docs = [(doc_type, doc_id)] + around(doc_type, doc_id)
+        if doc_type == "purchase":
+            docs += [("asset", v) for v in ids("SELECT asset_id FROM fixed_assets WHERE source_key LIKE ?", f"purchase_invoice:{doc_id}:%")]
+    return list(dict.fromkeys(docs))
+
+
+def attachments_of(docs):
+    """مرفقات مجموعة مستندات بترتيبها: [dict(id, name, size, mime, notes, by, at, doc)]."""
+    out = []
+    with db() as conn:
+        for t, i in docs:
+            out += [dict(id=r[0], name=r[1], size=r[2] or 0, mime=r[3] or "", notes=r[4], by=r[5], at=r[6], doc=(t, i))
+                    for r in conn.execute("SELECT attach_id, file_name, size, mime, COALESCE(notes,''), COALESCE(uploaded_by,''), "
+                                          "uploaded_at FROM attachments WHERE doc_type=? AND doc_id=? ORDER BY attach_id", (t, i))]
+    return out
+
+
+def find_documents(code="", limit=60):
+    """البحث عن مستند بكوده أو رقمه (قيد-401، سند-55، رقم فاتورة، إذن، إشعار، مرتجع، AST-001، رقم فاتورة المورد).
+    بلا كود: كل المستندات التي عليها مرفقات، الأحدث أولاً. [dict(type, id, no, date, text, files)]."""
+    q = normalize_digits(code or "").strip()
+    num = re.sub(r"^(قيد|سند|إذن|اذن|JV|#)[\s\-#]*", "", q, flags=re.I).strip()
+    only = {"قيد": "journal", "jv": "journal", "سند": "voucher"}.get(re.split(r"[\s\-#\d]", q, maxsplit=1)[0].lower())
+    # النوع: (الجدول، المعرّف، تعبير الرقم، التاريخ، البيان، أعمدة مطابقة إضافية)
+    spec = {
+        "journal": ("journal_entries", "entry_id", "'قيد-' || entry_id", "entry_date", "description", ()),
+        "voucher": ("cash_transactions", "trans_id", "'سند-' || trans_id", "trans_date", "party_name", ()),
+        "purchase": ("purchase_invoices", "purchase_id", "COALESCE(invoice_no, purchase_id)", "purchase_date", "supplier_name",
+                     ("invoice_no", "supplier_ref")),
+        "sales": ("sales_invoices", "invoice_id", "COALESCE(invoice_no, invoice_id)", "invoice_date", "customer_name", ("invoice_no",)),
+        "receipt": ("purchase_receipts", "receipt_id", "receipt_id", "receipt_date", "supplier_name", ()),
+        "delivery": ("sales_deliveries", "delivery_id", "delivery_id", "delivery_date", "customer_name", ()),
+        "discount": ("post_discounts", "discount_id", "COALESCE(discount_no, discount_id)", "discount_date", "party_name", ("discount_no",)),
+        "return": ("returns_invoices", "return_id", "COALESCE(return_no, return_id)", "return_date", "party_name", ("return_no",)),
+        "asset": ("fixed_assets", "asset_id", "asset_code", "purchase_date", "asset_name", ("asset_code",)),
+    }
+    out = []
+    with db() as conn:
+        files = {(t, i): n for t, i, n in conn.execute("SELECT doc_type, doc_id, COUNT(*) FROM attachments GROUP BY 1, 2")}
+        for t, (tb, idc, no, d, text, extra) in spec.items():
+            if only and t != only:
+                continue
+            if q:
+                conds, args = [f"{c}=? COLLATE NOCASE" for c in extra], [num] * len(extra)
+                if num.isdigit() and len(num) < 16 and (t != "asset"):
+                    conds.append(f"{idc}=?")
+                    args.append(int(num))
+                if not conds:
+                    continue
+                where = " OR ".join(conds)
+            else:
+                where, args = f"{idc} IN (SELECT doc_id FROM attachments WHERE doc_type=?)", [t]
+            for r in conn.execute(f"SELECT {idc}, {no}, {d}, COALESCE({text},'') FROM {tb} WHERE {where} "
+                                  f"ORDER BY {idc} DESC LIMIT {int(limit)}", args).fetchall():
+                i = return_attach_id(conn, r[0]) if t == "return" else r[0]
+                out.append(dict(type=t, id=i, no=str(r[1]), date=r[2], text=r[3], files=files.get((t, i), 0)))
+    out = list({(x["type"], x["id"]): x for x in out}.values())
+    return sorted(out, key=lambda x: x["date"] or "", reverse=True)[:limit]
 
 
 def get_attachment(attach_id):
@@ -6806,11 +7278,14 @@ def save_journal(e_date, desc, lines, entry_id=None):
                 raise UserError(f"الحساب {acc_code} غير موجود في دليل الحسابات.")
             if acc[0]:
                 raise UserError(f"الحساب {acc_code} حساب رئيسي (تجميعي). رحّل على أحد حساباته الفرعية.")
+        if any(str(l[0]).startswith(CASH_PREFIX) for l in lines):   # قيد على الخزينة/البنوك يلتزم بالإغلاق اليومي
+            check_cash_day(conn, e_date, editing=entry_id is not None)
         if entry_id is None:
             entry_id = conn.execute("INSERT INTO journal_entries (entry_date, description) VALUES (?, ?)", (e_date, desc)).lastrowid
         else:
             if conn.execute("SELECT 1 FROM journal_entries WHERE entry_id=?", (entry_id,)).fetchone() is None:
                 raise UserError("القيد غير موجود.")
+            require_direct_edit("تعديل قيد يومية")
             _block_system_entry(conn, entry_id)
             before_lines = _lines_snapshot(conn, "journal_lines", "entry_id", entry_id)
             conn.execute("UPDATE journal_entries SET entry_date=?, description=? WHERE entry_id=?", (e_date, desc, entry_id))
@@ -6861,6 +7336,11 @@ def _block_system_entry(conn, entry_id):
     if src and src[0] == HW_LEDGER_EXP_SOURCE:
         raise UserError("هذا قيد نظام من دفتر أستاذ HansaWorld (مصروف بتاريخه الحقيقي) ينشئه الاستيراد.\n"
                         "للتصحيح سجّل قيد يومية جديداً بالفرق.")
+    if src and src[0] == HW_LEDGER_ASSET_SOURCE:
+        raise UserError("هذا قيد نظام لأصل ثابت من دفتر أستاذ HansaWorld ينشئه الاستيراد.\n"
+                        "بيانات الأصل (الاسم، العمر، الاستبعاد) تُعدَّل من صفحة الأصول الثابتة.")
+    if src and src[0] == STOCK_COUNT_SOURCE:
+        raise UserError("هذا قيد آلي لتسوية جردية. لتعديله أو إلغائه استخدم المخزون ← التسوية الجردية.")
     if src and src[0] in ("hw_tb_expenses", "hw_cogs_closing"):
         what = ("«تجميع فترة من ميزان HansaWorld» لأرصدة المصاريف" if src[0] == "hw_tb_expenses"
                 else "«تسوية تكلفة مبيعات فترة HansaWorld بالمخزون الختامي»")
@@ -6884,9 +7364,10 @@ def delete_journal_entry(entry_id):
 
 def delete_voucher(trans_id):
     with db() as conn:
-        r = conn.execute("SELECT alloc_type, alloc_id FROM cash_transactions WHERE trans_id=?", (trans_id,)).fetchone()
+        r = conn.execute("SELECT alloc_type, alloc_id, trans_date FROM cash_transactions WHERE trans_id=?", (trans_id,)).fetchone()
         if r is None:
             raise UserError("السند غير موجود.")
+        check_cash_day(conn, r[2], editing=True)
         linked = conn.execute("SELECT DISTINCT kind, invoice_id FROM advance_allocations WHERE trans_id=?",
                               (trans_id,)).fetchall()
         conn.execute("DELETE FROM advance_allocations WHERE trans_id=?", (trans_id,))
@@ -6921,6 +7402,30 @@ def find_invoice_id(kind, number):
     return r[0] if r else None
 
 
+def last_cash_closure(conn=None):
+    """تاريخ آخر إغلاق يومي للخزينة أو None. كل ما حتى هذا التاريخ مقفل."""
+    with (nullcontext(conn) if conn is not None else db()) as cn:
+        rows = _safe_rows(cn, "SELECT MAX(closure_date) FROM cash_closures")
+    return rows[0][0] if rows else None
+
+
+def cash_work_date(conn=None):
+    """يوم عمل الخزينة: اليوم، أو اليوم التالي لو أُغلق اليوم بالفعل."""
+    last = last_cash_closure(conn)
+    return today() if not last or last < today() else _shift_day(last, 1)
+
+
+def check_cash_day(conn, *dates, editing=False):
+    """يمنع التسجيل في يوم خزينة مغلق. التعديل/الحذف في يوم مغلق لحساب المدير الرئيسي فقط."""
+    last = last_cash_closure(conn)
+    if not last or (editing and is_direct_editor()):
+        return
+    for d in dates:
+        if d and d <= last:
+            raise UserError(f"الخزينة مغلقة حتى {last} (إغلاق يومي). سجّل بتاريخ {cash_work_date(conn)} أو بعده، "
+                            "أو يعيد المدير الرئيسي فتح اليوم من شاشة الخزينة.")
+
+
 def check_voucher_header(t_type, t_date, category, party, amount):
     """تحقق رأس السند المشترك بين السند العادي والسند الموزّع على عدة فواتير. يرجع المبلغ مقرباً لهللتين."""
     if t_type not in ("قبض", "صرف"):
@@ -6928,8 +7433,9 @@ def check_voucher_header(t_type, t_date, category, party, amount):
     require_perm("cash.receipt" if t_type == "قبض" else "cash.payment", f"سند {t_type}")
     if not parse_date(t_date or ""):
         raise UserError("صيغة التاريخ غير صحيحة، استخدم YYYY-MM-DD")
-    if t_date > today():
+    if t_date > cash_work_date():
         raise UserError("لا يمكن تسجيل سند بتاريخ مستقبلي.")
+    check_cash_day(None, t_date)
     if not party or not party[1]:
         raise UserError("اختر الشريك / الحساب من القائمة.")
     if amount is None or amount <= 0:
@@ -6977,6 +7483,7 @@ def save_voucher(t_type, t_date, account_bank, category, party, amount, alloc=No
 
 
 def update_voucher(trans_id, t_date, account_bank, amount, description):
+    require_direct_edit("تعديل سند")
     if not parse_date(t_date or ""):
         raise UserError("تاريخ السند غير صحيح.")
     if amount is None or amount <= 0:
@@ -7049,7 +7556,7 @@ def integrity_check():
                                  f" > 0.01", (kind, kind))])
             add("تنبيه", f"فواتير {label}", "مسدد أكثر من صافي الفاتورة (بعد الخصومات اللاحقة)",
                 [r[0] for r in q(f"SELECT COALESCE(h.invoice_no, h.{c['iid']}) FROM {c['inv']} h WHERE h.paid_amount + "
-                                 f"(SELECT COALESCE(SUM(total_amount),0) FROM post_discounts WHERE kind=? AND invoice_id=h.{c['iid']})"
+                                 f"(SELECT COALESCE(SUM(total_amount),0) FROM v_invoice_credits WHERE kind=? AND invoice_id=h.{c['iid']})"
                                  f" > h.total_amount + 0.01", (kind,))])
             add("خطأ", f"فواتير {label}", "فاتورة بدون أي بند",
                 # فواتير HansaWorld التاريخية مستوردة بالإجمالي فقط (الأصناف في سجل حركات الأصناف المستوردة)
@@ -7697,10 +8204,7 @@ def rep_sales_item(p):
 
 
 def _depreciation_in_month(assets, key):
-    m_end = month_end(key)
-    prev_end = date(int(key[:4]), int(key[5:7]), 1) - timedelta(days=1)
-    return sum(accumulated_depreciation(c, s, l, d, m_end) - accumulated_depreciation(c, s, l, d, prev_end)
-               for c, s, l, d in assets)
+    return depreciation_between(assets, date(int(key[:4]), int(key[5:7]), 1), month_end(key))
 
 
 def rep_monthly_pnl(p):
@@ -7715,15 +8219,15 @@ def rep_monthly_pnl(p):
         rt = {k: (sub or 0, cost or 0) for k, sub, cost in conn.execute(
             "SELECT substr(return_date,1,7), SUM(subtotal), SUM(quantity*unit_cost) FROM returns_invoices WHERE return_type=? "
             "AND substr(return_date,1,7) BETWEEN ? AND ? GROUP BY 1", (SALES_RETURN, k1, k2))}
-        ex = defaultdict(float, {k: v or 0 for k, v in conn.execute(
-            "SELECT substr(trans_date,1,7), SUM(amount) FROM cash_transactions WHERE trans_type='صرف' AND category=? "
-            "AND substr(trans_date,1,7) BETWEEN ? AND ? GROUP BY 1", (CAT_EXPENSE, k1, k2))})
         oi = defaultdict(float)
         for k, typ, _, _, amt in journal_pl(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True):
-            (ex if typ == TYPE_EXP else oi)[k] += amt
-        oth = {k: expense_groups(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d"))["other"] for k in keys}
-        for k in keys:   # فواتير خدمات الموردين (مثل قائمة الدخل)
-            ex[k] += sum(r[2] or 0.0 for r in service_expense_rows(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d")))
+            if typ != TYPE_EXP:
+                oi[k] += amt
+        # المصروفات من نفس مصادر قائمة الدخل (سندات + قيود + فواتير خدمات)، وما على حسابات تكلفة المبيعات يدخل التكلفة
+        grp = {k: expense_groups(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d")) for k in keys}
+        ex = {k: sum(g.values()) for k, g in grp.items()}
+        oth = {k: g["other"] for k, g in grp.items()}
+        cos = {k: cost_of_sales_expenses(conn, f"{k}-01", month_end(k).strftime("%Y-%m-%d")) for k in keys}
         dsc = discount_totals(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True)
         hw = hw_cogs(conn, f"{k1}-01", month_end(k2).strftime("%Y-%m-%d"), by_month=True)
         dated = _safe_rows(conn, "SELECT 1 FROM hw_ledger_cogs WHERE kind='cogs' LIMIT 1")
@@ -7731,12 +8235,12 @@ def rep_monthly_pnl(p):
             oi[k] += v["earned"]
         for k, v in list(hw.items()):
             oi[k] -= v["credits"]
-        assets = conn.execute("SELECT purchase_cost, salvage_value, useful_life_years, purchase_date FROM fixed_assets").fetchall()
+        assets = conn.execute(DEP_ASSETS_SQL).fetchall()
     rows = []
     for k in keys:
         rsub, rcost = rt.get(k, (0, 0))
         net = sales.get(k, 0) - rsub - (dsc[k]["sales_sub"] if k in dsc else 0)
-        cogs = cg.get(k, 0) - rcost + (hw[k]["cogs"] if k in hw else 0)
+        cogs = cg.get(k, 0) - rcost + (hw[k]["cogs"] if k in hw else 0) + cos[k]
         gross = net - cogs
         dep = _depreciation_in_month(assets, k)
         expenses, other = ex.get(k, 0), oi.get(k, 0)
@@ -7922,17 +8426,20 @@ def rep_stock_move(p):
         pout = agg(conn, ("item_code", "qty"), "v_stock_out", "mdate")
         rs = agg(conn, ("item_code", "quantity"), "returns_invoices", "return_date", f"AND return_type='{SALES_RETURN}'")
         rp = agg(conn, ("item_code", "quantity"), "returns_invoices", "return_date", f"AND return_type='{PURCHASE_RETURN}'")
+        sc = agg(conn, ("item_code", "diff"), "(SELECT l.item_code, l.diff, h.count_date FROM stock_count_lines l "
+                                              "JOIN stock_counts h ON h.count_id=l.count_id)", "count_date")
     rows = []
     for code, name, unit, opening in items:
         g = lambda d: d.get(code, (0, 0))
-        before = (opening or 0) + g(pin)[0] + g(rs)[0] - g(pout)[0] - g(rp)[0]
-        closing = before + g(pin)[1] + g(rs)[1] - g(pout)[1] - g(rp)[1]
-        if any(abs(x) > EPS for x in (before, g(pin)[1], g(rs)[1], g(pout)[1], g(rp)[1], closing)):
-            rows.append((code, name, unit or "", before, g(pin)[1], g(rs)[1], g(pout)[1], g(rp)[1], closing))
+        before = (opening or 0) + g(pin)[0] + g(rs)[0] - g(pout)[0] - g(rp)[0] + g(sc)[0]
+        closing = before + g(pin)[1] + g(rs)[1] - g(pout)[1] - g(rp)[1] + g(sc)[1]
+        if any(abs(x) > EPS for x in (before, g(pin)[1], g(rs)[1], g(pout)[1], g(rp)[1], g(sc)[1], closing)):
+            rows.append((code, name, unit or "", before, g(pin)[1], g(rs)[1], g(pout)[1], g(rp)[1], g(sc)[1], closing))
     rows.sort(key=lambda r: r[6], reverse=True)
     cols = [("الكود", "t"), ("الصنف", "t"), ("الوحدة", "t"), ("رصيد أول المدة", "q"), ("مشتريات/استلام", "q"),
-            ("مرتجع مبيعات", "q"), ("مبيعات/تسليم", "q"), ("مرتجع مشتريات", "q"), ("رصيد آخر المدة", "q")]
-    total = ("", "الإجمالي", "", *[sum(r[i] for r in rows) for i in range(3, 9)])
+            ("مرتجع مبيعات", "q"), ("مبيعات/تسليم", "q"), ("مرتجع مشتريات", "q"), ("تسويات جردية", "q"),
+            ("رصيد آخر المدة", "q")]
+    total = ("", "الإجمالي", "", *[sum(r[i] for r in rows) for i in range(3, 10)])
     notes = ["مرتبة بحسب الكمية المباعة/المسلّمة خلال الفترة (الأسرع حركة أولاً)."]
     return Report("حركة المخزون (ملخص الفترة)", cols, rows, total, notes, f"من {a} إلى {b}", chart=(1, 6))
 
@@ -8267,19 +8774,15 @@ def rep_vat(p):
 
 
 def rep_assets(p):
-    as_of = datetime.strptime(p["d_to"], "%Y-%m-%d").date()
-    with db() as conn:
-        data = conn.execute("SELECT asset_code, asset_name, purchase_date, purchase_cost, salvage_value, useful_life_years, "
-                            "monthly_depreciation FROM fixed_assets ORDER BY asset_id").fetchall()
-    rows = []
-    for code, name, d, cost, salv, life, monthly in data:
-        acc = accumulated_depreciation(cost, salv, life, d, as_of)
-        rows.append((code, name, d, cost, salv or 0, life, monthly, acc, cost - acc))
-    cols = [("الكود", "t"), ("الأصل", "t"), ("تاريخ الشراء", "t"), ("التكلفة", "m"), ("الخردة", "m"), ("العمر (سنة)", "i"),
-            ("إهلاك شهري", "m"), ("مجمع الإهلاك", "m"), ("القيمة الدفترية", "m")]
-    total = ("", "الإجمالي", "", sum(r[3] for r in rows), sum(r[4] for r in rows), None, sum(r[6] for r in rows),
-             sum(r[7] for r in rows), sum(r[8] for r in rows))
-    return Report("سجل الأصول الثابتة والإهلاك", cols, rows, total, [], f"حتى {p['d_to']}", chart=(1, 8))
+    from .assets import list_assets
+    rows = [(a["code"], a["name"], a["category"], a["date"], a["start"], a["cost"], a["salvage"], a["life"], a["monthly"],
+             a["dep"], a["nbv"]) for a in list_assets(p["d_to"])]
+    cols = [("الكود", "t"), ("الأصل", "t"), ("التصنيف", "t"), ("تاريخ الاقتناء", "t"), ("بدء الاستخدام", "t"), ("التكلفة", "m"),
+            ("القيمة التخريدية", "m"), ("العمر (سنة)", "i"), ("إهلاك شهري", "m"), ("مجمع الإهلاك", "m"),
+            ("صافي القيمة الدفترية", "m")]
+    total = ("", "الإجمالي", "", "", "", *(sum(r[i] for r in rows) for i in (5, 6)), None, *(sum(r[i] for r in rows) for i in (8, 9, 10)))
+    return Report("سجل الأصول الثابتة والإهلاك", cols, rows, total,
+                  ["الإهلاك قسط ثابت من تاريخ بدء الاستخدام، ويُثبت في آخر يوم من كل شهر مكتمل."], f"حتى {p['d_to']}", chart=(1, 10))
 
 
 def rep_kpi(p):
@@ -8301,8 +8804,8 @@ def rep_kpi(p):
         dsc = discount_totals(conn, a, b)[""]
         hw = hw_cogs(conn, a, b)[""]
         other_inc += dsc["earned"] - hw["credits"]
-        cogs += hw["cogs"]
-        assets = conn.execute("SELECT purchase_cost, salvage_value, useful_life_years, purchase_date FROM fixed_assets").fetchall()
+        cogs += hw["cogs"] + cost_of_sales_expenses(conn, a, b)
+        assets = conn.execute(DEP_ASSETS_SQL).fetchall()
         (stock,) = one("SELECT SUM(quantity*cost_price) FROM inventory")
         cash = sum(cash_balances(conn, b).values())
         (so_val,) = one("SELECT SUM((l.quantity - l.delivered_qty) * (l.unit_price - COALESCE(l.discount_amount,0) / l.quantity)) FROM sales_order_lines l JOIN sales_orders o "
@@ -8311,8 +8814,7 @@ def rep_kpi(p):
                         "ON o.order_id=l.order_id WHERE o.status NOT IN ('مفوتر','مغلق','ملغي')")
         (undeliv,) = one("SELECT SUM(l.quantity*l.unit_price - COALESCE(l.discount_amount,0)) FROM sales_deliveries d JOIN sales_delivery_lines l ON l.delivery_id=d.delivery_id "
                          "WHERE d.invoice_id IS NULL")
-    dep = sum(accumulated_depreciation(c, s, l, d, to_dt) - accumulated_depreciation(c, s, l, d, from_dt - timedelta(days=1))
-              for c, s, l, d in assets)
+    dep = depreciation_between(assets, from_dt, to_dt)
     bals = partner_balances(b)
     recv = sum(r["balance"] for r in bals if r["balance"] > 0.005)
     payb = -sum(r["balance"] for r in bals if r["balance"] < -0.005)
@@ -9486,17 +9988,31 @@ REPORT_INDEX = {key: (title, func, desc) for _, items in REPORT_CATALOG for key,
 REPORT_GROUP_KEYS = ["salesmgr", "exec", "debts", "sales", "purch", "orders", "stock", "expiry", "cash", "tax"]
 assert len(REPORT_GROUP_KEYS) == len(REPORT_CATALOG)
 REPORT_GROUP_OF = {key: f"reports.{g}" for g, (_, items) in zip(REPORT_GROUP_KEYS, REPORT_CATALOG) for key, *_ in items}
+# بطاقات لوحة المؤشرات التي تُحدد لكل مستخدم (بدون أي اختيار مخزّن = كل البطاقات)
+DASH_CARDS = [("dashboard.sales", "بطاقة: صافي المبيعات"), ("dashboard.gross", "بطاقة: التكلفة ومجمل الربح"),
+              ("dashboard.expenses", "بطاقة: المصروفات"), ("dashboard.profit", "بطاقة: صافي الربح ومعادلته"),
+              ("dashboard.cash", "بطاقة: الصناديق والبنوك"), ("dashboard.receivables", "بطاقة: مستحقات لنا (العملاء)"),
+              ("dashboard.payables", "بطاقة: مستحقات علينا (الموردون)"), ("dashboard.stock", "بطاقة: المخزون والأصناف الراكدة"),
+              ("dashboard.bests", "بطاقة: أفضل عميل ومورد وصنف"), ("dashboard.charts", "الرسوم البيانية")]
+# رقم اللوحة ← بطاقته (الواجهتان تخفيان ما ليس للمستخدم)
+DASH_METRIC_CARD = dict(sales="sales", cogs="gross", gross="gross", other_income="profit", expenses="expenses",
+                        opex_other="expenses", depreciation="expenses", profit="profit", purchases="stock", stock="stock",
+                        cash_box="cash", banks="cash", cash_total="cash", recv="receivables", payb="payables",
+                        net_position="profit", best_cust="bests", best_supp="bests", best_item="bests")
 SUB_PERMISSIONS = {
+    "dashboard": DASH_CARDS,
     "sales": [("sales.orders", "أوامر البيع (عرض)"), ("sales.orders_create", "أوامر البيع: إنشاء وترحيل"),
               ("sales.delivery", "أذون التسليم (عرض)"), ("sales.delivery_create", "أذون التسليم: تنفيذ وخصم المخزن"),
               ("sales.invoices", "الفواتير الضريبية (السجل والإصدار من الأذون)"),
               ("sales.discount", "الخصم اللاحق / الإشعارات الدائنة للعملاء"),
+              ("sales.discount_cancel", "إلغاء إشعار دائن لعميل (حساسة)"),
               ("sales.customer_fin", "البيانات المالية للعملاء (الأرصدة والكشوف والأعمار)")],
     "purchase": [("purchase.orders", "أوامر الشراء (عرض)"), ("purchase.orders_create", "أوامر الشراء: إنشاء وترحيل"),
                  ("purchase.receipt", "استلام المخزن (عرض)"),
                  ("purchase.receipt_create", "استلام المخزن: تنفيذ واعتماد + إرفاق فاتورة المورد"),
                  ("purchase.invoices", "فواتير الموردين (السجل والتسجيل من الأذون)"),
                  ("purchase.discount", "الخصم اللاحق من الموردين (إشعارات الخصم)"),
+                 ("purchase.discount_cancel", "إلغاء إشعار خصم من مورد (حساسة)"),
                  ("purchase.supplier_fin", "البيانات المالية للموردين (الأرصدة والكشوف والأعمار)")],
     "cash": [("cash.receipt", "سندات القبض"), ("cash.payment", "سندات الصرف"),
              ("cash.register", "سجل السندات وأرصدة الخزينة والبنوك"), ("cash.print", "طباعة ملخص اليوم PDF")],
@@ -9734,7 +10250,7 @@ def fetch_dashboard_metrics():
         "sales": net_sales, "purchases": f["net_purchases"], "cogs": f["cogs"], "gross": f["gross"],
         "other_income": f["total_other"], "expenses": f["opex"] - f["opex_groups"]["other"],
         "total_expenses": f["opex"], "cogs_41201": round(cogs_41201 - f["hw"]["returns_fix"], 2), "returns_fix": round(f["hw"]["returns_fix"], 2),
-        "hw_cogs": dict(f["hw"]), "cogs_lines": f["cogs_lines"], "depreciation": f["dep"], "profit": f["net_profit"],
+        "hw_cogs": dict(f["hw"]), "cogs_lines": f["cogs_lines"], "cos_exp": f["cos_exp"], "depreciation": f["dep"], "profit": f["net_profit"],
         "opex_selling": f["opex_groups"]["selling"], "opex_admin": f["opex_groups"]["admin"],
         "opex_other": f["opex_groups"]["other"], "hw_ref_adj": f["hw"]["ref_adj"], "warnings": dashboard_warnings(),
         # المصروفات التشغيلية ومصروف الإهلاك منفصلان
@@ -9789,7 +10305,9 @@ def dashboard_sources():
                                       f"إشعارات دائنة للعملاء {fmt(dsc['sales_sub'])} (sales_invoices / returns_invoices / post_discounts)"),
         ("تكلفة المبيعات", m["cogs"], "؛ ".join(x for x in (
             f"تكلفة بنود الفواتير الجديدة بالمتوسط المرجح {fmt(f['cogs_lines'])}" if abs(f["cogs_lines"]) > 0.005 else "",
-            hw_txt) if x) or "تكلفة بنود الفواتير بالمتوسط المرجح − تكلفة المرتجعات"),
+            hw_txt,
+            f"مصروفات على حسابات تكلفة المبيعات (مثل 41123 إيجار مستودعات) {fmt(f['cos_exp'])}" if abs(f["cos_exp"]) > 0.005 else "")
+            if x) or "تكلفة بنود الفواتير بالمتوسط المرجح − تكلفة المرتجعات"),
         ("مجمل الربح", m["gross"], "صافي المبيعات − تكلفة المبيعات" + (
             f" (التكلفة تشمل 41201 بمبلغ {fmt(m['cogs_41201'])} ولا يظهر في p&l.xlsx)" if abs(m["cogs_41201"]) > 0.005 else "")),
         ("إيرادات أخرى", m["other_income"], "القيود اليومية على حسابات الإيرادات (ومنها 33xxx فروق العملة من ميزان HansaWorld) "
@@ -9798,7 +10316,7 @@ def dashboard_sources():
          f"بيعية وتسويقية (43) {fmt(og['selling'])} + إدارية وعمومية (5) {fmt(og['admin'])} — سندات الصرف + القيود (ومنها دفتر "
          "أستاذ HansaWorld بتاريخ كل حركة) + فواتير الخدمات"),
         ("مصروفات أخرى (41125…)", m["opex_other"], "إيجار سيارات 41125 وما شابهه: في الدفتر العام والميزان، وليست ضمن p&l.xlsx"),
-        ("مصروف الإهلاك", m["depreciation"], "إهلاك الأصول الثابتة بالقسط الثابت من تاريخ الشراء حتى اليوم (fixed_assets)"),
+        ("مصروف الإهلاك", m["depreciation"], "إهلاك الأصول الثابتة بالقسط الثابت من تاريخ بدء الاستخدام حتى آخر شهر مكتمل (fixed_assets)"),
         ("صافي الربح", m["profit"], "مجمل الربح + إيرادات أخرى − المصروفات التشغيلية − مصروفات أخرى − الإهلاك"),
         ("صافي المشتريات", m["purchases"], "فواتير الشراء قبل الضريبة − مرتجعات المشتريات − إشعارات خصم الموردين"),
         ("قيمة المخزون", m["stock"], "Σ (الرصيد الحالي × متوسط التكلفة) لكل صنف (inventory)"),

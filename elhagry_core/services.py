@@ -26,6 +26,12 @@ def expense_accounts():
                             "AND COALESCE(is_group,0)=0 ORDER BY account_code", (TYPE_EXP,)).fetchall()
 
 
+def service_accounts():
+    """حسابات بنود فاتورة الخدمة: المصروفات + حسابات الأصول (12xxx، فيُضاف الأصل لسجل الأصول تلقائياً)."""
+    from .assets import asset_accounts
+    return expense_accounts() + asset_accounts()
+
+
 def _prepare(conn, lines):
     """بنود الخدمة: [dict(account, description, amount, vat=True)] ← بنود محسوبة بالضريبة والاسم من الدليل."""
     out = []
@@ -38,8 +44,8 @@ def _prepare(conn, lines):
                          (acc,)).fetchone()
         if r is None:
             raise UserError(f"البند {i}: اختر حساب المصروف.")
-        if r[1] != TYPE_EXP or r[2]:
-            raise UserError(f"البند {i}: الحساب {acc} ليس حساب مصروف فرعياً.")
+        if r[2] or not (r[1] == TYPE_EXP or (r[1] == E.TYPE_ASSET and acc.startswith("12"))):
+            raise UserError(f"البند {i}: الحساب {acc} ليس حساب مصروف أو أصل ثابت فرعياً.")
         if amt <= 0.005:
             raise UserError(f"البند {i}: أدخل قيمة الخدمة قبل الضريبة.")
         vat = round(amt * VAT_RATE, 2) if ln.get("vat", True) else 0.0

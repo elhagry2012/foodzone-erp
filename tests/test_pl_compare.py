@@ -237,7 +237,8 @@ def test_replace_is_explicit_and_remove_touches_nothing_else(world):
 def test_reset_does_not_list_reference_tables_and_no_triggers(world):
     F = world["F"]
     from elhagry_core import engine as E
-    assert not any(t.startswith("pl_compare") for t in E.FULL_RESET_TABLES)
+    assert not any(t.startswith("pl_compare") for t in E.RESET_TABLES)   # تصفير الحركات لا يمس المرجع
+    assert {"pl_compare_lines", "pl_compare_refs"} <= set(E.FULL_RESET_TABLES)   # التصفير الكامل يمسحه
     with F.db() as conn:
         trg = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name LIKE 'pl_compare%'").fetchall()
     assert trg == []

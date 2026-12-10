@@ -156,7 +156,7 @@ def test_lang_switch_flips_ui_and_keeps_values(erp, prefs_dir):
 
 
 @pytest.mark.parametrize("nav", ["dashboard", "customers", "suppliers", "sales", "purchase", "cash", "statement",
-                                 "discounts", "income", "reports", "journal", "ledger", "ifrs", "coa", "planning",
+                                 "discounts", "income", "reports", "journal", "assets", "ledger", "ifrs", "coa", "planning",
                                  "company", "users", "audit", "import", "inventory", "reps"])
 def test_every_page_renders_in_english(erp, prefs_dir, nav):
     pytest.importorskip("streamlit")

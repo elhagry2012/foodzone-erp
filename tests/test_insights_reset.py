@@ -94,8 +94,9 @@ def test_pages_show_new_sections(data):
     F = data[0]
     at = _app(F, "dashboard")
     text = " ".join(m.value for m in at.markdown)
-    assert "أفضل عميل" in text and "أفضل مورد" in text and "أفضل صنف" in text and "الأصناف الراكدة" in text
-    assert any("المصروفات التشغيلية" in e.label for e in at.expander)
+    assert "أفضل عميل" in text and "أفضل مورد" in text and "أفضل صنف" in text
+    assert {"تفصيل المصروفات", "الأصناف الراكدة"} <= {w for w in ("تفصيل المصروفات", "الأصناف الراكدة")
+                                                      for e in at.expander if w in e.label}
     at = _app(F, "company")
     assert any("التصفير الكامل" in t.label for t in at.tabs)
     assert any("تصفير الآن" in (b.label or "") for b in at.button)

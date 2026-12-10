@@ -42,6 +42,7 @@ def erp(tmp_path):
     shutil.copy(_TEMPLATE["path"], path)
     E.DB_FILE = path
     E.BACKUP_DIR = str(tmp_path / "backups")
+    E.enable_connection_pool(False)   # اختبار شاشة سابق يفعّله
     E.set_current_user("tester", "test")
     F.init_db()
     yield F

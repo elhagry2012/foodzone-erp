@@ -26,7 +26,7 @@
 """
 import sqlite3
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import datetime
 
 from . import engine as E
 from .engine import (UserError, db, CAT_PARTNER, SALES_RETURN, TYPE_ASSET, TYPE_LIAB, TYPE_EQUITY, TYPE_REV, TYPE_EXP,
@@ -68,7 +68,7 @@ SRC_LABEL = {
     "sales_invoice": "فاتورة مبيعات", "purchase_invoice": "فاتورة مشتريات", "delivery": "إذن تسليم",
     "receipt": "إذن استلام", "return": "مرتجع", "voucher": "سند", "partner_opening": "رصيد افتتاحي طرف",
     "item_opening": "رصيد افتتاحي صنف", "asset": "إهلاك أصل", "journal": "قيد يومية", "post_discount": "خصم لاحق (قيد آلي)",
-    "hw_ledger_exp": "دفتر أستاذ HansaWorld",
+    "hw_ledger_exp": "دفتر أستاذ HansaWorld", "hw_ledger_asset": "أصول ثابتة من HansaWorld", "stock_count": "تسوية جردية",
 }
 
 # (الجدول، نوع المصدر، تعبير المعرّف، أعمدة التحديث المؤثرة أو None = كل الأعمدة)
@@ -107,7 +107,12 @@ GL_ACCOUNT_DEFAULTS = {
     "gl_acc_opening": ("99999", "وسيط افتتاحي (أرصدة أول المدة)", TYPE_EQUITY, None),
     "gl_acc_dep_exp": ("42108", "مصروف الإهلاك", TYPE_EXP, "42100"),
     "gl_acc_dep_acc": ("22208", "مجمع الإهلاك", TYPE_LIAB, "22200"),
+    # فروق الجرد: العجز مصروف، والزيادة تخفيض لنفس المصروف (IAS 2)
+    "gl_acc_stock_short": ("43325", "عجز جرد المخزون", TYPE_EXP, "43300"),
+    "gl_acc_stock_over": ("43325", "زيادة جرد المخزون", TYPE_EXP, "43300"),
     "gl_acc_exp_general": ("", "مصروفات عمومية - سندات بدون حساب محدد", TYPE_EXP, "40000"),
+    # أصول أقل من حد الرسملة (IAS 16): تُحمَّل مصروفاً مباشراً بتاريخ الاقتناء بدل رسملتها وإهلاكها
+    E.LOW_VALUE_EXP_KEY: ("", "مصروف أصول منخفضة القيمة (أقل من حد الرسملة)", TYPE_EXP, "55000"),
     "gl_acc_suspense": ("", "حساب معلق - ترحيل آلي (حسابات غير معرّفة)", TYPE_LIAB, None),
 }
 SUSPENSE_ROOT_CODE = "99998"
@@ -184,7 +189,13 @@ def set_gl_accounts(mapping):
                 raise UserError(f"حساب «{label}»: الكود {code} غير موجود في دليل الحسابات.")
             if acc[0]:
                 raise UserError(f"حساب «{label}»: {code} حساب تجميعي. اختر حساباً فرعياً.")
+            if key.startswith("gl_acc_stock_") and (code.startswith(E.SYSTEM_PL_PREFIXES) or conn.execute(
+                    "SELECT account_type FROM chart_of_accounts WHERE account_code=?", (code,)).fetchone()[0]
+                    not in (TYPE_EXP, TYPE_REV)):
+                raise UserError(f"حساب «{label}»: اختر حساب مصروف أو إيراد (غير تكلفة المبيعات والإهلاك المحسوبين آلياً).")
             conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?,?)", (key, code))
+        from .operations import repost_stock_counts
+        repost_stock_counts(conn)
         _rebuild(conn)
 
 
@@ -443,37 +454,51 @@ def _post_item_opening(conn, A, rid):
     return [e]
 
 
-def _month_start_after(d, months):
-    y, m = d.year, d.month + months
-    y += (m - 1) // 12
-    m = (m - 1) % 12 + 1
-    return date(y, m, 1)
+def depreciation_accounts(conn, A, account):
+    """(مصروف الإهلاك، مجمع الإهلاك) المقابلان لحساب تكلفة الأصل في الدليل: 12105 ← 42105 / 22205، و12201 ← 42201 / 22301.
+    بلا مقابل فرعي معرّف (باسم إهلاك): الحسابان الافتراضيان من إعدادات الدفتر."""
+    out = [A["gl_acc_dep_exp"], A["gl_acc_dep_acc"]]
+    a = str(account or "")
+    if len(a) == 5 and a[:2] == "12" and a[2] in "12":
+        for i, code in enumerate(("42" + a[2:], f"22{int(a[2]) + 1}" + a[3:])):
+            r = conn.execute("SELECT account_name FROM chart_of_accounts WHERE account_code=? AND COALESCE(is_group,0)=0",
+                             (code,)).fetchone()
+            if r and "هلاك" in r[0]:
+                out[i] = code
+    return tuple(out)
 
 
 def _post_asset(conn, A, aid, as_of=None):
-    """قيد إهلاك لكل شهر مستحق حتى اليوم. الإهلاك يبدأ من الشهر التالي لشهر الشراء (نفس قاعدة قائمة الدخل)."""
-    h = conn.execute("SELECT asset_code, asset_name, purchase_date, purchase_cost, COALESCE(salvage_value,0), "
-                     "useful_life_years FROM fixed_assets WHERE asset_id=?", (aid,)).fetchone()
-    if h is None:
+    """قيد إهلاك في آخر يوم من كل شهر مكتمل منذ بدء استخدام الأصل (نفس أرقام قائمة الدخل: engine.accumulated_depreciation)."""
+    h = conn.execute("SELECT asset_code, asset_name, COALESCE(NULLIF(start_date,''), purchase_date), purchase_cost, "
+                     "COALESCE(salvage_value,0), useful_life_years, account_code, COALESCE(status,''), purchase_date "
+                     "FROM fixed_assets WHERE asset_id=?", (aid,)).fetchone()
+    if h is None or h[7] == "مستبعد":
         return []
-    code, name, p_date, cost, salvage, life = h
+    code, name, start, cost, salvage, life, account, st, bought = h
+    if st == E.ASSET_EXPENSED:   # أقل من حد الرسملة: قيد واحد بتاريخ الاقتناء ينقل التكلفة من الأصل إلى المصروف، بلا إهلاك
+        if not account or not bought or (cost or 0.0) <= 0.005:
+            return []
+        e = _Entry(bought, f"{code}/EXP", f"تحميل {name} ({code}) على المصروفات — أقل من حد الرسملة")
+        e.dr(A[E.LOW_VALUE_EXP_KEY], cost, f"مصروف أصل منخفض القيمة: {name} ({code})")
+        e.cr(account, cost, f"استبعاد من الأصول — أقل من حد الرسملة: {name} ({code})")
+        return [e]
     try:
-        p = datetime.strptime(p_date, "%Y-%m-%d").date()
+        dates = E.depreciation_dates(start, life)
     except (TypeError, ValueError):
         return []
-    as_of = as_of or date.today()
-    out = []
-    prev = 0.0
-    for i in range(1, int(life) * 12 + 1):
-        d = _month_start_after(p, i)
-        if d > as_of:
+    exp, acc_dep = depreciation_accounts(conn, A, account)
+    last = E.depreciation_period(as_of)
+    out, prev = [], 0.0
+    for i, d in enumerate(dates, 1):
+        if d > last:
             break
-        acc = round(E.accumulated_depreciation(cost, salvage, life, p_date, d), 2)
-        amt = acc - prev
+        acc = E.accumulated_depreciation(cost, salvage, life, start, d)
+        amt = round(acc - prev, 2)
         prev = acc
         e = _Entry(d.isoformat(), f"{code}/{i}", f"إهلاك {name} ({code}) - شهر {d:%Y-%m}")
-        e.dr(A["gl_acc_dep_exp"], amt, "مصروف الإهلاك الشهري")
-        e.cr(A["gl_acc_dep_acc"], amt, "مجمع الإهلاك")
+        e.dr(exp, amt, f"مصروف إهلاك {name} ({code}) - شهر {d:%Y-%m}")
+        e.cr(acc_dep, amt, f"مجمع إهلاك {name} ({code}) - شهر {d:%Y-%m}")
         out.append(e)
     return out
 
@@ -531,7 +556,7 @@ def _rebuild(conn):
     conn.execute("DELETE FROM gl_queue")
     conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('gl_rebuilt_at', ?)",
                  (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),))
-    conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('gl_dep_month', ?)", (date.today().strftime("%Y-%m"),))
+    conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('gl_dep_month', ?)", (E.depreciation_period().isoformat(),))
     conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('gl_open_date', ?)", (_opening_date(conn),))
 
 
@@ -575,7 +600,7 @@ def sync_ledger():
             open_d = conn.execute("SELECT value FROM app_settings WHERE key='gl_open_date'").fetchone()
         except sqlite3.OperationalError:
             return
-        cur_m = date.today().strftime("%Y-%m")
+        cur_m = E.depreciation_period().isoformat()   # يتغير في آخر يوم من كل شهر
         if not dep_m or dep_m[0] != cur_m:
             conn.execute("INSERT INTO gl_queue SELECT 'asset', asset_id FROM fixed_assets WHERE 1 "
                          "ON CONFLICT DO NOTHING")
@@ -622,11 +647,12 @@ def ledger_status():
 # ============================================================
 _GL_UNION = ("SELECT e.entry_date AS d, l.account_code AS acc, l.debit AS dr, l.credit AS cr, "
              "'قيد-' || e.entry_id AS ref, COALESCE(NULLIF(l.memo,''), e.description, '') AS memo, "
-             "CASE WHEN e.source_type IS NULL THEN 'journal' ELSE e.source_type END AS src, NULL AS partner "
+             "CASE WHEN e.source_type IS NULL THEN 'journal' ELSE e.source_type END AS src, NULL AS partner, "
+             "'journal:' || e.entry_id AS doc "
              "FROM journal_lines l JOIN journal_entries e ON e.entry_id=l.entry_id "
              "UNION ALL "
              "SELECT g.entry_date, l.account_code, l.debit, l.credit, g.ref, "
-             "COALESCE(NULLIF(l.memo,''), g.description, ''), g.source_type, l.partner_code "
+             "COALESCE(NULLIF(l.memo,''), g.description, ''), g.source_type, l.partner_code, g.source_type || ':' || g.source_id "
              "FROM gl_lines l JOIN gl_entries g ON g.gl_id=l.gl_id")
 
 
@@ -653,18 +679,19 @@ def gl_account_statement(code, d_from, d_to):
             raise UserError("الحساب غير موجود.")
         codes = set(E.account_descendants(conn, code))
         ph = ",".join("?" * len(codes))
-        moves = conn.execute(f"SELECT d, ref, acc, memo, src, dr, cr FROM ({_GL_UNION}) WHERE acc IN ({ph}) "
+        moves = conn.execute(f"SELECT d, ref, acc, memo, src, dr, cr, doc FROM ({_GL_UNION}) WHERE acc IN ({ph}) "
                              f"ORDER BY d, ref", list(codes)).fetchall()
     opening = sum(m[5] - m[6] for m in moves if m[0] < d_from)
-    rows, bal, tdr, tcr = [], opening, 0.0, 0.0
-    for d, ref, acc, memo, src, dr, cr in moves:
+    rows, docs, bal, tdr, tcr = [], [], opening, 0.0, 0.0
+    for d, ref, acc, memo, src, dr, cr, doc in moves:
         if d < d_from or d > d_to:
             continue
         bal += dr - cr
         tdr += dr
         tcr += cr
         rows.append((d, ref, SRC_LABEL.get(src, src), f"{acc} - {info.get(acc, {}).get('name', acc)}", memo, dr, cr, bal))
-    return dict(code=code, name=info[code]["name"], opening=opening, debit=tdr, credit=tcr, closing=bal, rows=rows)
+        docs.append(doc)
+    return dict(code=code, name=info[code]["name"], opening=opening, debit=tdr, credit=tcr, closing=bal, rows=rows, docs=docs)
 
 
 def _p_from_to(p):
@@ -693,6 +720,12 @@ def _contra_prefixes():
     return tuple(x.strip() for x in v.split(",") if x.strip())
 
 
+def is_contra_asset(acc, name, contra=None):
+    """مجمع إهلاك يُعرض مخصوماً من الأصول: البادئات المضبوطة، أو 223 باسم «مجمع إهلاك» (تأجير تمويلي) دون المستحقات."""
+    contra = _contra_prefixes() if contra is None else contra
+    return bool(contra) and (acc.startswith(contra) or (acc.startswith("223") and "مجمع" in name and "هلاك" in name))
+
+
 def balance_sheet(as_of):
     """الميزانية العمومية من الدفتر العام: {أصول، خصوم، حقوق ملكية، ربح الفترة}، كل قسم [(الكود، الاسم، الرصيد)]."""
     info, data = gl_balances("0000-01-01", as_of)
@@ -707,7 +740,7 @@ def balance_sheet(as_of):
         name = info.get(acc, {}).get("name", f"{acc} (غير موجود بالدليل)")
         if typ in (TYPE_REV, TYPE_EXP):
             pl += -bal
-        elif typ == TYPE_ASSET or (contra and acc.startswith(contra)):
+        elif typ == TYPE_ASSET or is_contra_asset(acc, name, contra):
             sec[TYPE_ASSET].append((acc, name, bal))
         elif typ == TYPE_LIAB:
             sec[TYPE_LIAB].append((acc, name, -bal))
@@ -773,15 +806,17 @@ def rep_gl_journal(p):
     sync_ledger()
     with db() as conn:
         info, _ = _account_maps(conn)
-        rows = conn.execute(f"SELECT d, ref, src, acc, memo, dr, cr FROM ({_GL_UNION}) WHERE d BETWEEN ? AND ? "
+        rows = conn.execute(f"SELECT d, ref, src, acc, memo, dr, cr, doc FROM ({_GL_UNION}) WHERE d BETWEEN ? AND ? "
                             f"ORDER BY d, ref", (a, b)).fetchall()
     out = [(d, ref, SRC_LABEL.get(src, src), acc, info.get(acc, {}).get("name", acc), memo, dr or 0.0, cr or 0.0)
-           for d, ref, src, acc, memo, dr, cr in rows]
+           for d, ref, src, acc, memo, dr, cr, _doc in rows]
     cols = [("التاريخ", "t"), ("المرجع", "t"), ("المصدر", "t"), ("الحساب", "t"), ("اسم الحساب", "t"), ("البيان", "t"),
             ("مدين", "m"), ("دائن", "m")]
     total = ("الإجمالي", "", "", "", "", "", sum(r[6] for r in out), sum(r[7] for r in out))
-    return Report("دفتر اليومية العام (يدوي + آلي)", cols, out, total,
+    rep = Report("دفتر اليومية العام (يدوي + آلي)", cols, out, total,
                   ["كل مستند يُرحَّل تلقائياً لحظة حفظه أو تعديله أو حذفه."], f"من {a} إلى {b}")
+    rep.docs = [r[7] for r in rows]   # مستند كل سطر (للمعاينة)
+    return rep
 
 
 def ledger_reconciliation(as_of):

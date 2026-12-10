@@ -25,7 +25,7 @@ from .engine import Report, TYPE_ASSET, TYPE_EQUITY, TYPE_EXP, TYPE_REV
 IFRS_MAP_SETTING = "ifrs_map"
 IFRS_MAP_DEFAULT = {
     "cash": ["111"], "receivables": ["112"], "inventory": ["113"], "other_current_assets": ["114", "115", "116"],
-    "ppe": ["121", "122"], "acc_dep": ["222", "223"],
+    "ppe": ["121", "122"], "acc_dep": ["222", "223"], "intangible": ["1215"], "acc_amort": ["2225"],
     "payables": ["221"], "gov_payables": ["225"], "other_payables": ["224"],
     "borrowings": ["226"], "employee_benefits": ["227"],
     "revenue": ["31"], "other_income": ["32", "33"],
@@ -37,7 +37,7 @@ ZAKAT_WORDS = ("زكا", "ضريبة الدخل", "ضريبه الدخل", "ض �
 # فئات الربح أو الخسارة (قيمها موجبة = ربح، سالبة = مصروف)
 PL_CATS = ("revenue", "cost_of_sales", "other_income", "selling", "admin", "depreciation", "other_expenses",
            "finance_costs", "zakat")
-ASSET_CATS = ("ppe", "acc_dep", "other_nc_assets", "inventory", "receivables", "other_current_assets", "clearing", "cash")
+ASSET_CATS = ("ppe", "acc_dep", "intangible", "acc_amort", "other_nc_assets", "inventory", "receivables", "other_current_assets", "clearing", "cash")
 LIAB_CATS = ("borrowings", "employee_benefits", "payables", "gov_payables", "zakat_payable", "other_payables")
 EQUITY_CATS = ("capital", "reserves", "retained", "drawings", "other_equity")
 
@@ -45,7 +45,8 @@ CAT_LABEL = {
     "cash": "النقد وما في حكمه", "receivables": "الذمم المدينة التجارية", "inventory": "المخزون",
     "other_current_assets": "مصروفات مدفوعة مقدماً وأرصدة مدينة أخرى",
     "clearing": "حسابات وسيطة تحت التسوية (وسيط ترحيل HansaWorld)", "ppe": "الممتلكات والآلات والمعدات (التكلفة)",
-    "acc_dep": "مجمع الاستهلاك", "other_nc_assets": "أصول غير متداولة أخرى",
+    "acc_dep": "مجمع الاستهلاك", "intangible": "الأصول غير الملموسة (التكلفة)",
+    "acc_amort": "مجمع إطفاء الأصول غير الملموسة", "other_nc_assets": "أصول غير متداولة أخرى",
     "payables": "الذمم الدائنة التجارية", "gov_payables": "ضريبة القيمة المضافة والمستحقات الحكومية",
     "zakat_payable": "مخصص الزكاة وضريبة الدخل", "other_payables": "أرصدة دائنة أخرى ومستحقات",
     "borrowings": "القروض والتمويلات", "employee_benefits": "مخصص مكافأة نهاية الخدمة",
@@ -110,6 +111,15 @@ def _equity_cat(names):
     return "other_equity"
 
 
+def expense_cat(acc, m=None):
+    """فئة حساب المصروف بأطول بادئة مطابقة (41 تكلفة مبيعات، 41125 مصروفات أخرى، 43 بيعية …) وإلا إدارية."""
+    m = m or ifrs_map()
+    acc = str(acc or "")
+    best = max(((len(p), k) for k in ("cost_of_sales", "depreciation", "selling", "finance_costs", "other_expenses")
+                for p in m.get(k, ()) if acc.startswith(p)), default=None)
+    return best[1] if best else "admin"
+
+
 def classify(acc, info, m=None):
     """فئة الحساب في القوائم المالية (انظر CAT_LABEL)."""
     m = m or ifrs_map()
@@ -122,9 +132,9 @@ def classify(acc, info, m=None):
     if name == E.HW_CLEARING_NAME:
         return "clearing"   # وسيط ترحيل/تسوية HansaWorld: بند مستقل للمراجعة (ليس نقدية ولا أرصدة مدينة)
     if pref("acc_dep") and ("هلاك" in name or "استهلاك" in name or "مجمع" in name):
-        return "acc_dep"   # مجمعات الإهلاك فقط (حساب آخر تحت نفس البادئة مثل «مشتريات مستحقة» يبقى التزاماً)
+        return "acc_amort" if pref("acc_amort") else "acc_dep"   # مجمعات الإهلاك فقط (حساب آخر تحت نفس البادئة مثل «مشتريات مستحقة» يبقى التزاماً)
     if typ == TYPE_ASSET:
-        for k in ("cash", "receivables", "inventory", "other_current_assets", "ppe"):
+        for k in ("cash", "receivables", "inventory", "other_current_assets", "intangible", "ppe"):
             if pref(k):
                 return k
         return "other_current_assets" if any("متداول" in n for n in _names_up(acc, info)[1:]) else "other_nc_assets"
@@ -135,9 +145,7 @@ def classify(acc, info, m=None):
     if typ == TYPE_EXP:
         if any(w in name for w in ZAKAT_WORDS):
             return "zakat"
-        best = max(((len(p), k) for k in ("cost_of_sales", "depreciation", "selling", "finance_costs", "other_expenses")
-                    for p in m.get(k, ()) if acc.startswith(p)), default=None)
-        return best[1] if best else "admin"
+        return expense_cat(acc, m)
     # خصوم (والحسابات غير الموجودة بالدليل تُعامل كخصوم كما في الميزانية العمومية)
     if any(w in name for w in ZAKAT_WORDS):
         return "zakat_payable"
@@ -215,7 +223,7 @@ def _sfp_lines(b, pb):
     def tot(label, en, cats, style="sub"):
         return _line(label, en, b.get(*cats), pb.get(*cats), style, ())
 
-    nca = ("ppe", "acc_dep", "other_nc_assets")
+    nca = ("ppe", "acc_dep", "intangible", "acc_amort", "other_nc_assets")
     ca = ("inventory", "receivables", "other_current_assets", "clearing", "cash")
     eq = EQUITY_CATS
     ncl = ("borrowings", "employee_benefits")
@@ -223,7 +231,12 @@ def _sfp_lines(b, pb):
     return [
         _line("الأصول", "Assets", None, None, "head"),
         _line("الأصول غير المتداولة", "Non-current assets", None, None, "subhead"),
-        it("الممتلكات والآلات والمعدات بالصافي (IAS 16)", "Property, plant & equipment", "ppe", "acc_dep"),
+        it("الممتلكات والآلات والمعدات - التكلفة", "Property, plant & equipment, at cost", "ppe"),
+        it("(−) مجمع استهلاك الممتلكات والآلات والمعدات", "Accumulated depreciation", "acc_dep"),
+        tot("الممتلكات والآلات والمعدات بالصافي (IAS 16)", "Property, plant & equipment, net", ("ppe", "acc_dep")),
+        it("الأصول غير الملموسة - التكلفة", "Intangible assets, at cost", "intangible"),
+        it("(−) مجمع إطفاء الأصول غير الملموسة", "Accumulated amortisation", "acc_amort"),
+        tot("الأصول غير الملموسة بالصافي (IAS 38)", "Intangible assets, net", ("intangible", "acc_amort")),
         it("أصول غير متداولة أخرى", "Other non-current assets", "other_nc_assets"),
         tot("مجموع الأصول غير المتداولة", "Total non-current assets", nca),
         _line("الأصول المتداولة", "Current assets", None, None, "subhead"),
@@ -273,7 +286,7 @@ def _pl_lines(b, pb):
         it("إيرادات أخرى", "Other income", "other_income"),
         it("مصروفات بيع وتوزيع", "Selling & distribution expenses", "selling"),
         it("مصروفات عمومية وإدارية", "General & administrative expenses", "admin"),
-        it("الاستهلاك والإهلاك (IAS 16)", "Depreciation", "depreciation"),
+        it("الاستهلاك والإطفاء (IAS 16 / IAS 38)", "Depreciation & amortisation", "depreciation"),
         it("مصروفات أخرى", "Other expenses", "other_expenses"),
         tot("الربح التشغيلي", "Operating profit", op),
         it("تكاليف التمويل", "Finance costs", "finance_costs"),
@@ -313,7 +326,7 @@ def _cash_flow(info, period, m):
         ("head", "التدفقات النقدية من الأنشطة التشغيلية", "Cash flows from operating activities", None),
         ("item", "صافي الربح قبل الزكاة وضريبة الدخل", "Profit before zakat & income tax", pbt),
         ("subhead", "تسويات لبنود غير نقدية", "Adjustments for non-cash items", None),
-        ("item", "الاستهلاك والإهلاك (IAS 16)", "Depreciation", mv.get("acc_dep")),
+        ("item", "الاستهلاك والإطفاء (IAS 16 / IAS 38)", "Depreciation & amortisation", mv.get("acc_dep", "acc_amort")),
         ("item", "مخصص مكافأة نهاية الخدمة (صافي)", "End-of-service benefits, net", mv.get("employee_benefits")),
         ("item", "أرباح مقفلة إلى الأرباح المبقاة والاحتياطيات خلال الفترة", "Profit closed to retained earnings",
          mv.get("retained", "reserves")),
@@ -333,6 +346,7 @@ def _cash_flow(info, period, m):
     op = sum(r[3] for r in rows if r[0] == "item")
     rows.append(("sub", "صافي النقد من الأنشطة التشغيلية", "Net cash from operating activities", op))
     inv = [("item", "مدفوعات لشراء ممتلكات وآلات ومعدات (بالصافي بعد الاستبعادات)", "Purchase of PP&E, net", mv.get("ppe")),
+           ("item", "مدفوعات لشراء أصول غير ملموسة", "Purchase of intangible assets", mv.get("intangible")),
            ("item", "أصول غير متداولة أخرى", "Other non-current assets", mv.get("other_nc_assets"))]
     inv_t = sum(r[3] for r in inv)
     fin = [("item", "القروض والتمويلات (صافي)", "Borrowings, net", mv.get("borrowings")),
@@ -416,8 +430,10 @@ def _policies(comp):
           "تتضمن التكلفة سعر الشراء وكل التكاليف المباشرة اللازمة لوصول المخزون إلى موقعه وحالته الحالية."]),
         ("الممتلكات والآلات والمعدات", "IAS 16",
          ["تُقاس بالتكلفة ناقصاً مجمع الاستهلاك وأي خسائر هبوط في القيمة.",
-          "يُحتسب الاستهلاك بطريقة القسط الثابت على العمر الإنتاجي المقدر، شهرياً بدءاً من الشهر التالي لشهر الشراء، "
-          "بعد خصم القيمة المتبقية."]),
+          "يُحتسب الاستهلاك بطريقة القسط الثابت على العمر الإنتاجي المقدر، بدءاً من تاريخ توفر الأصل للاستخدام "
+          "(الشهر الأول بنسبة أيامه)، بعد خصم القيمة المتبقية، ويُثبت في نهاية كل شهر."]),
+        ("الأصول غير الملموسة", "IAS 38",
+         ["تُقاس البرامج والتطبيقات بالتكلفة ناقصاً مجمع الإطفاء، وتُطفأ بالقسط الثابت على عمرها الإنتاجي المقدر."]),
         ("الأدوات المالية والذمم المدينة", "IFRS 9",
          ["تُقاس الذمم المدينة التجارية بالتكلفة المطفأة. يُقدَّر مخصص الخسائر الائتمانية المتوقعة إدارياً "
           "(يُسجَّل بقيد يومية) استناداً إلى تقرير أعمار الديون وحدود الائتمان."]),
@@ -568,7 +584,7 @@ def zakat_provision(d_from, d_to):
     pos = _position(info, close, m)
     equity = pos.get(*EQUITY_CATS)
     ncl = pos.get("borrowings", "employee_benefits")
-    nca = pos.get("ppe", "acc_dep", "other_nc_assets")
+    nca = pos.get("ppe", "acc_dep", "intangible", "acc_amort", "other_nc_assets")
     base = round(equity + ncl - nca, 2)
     rate = zakat_effective_rate(a.isoformat(), b.isoformat())
     est = round(max(base, 0.0) * rate, 2)
